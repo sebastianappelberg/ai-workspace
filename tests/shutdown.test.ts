@@ -249,6 +249,76 @@ describe("stopping services", { concurrency: true }, () => {
   });
 
   test(
+    "an environment never sleeps on what was listed before a preview took time to stop",
+    { skip: process.platform === "win32" },
+    async () => {
+      const definition = { ...defaultDefinition(), idleMinutes: 1 };
+      const preview = { status: "ready", attempt: "a" };
+      const ids = ["first", "second"];
+      let listed = false,
+        idle = 0,
+        asked = 0;
+      const w = await worker(async (path) => {
+        if (path === "/environments") {
+          if (listed) return [];
+          listed = true;
+          // Both reach their idle time while the first preview stops.
+          idle = Date.now() + 2000;
+          return ids.map((id) => {
+            const directory = resolve(w.root, "runtime", "sessions", id);
+            mkdirSync(directory, { recursive: true });
+            const environment = {
+              status: "ready",
+              definition,
+              generation: 0,
+              services: [],
+              preview,
+            };
+            writeFileSync(
+              resolve(directory, "runtime.json"),
+              JSON.stringify(environment),
+            );
+            return {
+              session: { id, writer: null, status: "idle" },
+              project: {},
+              environment: {
+                ...environment,
+                lastUsedAt: new Date(idle - 60_000).toISOString(),
+              },
+            };
+          });
+        }
+        if (path.endsWith("/preview-stop")) {
+          // Meanwhile a turn is claimed for the second, so it may not stop.
+          await delay(Math.max(0, idle + 200 - Date.now()));
+          return { stop: ++asked === 1 };
+        }
+        return undefined;
+      });
+      try {
+        await until(() => asked === 2, 10_000);
+        await delay(500);
+        assert.deepEqual(
+          w.requests.map((r) => r.path).filter((p) => p.endsWith("/sleep")),
+          [],
+          w.output(),
+        );
+        assert.equal(existsSync(resolve(w.root, "interrupted")), false);
+        const status = (id: string) =>
+          JSON.parse(
+            readFileSync(
+              resolve(w.root, "runtime", "sessions", id, "runtime.json"),
+              "utf8",
+            ),
+          ).preview.status;
+        assert.deepEqual(ids.map(status), ["stopped", "ready"]);
+      } finally {
+        await w.close();
+      }
+    },
+  );
+
+  test(
     "idle worker and a blocked session need no active turn to stop cleanly",
     { skip: process.platform === "win32" },
     async () => {

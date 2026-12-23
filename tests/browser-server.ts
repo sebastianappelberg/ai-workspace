@@ -17,7 +17,9 @@ import { createApp } from "../server/app.ts";
 import type { Gateway } from "../server/gateway.ts";
 import type { OperationOutcome } from "../server/operations.ts";
 import { previewDoors, previewGateway } from "../server/preview.ts";
+import { createPreviews } from "../server/preview-use.ts";
 import { previewOwnerToken, validOwnerOrigin } from "../server/auth.ts";
+import type { PreviewState } from "../shared/types.ts";
 import { WebSocketServer } from "ws";
 import type { SQLInputValue } from "node:sqlite";
 import { createGitHubConnection } from "../server/github.ts";
@@ -126,6 +128,20 @@ let previewVersion = 0;
 const unsaved = new Set<string>();
 let commits = 0;
 const dataResets: string[] = [];
+/** How a session's next preview start ends, and the starts asked for. */
+const previewStarts = new Map<string, { error?: string; asked: number }>();
+function reportPreview(sessionId: string, preview: PreviewState) {
+  const e = store.get("environments", sessionId);
+  // A reset between journeys may remove the session meanwhile.
+  if (!e) return;
+  store.put("environments", { ...e, preview });
+  store.event(
+    "environment.preview.updated",
+    { id: sessionId },
+    e.projectId,
+    sessionId,
+  );
+}
 const gateway: Gateway = {
   async call(op, session, e, input: any) {
     if (op === "repository-inspect") {
@@ -194,6 +210,22 @@ const gateway: Gateway = {
         ],
         definition: e.definition,
       };
+    // Like the worker, it reports the start and later how it went.
+    if (op === "start-preview") {
+      const start = previewStarts.get(session.id) ?? { asked: 0 };
+      start.asked++;
+      reportPreview(session.id, { status: "starting", attempt: "fixture" });
+      setTimeout(
+        () =>
+          reportPreview(session.id, {
+            status: start.error ? "failed" : "ready",
+            attempt: "fixture",
+            error: start.error,
+          }),
+        1500,
+      );
+      return { waiting: false };
+    }
     if (op === "save-data")
       return {
         snapshot: `s${Date.now().toString(36)}`,
@@ -417,7 +449,8 @@ const github = createGitHubConnection(
           );
         }),
 );
-const doors = previewDoors(store, config);
+const previews = createPreviews(store, gateway);
+const doors = previewDoors(store, config, "127.0.0.1", previews);
 const doorTimer = setInterval(() => doors.reconcile(), 200);
 // Plays the worker's part for the owner's environment operations, through the
 // same fixture calls: claim each, run it, and report how it went.
@@ -474,7 +507,16 @@ const operationTimer = setInterval(async () => {
     operating = false;
   }
 }, 50);
-const app = createApp(store, config, gateway, github, doors.listening);
+const app = createApp(
+  store,
+  config,
+  gateway,
+  github,
+  doors.listening,
+  fetch,
+  undefined,
+  previews,
+);
 // Recovery on the application's Domain, which fires due schedules.
 const stopLeaseRecovery = startLeaseRecovery(app.domain, 1000);
 const repositoryApp: AppCall = (async (
@@ -497,6 +539,16 @@ const repositoryApp: AppCall = (async (
   if (!response.ok) throw new Error(result.error);
   return result;
 }) as AppCall;
+/** Leaves a session's preview stopped, and says how its next start ends. */
+app.post("/api/test/stop-preview", async (c) => {
+  const { sessionId, error } = await c.req.json();
+  previewStarts.set(sessionId, { error, asked: 0 });
+  reportPreview(sessionId, { status: "stopped", attempt: "fixture" });
+  return c.json({ ok: true });
+});
+app.get("/api/test/preview-starts/:id", (c) =>
+  c.json(previewStarts.get(c.req.param("id"))?.asked ?? 0),
+);
 // Simulate a worker completion for one disposable session without draining
 // unrelated sessions used by other browser journeys.
 app.post("/api/test/review-step", async (c) => {
@@ -795,6 +847,7 @@ app.post("/api/test/reset", async (c) => {
   unsaved.clear();
   commits = 0;
   dataResets.length = 0;
+  previewStarts.clear();
   githubOutput = authorizeGithub = verifyGithub = undefined;
   createdRepositories.clear();
   notes = 0;
@@ -838,7 +891,7 @@ const setupApp = createApp(
   },
 );
 serveBuiltUi(setupApp);
-const preview = previewGateway(store, config),
+const preview = previewGateway(store, config, previews),
   listener = getRequestListener(app.fetch),
   setupListener = getRequestListener(setupApp.fetch);
 const server = createServer((req, res) => {

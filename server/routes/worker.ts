@@ -2,6 +2,7 @@ import { canonicalJson } from "../../contract/approvals.ts";
 import { signalSchema } from "../../shared/signals.ts";
 import {
   binaryArtifact,
+  previewInUse,
   workspaceVia,
   type Session,
 } from "../../shared/types.ts";
@@ -465,6 +466,9 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
     };
   });
   worker("retention", (b, id) => domain.retention(id, b.executions));
+  /** Work on the session, which may rely on its environment and preview. */
+  const busy = (s: Session) =>
+    !!s.writer || !!s.activeExecutionId || !!domain.operations.open(s.id);
   worker("environments", () =>
     store.all("environments").map((e) => {
       const p = store.require("projects", e.projectId);
@@ -502,13 +506,30 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
       return { updated: true };
     });
   });
+  worker("previewStop", (b, id) => {
+    const s = store.require("sessions", id);
+    return store.transaction(() => {
+      const environment = env(s);
+      if (
+        environment.status !== "ready" ||
+        environment.generation !== b.generation ||
+        environment.preview?.status !== "ready" ||
+        environment.preview.attempt !== b.attempt ||
+        busy(s) ||
+        previewInUse(environment)
+      )
+        return { stop: false };
+      store.put("environments", {
+        ...environment,
+        preview: { status: "stopped", attempt: b.attempt },
+      });
+      event(s, "environment.preview.updated", { id: s.id });
+      return { stop: true };
+    });
+  });
   worker("sleep", (b, id) => {
     const s = store.require("sessions", id);
-    ensure(
-      !s.writer && !s.activeExecutionId && !domain.operations.open(s.id),
-      "Environment is busy",
-      409,
-    );
+    ensure(!busy(s), "Environment is busy", 409);
     store.transaction(() => {
       store.put("environments", {
         ...env(s),

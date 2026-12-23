@@ -40,6 +40,11 @@ export interface EnvironmentDefinition {
   refresh?: string;
   /** Watching development servers can skip the initial refresh; defaults to true. */
   refreshOnPrepare?: boolean;
+  /**
+   * Keeps the preview running as long as the environment, for applications
+   * that are slow to start. Without it, the preview starts when needed.
+   */
+  previewAlwaysOn?: boolean;
   /** Reuse ignored dependency directories when these setup inputs and image match. */
   setupCache?: { inputs: string[]; directories: string[] };
   ports: number[];
@@ -361,12 +366,28 @@ export interface Message extends Entity {
   replyGeneration?: number;
 }
 export const previewStateSchema = z.object({
-  status: z.enum(["none", "starting", "ready", "failed"]),
-  /** Identifies one start, including restarts within the same generation. */
+  /**
+   * none: the project has no preview. stopped: nothing is wrong and nothing
+   * runs; it starts when someone needs it.
+   */
+  status: z.enum(["none", "stopped", "starting", "ready", "failed"]),
+  /**
+   * Identifies the prepared preview this describes, so a late report about an
+   * earlier one is ignored. Stopping and starting it again keeps it.
+   */
   attempt: z.string().max(100).optional(),
   error: z.string().max(5000).optional(),
 });
 export type PreviewState = z.infer<typeof previewStateSchema>;
+/** Whether a preview answers now. Records from before `preview` have none. */
+export const previewOpen = (e: { preview?: PreviewState }) =>
+  !e.preview || e.preview.status === "ready";
+/** Used within the time an environment may idle, counted from its use alone. */
+export const previewInUse = (
+  e: Pick<Environment, "previewUsedAt" | "definition">,
+) =>
+  !!e.previewUsedAt &&
+  Date.now() - Date.parse(e.previewUsedAt) < e.definition.idleMinutes * 60_000;
 export const startupTimingSchema = z.object({
   startedAt: z.string().datetime(),
   /** Start milestones, measured from preparation (parallel steps can overlap). */
@@ -430,6 +451,8 @@ export interface Environment extends Entity {
   services: { port: number; target: string; url?: string }[];
   error?: string;
   lastUsedAt: string;
+  /** The preview's last request or visible panel; absent, nobody used it. */
+  previewUsedAt?: string;
   generation: number;
   previewRevision?: string;
   preview?: PreviewState;

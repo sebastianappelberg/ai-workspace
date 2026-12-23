@@ -1030,6 +1030,15 @@ export const appCalls = {
       startup: startupTimingSchema.optional(),
     }),
   ),
+  /**
+   * Whether a preview may stop now: nobody uses it and the session has no work
+   * running. If so, it is recorded as stopped at once, so later visitors ask
+   * for a start.
+   */
+  previewStop: call<{ stop: boolean }>()(
+    "/environments/:id/preview-stop",
+    z.object({ generation: z.number().int(), attempt: z.string().max(100) }),
+  ),
   sleep: call<{ ok: boolean }>()(
     "/environments/:id/sleep",
     z.object({ generation: z.number().int().optional() }),
@@ -1170,6 +1179,11 @@ export const workerCalls = {
   interrupt: call<{ ok: boolean }>()("interrupt", empty),
   terminalClose: call<{ ok: boolean }>()("terminal-close", empty),
   sleep: call<EnvironmentReport | Record<string, never>>()("sleep", empty),
+  /** Answers soon; `waiting` when tests or preparation have to finish first. */
+  startPreview: call<{ waiting: boolean }>()(
+    "start-preview",
+    z.object({ retry: z.boolean().optional() }),
+  ),
 };
 export type WorkerCalls = typeof workerCalls;
 export type WorkerCallName = keyof WorkerCalls;

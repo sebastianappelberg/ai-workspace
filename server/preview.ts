@@ -7,7 +7,9 @@ import {
 } from "node:http";
 import type { Duplex } from "node:stream";
 import httpProxy from "http-proxy";
+import { previewOpen, type Environment } from "../shared/types.ts";
 import type { Store } from "./store.ts";
+import { createPreviews, type Previews } from "./preview-use.ts";
 import { ownerHeader, previewOwnerToken, type Config } from "./auth.ts";
 import {
   previewSession,
@@ -71,7 +73,77 @@ const previewHeaders = {
   "x-content-type-options": "nosniff",
 };
 
-export function previewGateway(store: Store, config: Config) {
+/** Opening a page, not a script's request or a poll. */
+const pageVisit = (req: IncomingMessage) =>
+  req.method === "GET" &&
+  (req.headers["sec-fetch-mode"]
+    ? req.headers["sec-fetch-mode"] === "navigate"
+    : /text\/html/.test(String(req.headers.accept)));
+
+const escapeHtml = (text: string) =>
+  text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/**
+ * Answers a request with access to a preview that isn't open. Only a page
+ * visit starts it: tabs left open keep reconnecting and polling, which would
+ * otherwise start every preview again right after it stopped.
+ */
+async function answerClosed(
+  previews: Previews,
+  environment: Environment,
+  role: PreviewRole,
+  req: IncomingMessage,
+  res: ServerResponse,
+) {
+  const failed = environment.preview?.status === "failed";
+  const headers = {
+    "Cache-Control": "no-store",
+    ...(failed ? {} : { "Retry-After": "2" }),
+  };
+  if (!pageVisit(req)) {
+    res.writeHead(503, { ...headers, "Content-Type": "text/plain" });
+    return res.end(
+      failed
+        ? "This preview did not start."
+        : "This preview is not running. Opening its page starts it.",
+    );
+  }
+  let detail = "This page opens the application by itself.";
+  if (failed)
+    // The error quotes the application's log, which is the owner's alone.
+    detail =
+      role === "owner"
+        ? `${environment.preview?.error ?? ""}\n\nStart it again from the Preview panel of its session.`
+        : "Its owner can start it again.";
+  else {
+    try {
+      previews.use(environment.id);
+      if ((await previews.start(environment.id)).waiting)
+        detail =
+          "It starts once the tests or other work running in its session finish. This page then opens the application by itself.";
+    } catch (error) {
+      if (role === "owner")
+        detail = `${(error as Error).message}\n\nThis page keeps trying.`;
+    }
+  }
+  const title = failed
+    ? "This preview did not start"
+    : "This preview is starting…";
+  res.writeHead(503, {
+    ...headers,
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+  });
+  res.end(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">${failed ? "" : '<meta http-equiv="refresh" content="2">'}<title>${title}</title><style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:44rem;margin:15vh auto;padding:0 1.5rem}p{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body><h1>${title}</h1><p role="status">${escapeHtml(detail)}</p></body></html>`,
+  );
+}
+
+export function previewGateway(
+  store: Store,
+  config: Config,
+  previews = createPreviews(store),
+) {
   const proxy = httpProxy.createProxyServer({
     ws: true,
     changeOrigin: true,
@@ -86,27 +158,25 @@ export function previewGateway(store: Store, config: Config) {
     const role =
       env &&
       env.status === "ready" &&
-      (!env.preview || env.preview.status === "ready") &&
       previewAccess(store, id, port, cookies(req)[previewCookie(config)]);
     if (!env || !role) return;
     const service = env.services.find((x) => x.port === port);
     if (service && !previewTarget(service.target, config)) return;
-    if (service) {
-      store.put("environments", {
-        ...env,
-        lastUsedAt: new Date().toISOString(),
-      });
+    if (service)
       return {
-        target: service.target,
-        headers: vouch(
-          req,
-          config,
-          id,
-          role,
-          new URL(config.previewOrigin!).protocol,
-        ),
+        env,
+        role,
+        options: {
+          target: service.target,
+          headers: vouch(
+            req,
+            config,
+            id,
+            role,
+            new URL(config.previewOrigin!).protocol,
+          ),
+        },
       };
-    }
   }
   proxy.on("proxyReq", (p) => {
     p.removeHeader("authorization");
@@ -143,7 +213,12 @@ export function previewGateway(store: Store, config: Config) {
       if (!service) {
         res.writeHead(403);
         res.end("Preview access denied or environment unavailable");
-      } else proxy.web(req, res, service);
+      } else if (!previewOpen(service.env))
+        void answerClosed(previews, service.env, service.role, req, res);
+      else {
+        previews.use(service.env.id);
+        proxy.web(req, res, service.options);
+      }
       return true;
     },
     upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
@@ -151,8 +226,16 @@ export function previewGateway(store: Store, config: Config) {
       if (!match) return false;
       const service = target(req);
       const origin = `${config.previewOrigin!.startsWith("https:") ? "https" : "http"}://${req.headers.host}`;
-      if (!service || req.headers.origin !== origin) socket.destroy();
-      else proxy.ws(req, socket, head, service);
+      if (
+        !service ||
+        !previewOpen(service.env) ||
+        req.headers.origin !== origin
+      )
+        socket.destroy();
+      else {
+        previews.use(service.env.id);
+        proxy.ws(req, socket, head, service.options);
+      }
       return true;
     },
     close() {
@@ -170,7 +253,12 @@ const doorCookie = (port: number) => `workbench_door_${port}`;
  * as private as the embedded one. The application receives the Host as sent,
  * including subdomains, and its own cookies and headers untouched.
  */
-export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
+export function previewDoors(
+  store: Store,
+  config: Config,
+  host = "127.0.0.1",
+  previews = createPreviews(store),
+) {
   const servers = new Map<number, Server>();
   const blocked = new Set<number>();
   const proxy = httpProxy.createProxyServer({ ws: true, xfwd: false });
@@ -181,7 +269,6 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
       res.end("Preview is starting or unavailable. Inspect session logs.");
     } else res.destroy();
   });
-  const touched = new Map<string, number>();
   function entry(listening: number, hostname: string) {
     const found = store
       .all("environments")
@@ -213,7 +300,6 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
     if (
       !found ||
       found.env.status !== "ready" ||
-      (found.env.preview && found.env.preview.status !== "ready") ||
       !previewTarget(found.service.target, config)
     )
       return { found: undefined };
@@ -230,14 +316,6 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
         cookies(req)[doorCookie(listening)],
       );
     if (role) {
-      const last = touched.get(found.env.id) ?? 0;
-      if (Date.now() - last > 60_000) {
-        touched.set(found.env.id, Date.now());
-        store.put("environments", {
-          ...found.env,
-          lastUsedAt: new Date().toISOString(),
-        });
-      }
       const value = String(req.headers.cookie || "")
         .split(";")
         .filter((part) => !/^\s*workbench_door(?:_\d+)?\s*=/.test(part))
@@ -308,6 +386,9 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
       res.writeHead(401, { "Content-Type": "text/plain" });
       return res.end("Open this preview from the workbench.");
     }
+    if (!previewOpen(found.env))
+      return void answerClosed(previews, found.env, role, req, res);
+    previews.use(found.env.id);
     proxy.web(req, res, {
       target: found.service.target,
       headers: vouch(req, config, found.env.id, role, found.home.protocol),
@@ -329,6 +410,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
     if (
       !found ||
       !role ||
+      !previewOpen(found.env) ||
       !origin ||
       Number(origin.port) !== listening ||
       !(
@@ -337,6 +419,7 @@ export function previewDoors(store: Store, config: Config, host = "127.0.0.1") {
       )
     )
       return socket.destroy();
+    previews.use(found.env.id);
     proxy.ws(req, socket, head, {
       target: found.service.target,
       headers: vouch(req, config, found.env.id, role, found.home.protocol),

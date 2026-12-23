@@ -279,9 +279,9 @@ for (const start of ["preview", ""]) {
     const r = new Runtime(
       { root, repositoryRoot: root, image: "test" },
       async (cmd, args) => {
-        if (cmd === "docker" && args[0] === "exec" && args[2] === "sh") {
-          scripts.push(args[4]);
-          if (args[4] === "exit 1")
+        if (cmd === "docker" && args[0] === "exec" && args.at(-3) === "sh") {
+          scripts.push(args.at(-1)!);
+          if (args.at(-1) === "exit 1")
             return { code: 1, stdout: "", stderr: "invalid refresh command" };
         }
         return {
@@ -1967,6 +1967,7 @@ async function deferredPreviewFixture() {
     start: "preview",
     refresh: "build",
     ports: [5173],
+    previewAlwaysOn: true,
   };
   return {
     runtime,
@@ -2873,8 +2874,8 @@ test("a ready runtime whose preview was built from another tree rebuilds it on p
   const r = new Runtime(
     { root, repositoryRoot: root, image: "test" },
     async (cmd, args) => {
-      if (cmd === "docker" && args[0] === "exec" && args[2] === "sh")
-        scripts.push(args[4]);
+      if (cmd === "docker" && args[0] === "exec" && args.at(-3) === "sh")
+        scripts.push(args.at(-1)!);
       if (cmd === "git")
         return {
           code: 0,

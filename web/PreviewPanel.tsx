@@ -1,10 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Monitor, MoreHorizontal, RotateCw } from "lucide-react";
-import type { Session, SessionView } from "../shared/types.ts";
+import {
+  previewOpen,
+  type Session,
+  type SessionView,
+} from "../shared/types.ts";
 import { PopoverMenu, closeMenu } from "./Primitives.tsx";
 import { operationLine, operationOpen } from "./Status.tsx";
 import type { ActionRunner, Panel } from "./app-types.ts";
 import { Icon, Select, api } from "./ui.tsx";
+
+/** Whether this browser tab is the one shown, not one in the background. */
+function usePageVisible() {
+  const [visible, setVisible] = useState(!document.hidden);
+  useEffect(() => {
+    const changed = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, []);
+  return visible;
+}
 
 export function PreviewPanel({
   path,
@@ -36,6 +51,27 @@ export function PreviewPanel({
   const previewAsked = useRef(0);
   // Why Reload last failed; the page it meant to replace stays meanwhile.
   const [previewError, setPreviewError] = useState("");
+  const status = e.preview?.status;
+  // In view, the preview starts if it stopped, and is kept from stopping.
+  const watched =
+    usePageVisible() && shown && e.status === "ready" && status !== "none";
+  const [start, setStart] = useState<{ waiting?: boolean; error?: string }>({});
+  useEffect(() => {
+    if (!watched) return;
+    let current = true;
+    const use = () =>
+      api<{ waiting: boolean }>(`${path}/preview/use`, "POST", {}).then(
+        (v) => current && setStart(v),
+        (error) => current && setStart({ error: (error as Error).message }),
+      );
+    void use();
+    // A start waiting for tests is asked for again until it begins.
+    const timer = setInterval(use, status === "stopped" ? 3000 : 30_000);
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [path, watched, status]);
   /**
    * Asks for a preview address. Reloading keeps the page already shown,
    * with its in-page state, until a replacement address arrives, and says
@@ -66,12 +102,7 @@ export function PreviewPanel({
   useEffect(() => {
     setShared("");
     setPreviewError("");
-    if (
-      shown &&
-      e.status === "ready" &&
-      (!e.preview || e.preview.status === "ready") &&
-      port
-    )
+    if (shown && e.status === "ready" && previewOpen(e) && port)
       void askPreview();
     else {
       previewAsked.current++;
@@ -88,6 +119,7 @@ export function PreviewPanel({
     e.previewRevision,
     port,
   ]);
+  const opening = status === "starting" || status === "stopped";
   return (
     <div className="preview-panel">
       <div className="panel-toolbar">
@@ -96,9 +128,9 @@ export function PreviewPanel({
             className={`status-dot ${e.status === "ready" ? "idle" : "paused"}`}
           />
           {e.status === "ready"
-            ? e.preview?.status === "starting"
+            ? opening
               ? "Preview starting"
-              : e.preview?.status === "failed"
+              : status === "failed"
                 ? "Preview unavailable"
                 : "Environment running"
             : e.status}
@@ -118,13 +150,13 @@ export function PreviewPanel({
             </Select>
             <button
               aria-label="Reload preview"
-              disabled={!!e.preview && e.preview.status !== "ready"}
+              disabled={!previewOpen(e)}
               title="Reload preview page"
               onClick={() => void askPreview({ reload: true })}
             >
               <Icon icon={RotateCw} />
             </button>
-            {(!e.preview || e.preview.status === "ready") &&
+            {status !== "failed" &&
               (e.services.find((x) => x.port === port)?.url || preview) && (
                 <a
                   className="open-tab"
@@ -168,7 +200,7 @@ export function PreviewPanel({
                 </>
               )}
               <button
-                disabled={!!e.preview && e.preview.status !== "ready"}
+                disabled={status === "failed"}
                 onClick={() =>
                   void action(async () => {
                     const v = await api<{ url: string }>(
@@ -216,7 +248,7 @@ export function PreviewPanel({
           {previewError}
         </p>
       )}
-      {shown && preview && (!e.preview || e.preview.status === "ready") ? (
+      {shown && preview && previewOpen(e) ? (
         <iframe
           title="Live application preview"
           src={preview}
@@ -243,18 +275,32 @@ export function PreviewPanel({
             <Icon icon={Monitor} className="illustration-icon" />
           </div>
           <h3>
-            {e.preview?.status === "starting"
+            {opening
               ? "Your preview is starting."
               : "Your application, right here."}
           </h3>
           <p>
             {e.preview?.error ||
               e.error ||
-              (e.preview?.status === "starting"
-                ? "You can keep working while the application starts."
+              (opening
+                ? start.error ||
+                  (start.waiting
+                    ? "It starts once the tests or other work running in this session finish."
+                    : "You can keep working while the application starts.")
                 : "") ||
               "Keep a preview open while you discuss, experiment, and make changes."}
           </p>
+          {e.status === "ready" && status === "failed" && (
+            <button
+              onClick={() =>
+                void action(() =>
+                  api(`${path}/preview/use`, "POST", { retry: true }),
+                )
+              }
+            >
+              Start again
+            </button>
+          )}
           {!e.definition.start && (
             <button onClick={setup}>Configure start command</button>
           )}

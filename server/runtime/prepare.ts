@@ -24,6 +24,7 @@ import { previewOwnerToken } from "../auth.ts";
 import { containerPidsArg } from "../execution.ts";
 import { engineOf } from "../validation.ts";
 import { endLeftTests } from "./files-validation.ts";
+import { rebuild } from "./preview.ts";
 import {
   PreviewTimeout,
   hash,
@@ -69,7 +70,16 @@ export async function tryReuseReady(
     d.refresh && d.refreshOnPrepare !== false && state.previewTree
       ? await host.workTree(id)
       : undefined;
-  if (tree && tree !== state.previewTree) return { state, stalePreview: true };
+  // A stopped or failed one builds the current files when it starts.
+  if (
+    tree &&
+    tree !== state.previewTree &&
+    !(
+      !d.previewAlwaysOn &&
+      ["stopped", "failed"].includes(state.preview?.status ?? "")
+    )
+  )
+    return { state, stalePreview: true };
   if (state.preview?.status === "starting") host.resumePreviewCheck(id);
   return { state, stalePreview: false };
 }
@@ -376,17 +386,16 @@ export async function runSetupSeedRefresh(
   rmSync(seeding, { force: true });
   if (definition.refresh && definition.refreshOnPrepare !== false) {
     phase("Rebuilding the preview", definition.refresh);
-    const rebuilt = await host.exec(id, definition.refresh);
-    ensure(
-      rebuilt.code === 0,
-      `Preview rebuild failed:\n${rebuilt.output.slice(-3000)}`,
-    );
+    await rebuild(host, id, definition.refresh);
     // A preview still running from an earlier attempt serves the old build.
     await host.stopPreview(id);
   }
 }
 
-/** Starts the preview process, records published services, and awaits or defers readiness. */
+/**
+ * Records published services and, unless the preview starts on demand, starts
+ * its process and awaits or defers readiness.
+ */
 export async function startAndPublishPreview(
   host: RuntimeHost,
   id: string,
@@ -397,10 +406,13 @@ export async function startAndPublishPreview(
   deferPreview: boolean,
   phase: PreparePhase,
 ) {
-  if (definition.start) {
+  // On demand it starts later, except where the caller proves that it opens.
+  const start = !!definition.previewAlwaysOn || fullPreviewWait;
+  if (definition.start && start) {
     phase("Starting the preview", definition.start);
     await host.startPreview(id, definition.start);
-  }
+  } else if (existsSync(resolve(host.directory(id), "logs", "preview.pid")))
+    await host.stopPreview(id);
   const name = host.name(id);
   const bind = host.config.publishHost ? "0.0.0.0:" : "127.0.0.1:";
   for (const port of definition.start ? definition.ports : []) {
@@ -422,6 +434,7 @@ export async function startAndPublishPreview(
     JSON.stringify(definition) + (await host.git(id, ["rev-parse", "HEAD"])),
   );
   const repeat =
+    start &&
     !fullPreviewWait &&
     state.services.length > 0 &&
     state.previewTimeout === attempt;
@@ -431,7 +444,7 @@ export async function startAndPublishPreview(
       "It did not open last time with this code and definition.",
     );
   state.preview = {
-    status: state.services.length ? "starting" : "none",
+    status: !state.services.length ? "none" : start ? "starting" : "stopped",
     attempt: randomUUID(),
   };
   if (!(await host.merging(id))) {
@@ -440,7 +453,7 @@ export async function startAndPublishPreview(
   }
   state.status = "ready";
   state.startup!.workspaceMs = Date.now() - started;
-  if (!deferPreview) {
+  if (start && !deferPreview) {
     try {
       await host.awaitPreview(
         id,
@@ -594,7 +607,10 @@ export async function prepareSession(
     phase("Rebuilding the preview", prepared.definition.refresh);
     return host.refreshPreview(session.id);
   }
-  if (!deferPreview && prepared.preview?.status === "starting")
+  if (
+    (!deferPreview && prepared.preview?.status === "starting") ||
+    (fullPreviewWait && prepared.preview?.status === "stopped")
+  )
     return host.waitForPreview(session.id);
   return prepared;
 }

@@ -102,6 +102,7 @@ describe("preview waits", { concurrency: true }, () => {
         ports: [5173],
         refresh: "npm run build",
         start: "npm start",
+        previewAlwaysOn: true,
       };
       const steps: string[] = [];
       const phase = (title: string) => steps.push(title);
@@ -135,7 +136,8 @@ describe("preview waits", { concurrency: true }, () => {
         .map((a) =>
           a.at(-1) === "npm run build"
             ? "refresh"
-            : a.some((x) => x.includes("signal.SIGTERM"))
+            : // Not the clean-up before a build, which looks for its mark alone.
+              a.some((x) => /signal\.SIGTERM/.test(x) && /PREVIEW=1/.test(x))
               ? "stop"
               : undefined,
         )

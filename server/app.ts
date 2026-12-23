@@ -26,6 +26,7 @@ import { installSetup } from "./setup.ts";
 import { createPush } from "./push.ts";
 import { WorkerGateway, type Gateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
+import { createPreviews } from "./preview-use.ts";
 import {
   previewCookie,
   previewExchange,
@@ -55,6 +56,8 @@ export function createApp(
   doorOpen: (port: number) => boolean = () => true,
   fetcher: typeof fetch = fetch,
   operationsData?: OperationsData,
+  /** Shared with the gateway and doors, which see most of the use. */
+  previews = createPreviews(store, gateway),
 ) {
   const app = new Hono<AppEnv>();
   const domain = new Domain(store);
@@ -222,6 +225,7 @@ export function createApp(
     subSessions,
     approvals,
     push,
+    previews,
   });
   // Updates of the installation itself (server/index.ts relays them).
   const hostNotice = createHostNotices(

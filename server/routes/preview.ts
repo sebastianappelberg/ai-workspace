@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { previewOpen } from "../../shared/types.ts";
 import { ensure } from "../domain.ts";
 import { now } from "../store.ts";
 import {
@@ -10,9 +11,19 @@ import {
 import { session, type App, type AppDeps } from "./context.ts";
 
 export function registerPreviewRoutes(app: App, deps: AppDeps) {
-  const { store, config, doorOpen, actions } = deps;
+  const { store, config, doorOpen, actions, previews } = deps;
   const { env } = actions;
 
+  // The owner has the preview in view: that counts as use, and starts it if it
+  // stopped. One that failed starts again only when they ask with `retry`.
+  app.post("/api/sessions/:id/preview/use", async (c) => {
+    const s = session(deps, c);
+    const { retry } = z
+      .object({ retry: z.boolean().optional() })
+      .parse(await c.req.json());
+    previews.use(s.id);
+    return c.json(await previews.start(s.id, retry));
+  });
   app.post("/api/sessions/:id/preview", async (c) => {
     const s = session(deps, c);
     ensure(config.previewOrigin, "Configure a separate preview origin");
@@ -23,7 +34,7 @@ export function registerPreviewRoutes(app: App, deps: AppDeps) {
     const e = env(s);
     ensure(
       e.status === "ready" &&
-        (!e.preview || e.preview.status === "ready") &&
+        previewOpen(e) &&
         e.services.some((x) => x.port === port),
       "Preview service is unavailable",
       409,
@@ -34,7 +45,7 @@ export function registerPreviewRoutes(app: App, deps: AppDeps) {
     const url = previewHost(config, s.id, port);
     url.pathname = "/__auth";
     url.searchParams.set("token", token);
-    store.put("environments", { ...e, lastUsedAt: now() });
+    previews.use(s.id);
     return c.json({ url: url.toString() });
   });
   // Every owner visit to a session's own address passes through here: the

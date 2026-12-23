@@ -375,6 +375,21 @@ const modules: Record<string, Module> = {
     builtins: ["crypto"],
     exposes: "all",
   },
+  // Who uses a session's preview, and starting it through the worker: shared
+  // by the application, route handlers, and preview gateway/doors.
+  previewUse: {
+    files: ["server/preview-use.ts"],
+    imports: [
+      "server/gateway.ts",
+      "server/protocol.ts",
+      "server/store.ts",
+      "shared/",
+      "contract/",
+    ],
+    packages: [],
+    builtins: [],
+    exposes: "all",
+  },
   // What answers a reverse proxy rather than a visitor: whether a hostname may
   // get a certificate, and whether requests arrive as they were sent.
   frontDoor: {
@@ -399,6 +414,7 @@ const modules: Record<string, Module> = {
       "server/github.ts",
       "server/host-update.ts",
       "server/preview-grants.ts",
+      "server/preview-use.ts",
       "server/protocol.ts",
       "server/push.ts",
       "server/quotas.ts",

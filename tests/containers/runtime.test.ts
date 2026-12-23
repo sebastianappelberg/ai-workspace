@@ -240,6 +240,7 @@ test("Vite hot reload observes atomic editor saves through a warm runtime", asyn
     ...defaultDefinition(),
     setup: "npm install",
     start: "npm run dev",
+    previewAlwaysOn: true,
     test: "",
     ports: [5173],
   };
@@ -474,6 +475,7 @@ test("warm preview, PostgreSQL data, isolated parallel sessions, sleep/resume an
       readFileSync("examples/database.environment.json", "utf8"),
     );
     definition.image = image;
+    definition.previewAlwaysOn = true;
     // Disposable fixtures exercise container restarts, not host power loss.
     // Avoid slow initdb fsyncs through the nested engine's overlay filesystem.
     definition.services[0].environment.POSTGRES_INITDB_ARGS = "--no-sync";
@@ -879,6 +881,7 @@ test("compiled preview refresh serves edited source without recreating runtime o
     const definition = {
       ...defaultDefinition(),
       start: "exec python3 -u server.py",
+      previewAlwaysOn: true,
       refresh:
         "test ! -e tmp/refresh-failure && mkdir -p tmp && cp label.txt tmp/compiled && printf x >> tmp/build-count",
       setup: "",

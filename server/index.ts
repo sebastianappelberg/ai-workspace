@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { frontDoor } from "./front-door.ts";
 import { previewDoors, previewGateway } from "./preview.ts";
+import { createPreviews } from "./preview-use.ts";
 import { Store } from "./store.ts";
 import { migrate } from "./migrations.ts";
 import { acquireInstallation } from "./installation.ts";
@@ -40,7 +41,13 @@ const github = createGitHubConnection(store, config.dataDir);
 const gateway = new WorkerGateway(workerUrl, config.workerToken || "");
 // Each session's own address is served by the workbench, which lets in only
 // its owner and holders of a share link.
-const doors = previewDoors(store, config, process.env.HOST || "127.0.0.1");
+const previews = createPreviews(store, gateway);
+const doors = previewDoors(
+  store,
+  config,
+  process.env.HOST || "127.0.0.1",
+  previews,
+);
 // Collected observations live beside the database, not in it.
 const operationsData = new OperationsData(
   resolve(config.dataDir, "operations.sqlite"),
@@ -59,6 +66,7 @@ const app = createApp(
     doors.listening,
     fetch,
     operationsData,
+    previews,
   ),
   // The application's own Domain: automations installed the schedule tick
   // on it, so recovery fires due schedules. A second Domain would not.
@@ -86,7 +94,7 @@ function serve() {
 const developing = process.env.WORKBENCH_DEV_UI === "true";
 if (!developing) serveBuiltUi(app);
 const listener = getRequestListener(app.fetch);
-const preview = previewGateway(store, config);
+const preview = previewGateway(store, config, previews);
 const door = frontDoor(config);
 // Only hosted installations set the port (deploy/ai-workspace.service).
 const askPort = Number(process.env.TLS_ASK_PORT || 0);

@@ -3,6 +3,7 @@
 // claims (operationInputs). The application has already checked who may make
 // a call and holds the session for an operation; the worker acts on the
 // records it was sent.
+import { setTimeout as delay } from "node:timers/promises";
 import { saveProjectData } from "./data-snapshots.ts";
 import { DomainError } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
@@ -132,6 +133,14 @@ const handlers: Handlers = {
   async sleep({ runtime }, { session }) {
     const state = await runtime.sleep(session.id);
     return state ? environmentReport(state) : {};
+  },
+  async startPreview({ runtime }, { session }, { retry }) {
+    return {
+      waiting: await Promise.race([
+        runtime.openPreview(session.id, retry === true).then(() => false),
+        delay(1000, true),
+      ]),
+    };
   },
 };
 const byPath = new Map(

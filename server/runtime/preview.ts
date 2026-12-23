@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
 import { idSchema } from "../../shared/types.ts";
-import { endLeftTests } from "./files-validation.ts";
+import { endLeftTests, testsMayRun } from "./files-validation.ts";
 import {
   PreviewTimeout,
   type RuntimeHost,
@@ -17,7 +17,12 @@ import {
 
 export type PreviewCheckMap = Map<
   string,
-  { controller: AbortController; promise: Promise<void> }
+  {
+    controller: AbortController;
+    promise: Promise<void>;
+    /** A start on demand: resolves once it has the session to itself. */
+    begun?: Promise<void>;
+  }
 >;
 
 const loopbackOnly = 3;
@@ -97,7 +102,10 @@ export function cancelPreviewCheck(checks: PreviewCheckMap, id: string) {
 export async function stopPreviewChecks(checks: PreviewCheckMap) {
   const active = [...checks.values()];
   for (const check of active) check.controller.abort();
-  await Promise.all(active.map((check) => check.promise));
+  // A start may still build for minutes; the next worker runs it again.
+  await Promise.all(
+    active.map((check) => (check.begun ? undefined : check.promise)),
+  );
 }
 
 export function resumePreviewCheck(
@@ -110,8 +118,28 @@ export function resumePreviewCheck(
     state?.status === "ready" &&
     state.preview?.status === "starting" &&
     !checks.has(id)
-  )
-    beginPreviewCheck(host, checks, id, state, host.previewWait.start);
+  ) {
+    if (state.previewLaunching) launchPreview(host, checks, id);
+    else beginPreviewCheck(host, checks, id, state, host.previewWait.start);
+  }
+}
+
+/** Runs one check or start per session; whoever else asks shares it. */
+function track(
+  checks: PreviewCheckMap,
+  id: string,
+  work: (signal: AbortSignal) => Promise<void>,
+  begun?: Promise<void>,
+) {
+  const controller = new AbortController();
+  const promise = work(controller.signal)
+    .catch(() => {
+      // State is retained on disk; maintenance retries publishing it if the app restarts.
+    })
+    .finally(() => {
+      if (checks.get(id)?.controller === controller) checks.delete(id);
+    });
+  checks.set(id, { controller, promise, begun });
 }
 
 export function beginPreviewCheck(
@@ -123,55 +151,272 @@ export function beginPreviewCheck(
   timeoutKey?: string,
 ) {
   if (checks.has(id)) return;
-  const controller = new AbortController();
-  const promise = (async () => {
-    let error: string | undefined;
-    try {
-      await host.awaitPreview(id, state.services, timeout, controller.signal);
-    } catch (failure) {
-      if (controller.signal.aborted) return;
-      error = redact(String(failure)).slice(-5000);
-    }
-    if (controller.signal.aborted) return;
-    const updated = await host.lock(id, async () => {
-      const current = host.state(id);
-      if (
-        controller.signal.aborted ||
-        current?.status !== "ready" ||
-        current.generation !== state.generation ||
-        current.preview?.attempt !== state.preview?.attempt
-      )
-        return;
-      current.preview = {
-        ...current.preview,
-        status: error ? "failed" : "ready",
-        error,
-      };
-      if (current.startup)
-        current.startup.previewMs =
-          Date.now() - Date.parse(current.startup.startedAt);
-      if (error && timeoutKey) current.previewTimeout = timeoutKey;
-      else delete current.previewTimeout;
-      return host.save(id, current);
-    });
-    if (updated) await host.onPreviewChanged?.(id, updated);
-  })()
-    .catch(() => {
-      // State is retained on disk; maintenance retries publishing it if the app restarts.
-    })
-    .finally(() => {
-      if (checks.get(id)?.controller === controller) checks.delete(id);
-    });
-  checks.set(id, { controller, promise });
+  track(checks, id, (signal) =>
+    settlePreview(
+      host,
+      id,
+      state,
+      // When one started on demand began is not kept across a worker restart.
+      state.startup && state.definition.previewAlwaysOn
+        ? Date.parse(state.startup.startedAt)
+        : undefined,
+      signal,
+      timeout,
+      timeoutKey,
+    ),
+  );
 }
 
-/** Used only when a caller actually needs a ready preview. */
+/** Waits for the started preview, then records and reports how it went. */
+async function settlePreview(
+  host: RuntimeHost,
+  id: string,
+  state: RuntimeState,
+  since: number | undefined,
+  signal: AbortSignal,
+  timeout: number,
+  timeoutKey?: string,
+) {
+  let error: string | undefined;
+  try {
+    await host.awaitPreview(id, state.services, timeout, signal);
+  } catch (failure) {
+    if (signal.aborted) return;
+    error = redact(String(failure)).slice(-5000);
+  }
+  if (signal.aborted) return;
+  const updated = await host.lock(id, async () => {
+    const current = host.state(id);
+    if (
+      signal.aborted ||
+      current?.status !== "ready" ||
+      current.generation !== state.generation ||
+      current.preview?.attempt !== state.preview?.attempt
+    )
+      return;
+    // One that never opened serves nobody, but may still hold memory.
+    if (error && !current.definition.previewAlwaysOn)
+      // The next start ends what this could not.
+      await host.stopPreview(id).catch(() => {});
+    current.preview = {
+      ...current.preview,
+      status: error ? "failed" : "ready",
+      error,
+    };
+    if (current.startup && since)
+      current.startup.previewMs = Date.now() - since;
+    if (error && timeoutKey) current.previewTimeout = timeoutKey;
+    else delete current.previewTimeout;
+    return host.save(id, current);
+  });
+  if (updated) await host.onPreviewChanged?.(id, updated);
+}
+
+/**
+ * Starts a stopped preview in the background, unless a start or check already
+ * runs. Only an explicit `retry` starts one that failed, so a page that keeps
+ * reloading never repeats a failure. Resolves once the start has the session
+ * to itself: tests, preparation and other changes to it go first.
+ */
+export async function openPreview(
+  host: RuntimeHost,
+  checks: PreviewCheckMap,
+  id: string,
+  retry = false,
+) {
+  const state = host.state(id);
+  ensure(
+    state?.status === "ready",
+    "Prepare the environment before using its preview",
+    409,
+  );
+  resumePreviewCheck(host, checks, id);
+  if (
+    !checks.has(id) &&
+    (state.preview?.status === "stopped" ||
+      (retry && state.preview?.status === "failed"))
+  )
+    launchPreview(host, checks, id);
+  await checks.get(id)?.begun;
+}
+
+function launchPreview(host: RuntimeHost, checks: PreviewCheckMap, id: string) {
+  let begin!: () => void;
+  const begun = new Promise<void>((done) => (begin = done));
+  track(
+    checks,
+    id,
+    async (signal) => {
+      let since: number | undefined, told: Promise<unknown> | undefined;
+      const launched = await host
+        .lock(id, async () => {
+          const state = host.state(id);
+          if (
+            signal.aborted ||
+            state?.status !== "ready" ||
+            !["stopped", "failed", "starting"].includes(
+              state.preview?.status ?? "",
+            ) ||
+            // Nothing starts beside tests an earlier worker left behind.
+            testsMayRun(host, id)
+          )
+            return;
+          since = Date.now();
+          const starting = host.save(id, {
+            ...state,
+            preview: {
+              status: "starting",
+              attempt: state.preview?.attempt ?? randomUUID(),
+            },
+            previewLaunching: true,
+          });
+          told = host.onPreviewChanged?.(id, starting).catch(() => {});
+          begin();
+          const { start, refresh, refreshOnPrepare } = starting.definition;
+          try {
+            await host.stopPreview(id);
+            // Undefined while a merge is unfinished: then the application
+            // starts as it was last built.
+            const tree = await host.workTree(id);
+            if (
+              refresh &&
+              refreshOnPrepare !== false &&
+              tree &&
+              tree !== starting.previewTree
+            )
+              await rebuild(host, id, refresh);
+            if (signal.aborted) return;
+            await host.startPreview(id, start);
+            return host.save(id, {
+              ...starting,
+              previewLaunching: undefined,
+              // Left unbuilt, the files still have to pass `refresh` after
+              // the next turn that changes them.
+              previewTree:
+                refresh && refreshOnPrepare === false
+                  ? starting.previewTree
+                  : (tree ?? starting.previewTree),
+            });
+          } catch (error) {
+            // This worker is leaving, and the next one starts it again.
+            if (signal.aborted) return;
+            return host.save(id, {
+              ...starting,
+              previewLaunching: undefined,
+              preview: {
+                ...starting.preview!,
+                status: "failed",
+                error: redact(String(error)).slice(-5000),
+              },
+            });
+          }
+        })
+        .finally(begin);
+      await told;
+      if (!launched) return;
+      if (launched.preview?.status === "failed")
+        await host.onPreviewChanged?.(id, launched);
+      else
+        await settlePreview(
+          host,
+          id,
+          launched,
+          since,
+          signal,
+          host.previewWait.start,
+        );
+    },
+    begun,
+  );
+}
+
+/** Variables that mark the processes of a preview and of its build. */
+const previewMark = "WORKBENCH_PREVIEW";
+const buildMark = "WORKBENCH_PREVIEW_BUILD";
+
+/** Runs the definition's build for the preview; every build goes through here. */
+export async function rebuild(host: RuntimeHost, id: string, refresh: string) {
+  // One a stopped worker left runs on in the container; two would write the
+  // same output.
+  await endAll(host, id, [buildMark]);
+  const result = await host.exec(id, refresh, buildMark);
+  writeFileSync(
+    resolve(host.directory(id), "logs", "refresh.log"),
+    result.output,
+  );
+  ensure(
+    result.code === 0,
+    `Preview rebuild failed:\n${result.output.slice(-3000)}`,
+  );
+}
+
+/**
+ * Stops a preview nobody uses, keeping the container, addresses, data and
+ * backing services. A busy session is left for later, and so is a preview
+ * whose port something else holds: what the start command didn't start,
+ * stopping it can't end either. The application decides with `permit`, which
+ * also records the stop, so a visitor from then on asks for a start instead of
+ * meeting a closed port. Work that begins after that waits for the session's
+ * lock before it relies on the preview.
+ */
+export async function stopUnusedPreview(
+  host: RuntimeHost,
+  checks: PreviewCheckMap,
+  id: string,
+  permit: (current: {
+    generation: number;
+    attempt: string;
+  }) => Promise<boolean>,
+) {
+  if (host.hasLock(id) || checks.has(id)) return;
+  await host.lock(id, async () => {
+    const state = host.state(id);
+    if (
+      state?.status !== "ready" ||
+      state.definition.previewAlwaysOn ||
+      state.preview?.status !== "ready" ||
+      !state.preview.attempt ||
+      testsMayRun(host, id)
+    )
+      return;
+    const { attempt } = state.preview;
+    const own = await host.run("docker", [
+      ...inRuntime(host, id),
+      ownsPortsScript(state.definition.ports),
+    ]);
+    if (own.code || !(await permit({ generation: state.generation, attempt })))
+      return;
+    // Saved first, and kept if ending it fails or its answer is lost: a dead
+    // preview is never shown as ready, and the next start ends what is left.
+    host.save(id, { ...state, preview: { status: "stopped", attempt } });
+    await host.stopPreview(id);
+  });
+}
+
+/**
+ * After a turn's changes: the preview opens, and `refresh` built the current
+ * files, also for a watching server whose starts skip it. Files already built
+ * at the start are not built again.
+ */
+export async function checkPreview(
+  host: RuntimeHost,
+  checks: PreviewCheckMap,
+  id: string,
+) {
+  // One already starting may have read the files before the last change.
+  await checks.get(id)?.promise;
+  const state = host.state(id);
+  if (state?.services.length) await host.waitForPreview(id);
+  if (state?.definition.refresh) await host.refreshPreview(id);
+}
+
+/** Used only when a caller actually needs a ready preview: starts it too. */
 export async function waitForPreview(
   host: RuntimeHost,
   checks: PreviewCheckMap,
   id: string,
 ) {
-  resumePreviewCheck(host, checks, id);
+  await openPreview(host, checks, id, true);
   await checks.get(id)?.promise;
   const state = host.state(id);
   ensure(
@@ -204,9 +449,10 @@ export async function startPreview(
   // A stale pid would read as an exited preview until the new one is written.
   rmSync(resolve(host.directory(id), "logs", "preview.pid"), { force: true });
   const script =
+    // Every process it starts inherits the mark, by which it is stopped.
     "import os,subprocess\nlog=open('/session-logs/preview.log','a')\np=subprocess.Popen(" +
     JSON.stringify(start) +
-    ",shell=True,stdout=log,stderr=log,start_new_session=True)\nopen('/session-logs/preview.pid','w').write(str(p.pid))\ncode=p.wait()\nlog.write('\\nPreview process exited with code '+str(code)+'\\n');log.flush()";
+    ",shell=True,stdout=log,stderr=log,start_new_session=True,env={**os.environ,'WORKBENCH_PREVIEW':'1'})\nopen('/session-logs/preview.pid','w').write(str(p.pid))\ncode=p.wait()\nlog.write('\\nPreview process exited with code '+str(code)+'\\n');log.flush()";
   await host.docker([
     "exec",
     "-d",
@@ -292,14 +538,86 @@ export async function awaitPreview(
   }
 }
 
-export async function stopPreview(host: RuntimeHost, id: string) {
-  await host.run("docker", [
-    "exec",
-    host.name(id),
-    "python3",
-    "-c",
-    "import os,signal,time; p='/session-logs/preview.pid'; pid=int(open(p).read()) if os.path.isfile(p) else 0\nif pid>1:\n try: os.killpg(pid,signal.SIGTERM)\n except ProcessLookupError: pass\n for _ in range(100):\n  try: os.killpg(pid,0)\n  except ProcessLookupError: break\n  time.sleep(0.05)\n else:\n  try: os.killpg(pid,signal.SIGKILL)\n  except ProcessLookupError: pass",
+// `running()` finds everything a command started: whatever carries a mark, the
+// preview's process group in the pid file and all their descendants, so a service
+// that made its own group or lost its parent is found too.
+const findScript = (marks: string[]) => `import os,signal,time
+try: root=${marks.includes(previewMark) ? "int(open('/session-logs/preview.pid').read())" : 0}
+except (OSError,ValueError): root=0
+known=set()
+def running():
+ procs={}
+ for n in filter(str.isdigit,os.listdir('/proc')):
+  try:
+   s=open('/proc/'+n+'/stat').read(); f=s[s.rindex(')')+2:].split()
+   if f[0] in 'ZX': continue
+   try: marked=not {${marks.map((mark) => `b'${mark}=1'`).join()}}.isdisjoint(open('/proc/'+n+'/environ','rb').read().split(b'\\0'))
+   except OSError: marked=False
+   procs[int(n)]=(int(f[1]),int(f[2]),marked)
+  except (OSError,ValueError): continue
+ found={q for q,(_,g,m) in procs.items() if m or q in known or (root>1 and root in (q,g))}
+ while True:
+  more={q for q,(parent,_,_) in procs.items() if parent in found}-found
+  if not more: break
+  found|=more
+ known.update(found)
+ return found
+`;
+/** Ends them; exits 1 if any survives. */
+const endScript = (marks: string[]) => `${findScript(marks)}
+def end(sig,seconds):
+ sent=set(); deadline=time.monotonic()+seconds
+ while True:
+  left=running()
+  if not left: return True
+  if time.monotonic()>deadline: return False
+  for q in left-sent:
+   try: os.kill(q,sig)
+   except ProcessLookupError: pass
+  sent|=left
+  time.sleep(0.05)
+exit(0 if end(signal.SIGTERM,10) or end(signal.SIGKILL,5) else 1)`;
+/** Exits 1 if anything but the preview listens on its ports. */
+const ownsPortsScript = (ports: number[]) => `${findScript([previewMark])}
+listening=set()
+for f in ('/proc/net/tcp','/proc/net/tcp6'):
+ try: rows=open(f).read().splitlines()[1:]
+ except OSError: continue
+ for x in map(str.split,rows):
+  if x[3]=='0A' and int(x[1].rsplit(':',1)[1],16) in ${JSON.stringify(ports)}: listening.add('socket:['+x[9]+']')
+for q in running():
+ d='/proc/%d/fd/'%q
+ try: names=os.listdir(d)
+ except OSError: continue
+ for n in names:
+  try: listening.discard(os.readlink(d+n))
+  except OSError: pass
+exit(1 if listening else 0)`;
+
+const inRuntime = (host: RuntimeHost, id: string) => [
+  "exec",
+  host.name(id),
+  "python3",
+  "-c",
+];
+async function endAll(host: RuntimeHost, id: string, marks: string[]) {
+  const ended = await host.run("docker", [
+    ...inRuntime(host, id),
+    endScript(marks),
   ]);
+  ensure(
+    ended.code === 0,
+    `The earlier preview processes did not end. ${redact(ended.stderr).trim().slice(-1000)}`.trim(),
+    503,
+  );
+}
+
+/**
+ * Ends what the start command started, and a build a stopped worker left, which
+ * would race the next setup or start. Fails if any of it survives.
+ */
+export async function stopPreview(host: RuntimeHost, id: string) {
+  await endAll(host, id, [previewMark, buildMark]);
   rmSync(resolve(host.directory(id), "logs", "preview.pid"), { force: true });
 }
 
@@ -327,6 +645,8 @@ export async function refreshPreview(
     ]);
     if (alive.code || alive.stdout.trim() !== "true")
       return host.save(id, { ...state, status: "sleeping", services: [] });
+    // Nothing serves the old files; its next start builds the current ones.
+    if (!force && state.preview?.status === "stopped") return state;
     ensure(
       !(await host.merging(id)),
       "Resolve merge conflicts before rebuilding the preview",
@@ -339,19 +659,10 @@ export async function refreshPreview(
       return state;
     }
     if (state.definition.refresh) {
-      const result = await host.exec(id, state.definition.refresh);
-      writeFileSync(
-        resolve(host.directory(id), "logs", "refresh.log"),
-        result.output,
-      );
-      // The preview still serves the previous build: the next preparation
-      // must rebuild instead of reporting the environment ready.
-      if (result.code) host.save(id, { ...state, status: "failed" });
-      ensure(
-        result.code === 0,
-        `Preview rebuild failed:\n${result.output.slice(-3000)}`,
-      );
       try {
+        // If it fails, the preview still serves the previous build: the next
+        // preparation must rebuild instead of reporting it ready.
+        await rebuild(host, id, state.definition.refresh);
         await stopPreview(host, id);
         await startPreview(host, id, state.definition.start);
         await host.awaitPreview(id, state.services);
@@ -364,12 +675,13 @@ export async function refreshPreview(
       ...state,
       previewTree: tree,
       previewRevision: String(Date.now()),
-      preview: state.definition.refresh
-        ? {
-            status: state.services.length ? "ready" : "none",
-            attempt: randomUUID(),
-          }
-        : state.preview,
+      ...(state.definition.refresh && {
+        previewLaunching: undefined,
+        preview: {
+          status: state.services.length ? "ready" : "none",
+          attempt: randomUUID(),
+        },
+      }),
     });
     // Saving an edit for a watcher does not prove its HTTP port has opened.
     resumePreviewCheck(host, checks, id);

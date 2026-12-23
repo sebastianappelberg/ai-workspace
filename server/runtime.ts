@@ -95,6 +95,8 @@ import {
   awaitPreview,
   beginPreviewCheck,
   cancelPreviewCheck,
+  checkPreview,
+  openPreview,
   publicUrl,
   refreshPreview,
   resumePreviewCheck,
@@ -102,6 +104,7 @@ import {
   startPreview,
   stopPreview,
   stopPreviewChecks,
+  stopUnusedPreview,
   waitForPreview,
   type PreviewCheckMap,
 } from "./runtime/preview.ts";
@@ -215,7 +218,8 @@ export class Runtime {
       docker: (args: string[], input?: string) => this.docker(args, input),
       containers: (definition: EnvironmentDefinition) =>
         this.containers(definition),
-      exec: (id: string, script: string) => this.exec(id, script),
+      exec: (id: string, script: string, mark?: string) =>
+        this.exec(id, script, mark),
       git: (id: string, args: string[], input?: string) =>
         this.git(id, args, input),
       gitResult: (id: string, args: string[], input?: string) =>
@@ -519,6 +523,19 @@ export class Runtime {
   }
   async waitForPreview(id: string) {
     return waitForPreview(this.host, this.previewChecks, id);
+  }
+  /** Starts a stopped preview; `retry` also one that failed. */
+  async openPreview(id: string, retry = false) {
+    return openPreview(this.host, this.previewChecks, id, retry);
+  }
+  async checkPreview(id: string) {
+    return checkPreview(this.host, this.previewChecks, id);
+  }
+  async stopUnusedPreview(
+    id: string,
+    permit: Parameters<typeof stopUnusedPreview>[3],
+  ) {
+    return stopUnusedPreview(this.host, this.previewChecks, id, permit);
   }
   private async setupCache(
     id: string,
@@ -834,11 +851,13 @@ export class Runtime {
         state.definition.setup !== definition.setup ||
         state.definition.refresh !== definition.refresh ||
         state.definition.refreshOnPrepare !== definition.refreshOnPrepare ||
+        !!state.definition.previewAlwaysOn !== !!definition.previewAlwaysOn ||
         JSON.stringify(state.definition.setupCache) !==
           JSON.stringify(definition.setupCache) ||
         state.preview?.status === "starting"
       ) {
-        await this.stopPreview(id);
+        // Without a running container there is nothing to end.
+        await this.stopPreview(id).catch(() => {});
         state.status = "sleeping";
       }
       if (
@@ -988,10 +1007,11 @@ export class Runtime {
   ) {
     return validationKey(this.host, id, d, run);
   }
-  async exec(id: string, script: string) {
+  async exec(id: string, script: string, mark?: string) {
     ensure(!this.testsMayRun(id), leftTests, 409);
     const r = await this.run("docker", [
       "exec",
+      ...(mark ? ["-e", `${mark}=1`] : []),
       this.name(id),
       "sh",
       "-c",

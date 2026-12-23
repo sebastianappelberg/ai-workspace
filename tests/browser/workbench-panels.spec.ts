@@ -1592,3 +1592,164 @@ test("a failed preview reload keeps the page shown and says why", async ({
   await expect(frame).not.toHaveAttribute("src", shown!);
   await expect(page.getByText("Could not reload the preview")).toHaveCount(0);
 });
+
+/** A session whose environment is ready and whose preview is stopped. */
+async function stoppedPreview(
+  request: APIRequestContext,
+  origin: string,
+  requestId: string,
+  error?: string,
+) {
+  const headers = { origin };
+  const state = await (await request.get("/api/state")).json();
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: state.projects[0].id,
+        prompt: "Preview on demand",
+        requestId,
+      },
+    })
+  ).json();
+  await request.post(`/api/sessions/${session.id}/environment/prepare`, {
+    headers,
+  });
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get(`/api/sessions/${session.id}`)).json())
+          .environment.status,
+    )
+    .toBe("ready");
+  // Its own address opens a moment after the environment is ready.
+  const { environment } = await (
+    await request.get(`/api/sessions/${session.id}`)
+  ).json();
+  const door = new URL(environment.services[0].url).port;
+  await expect
+    .poll(() =>
+      request.get(`http://127.0.0.1:${door}/`).then(
+        () => true,
+        () => false,
+      ),
+    )
+    .toBe(true);
+  const stop = (error?: string) =>
+    request.post("/api/test/stop-preview", {
+      headers,
+      data: { sessionId: session.id, error },
+    });
+  await stop(error);
+  const starts = async () =>
+    (await request.get(`/api/test/preview-starts/${session.id}`)).json();
+  return { session, stop, starts };
+}
+
+test("opening the panel starts a stopped preview and shows it once it answers", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const { session, stop, starts } = await stoppedPreview(
+    request,
+    baseURL!,
+    "preview-opens",
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await page.goto("/");
+  const frame = page.frameLocator('iframe[title="Live application preview"]');
+  await expect(
+    frame.getByRole("heading", { name: "Interactive preview" }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  // Another panel needs no preview.
+  await stop();
+  await page.waitForTimeout(300);
+  expect(await starts()).toBe(0);
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  await expect(
+    page.getByText("Your preview is starting.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Preview starting", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    frame.getByRole("heading", { name: "Interactive preview" }),
+  ).toBeVisible();
+  expect(await starts()).toBe(1);
+  // One that stops under the open panel starts again by itself.
+  await stop();
+  await expect(
+    page.getByText("Your preview is starting.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    frame.getByRole("heading", { name: "Interactive preview" }),
+  ).toBeVisible();
+});
+
+test("a preview that fails to start says why and starts again only when asked", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const error = "Preview process exited before port 5173 opened.";
+  const { session, starts } = await stoppedPreview(
+    request,
+    baseURL!,
+    "preview-start-fails",
+    error,
+  );
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await page.goto("/");
+  await expect(page.getByText(error, { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(error, { exact: true })).toBeVisible();
+  expect(await starts()).toBe(1);
+  await page.getByRole("button", { name: "Start again", exact: true }).click();
+  await expect(
+    page.getByText("Your preview is starting.", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText(error, { exact: true })).toBeVisible();
+  expect(await starts()).toBe(2);
+});
+
+test("a share link starts a stopped preview for its visitor, a bad link does not", async ({
+  request,
+  browser,
+  baseURL,
+}) => {
+  const { session, starts } = await stoppedPreview(
+    request,
+    baseURL!,
+    "preview-share-starts",
+  );
+  const { url } = await (
+    await request.post(`/api/sessions/${session.id}/preview/share`, {
+      headers: { origin: baseURL! },
+      data: { port: 5173 },
+    })
+  ).json();
+  const visitor = await browser.newContext();
+  const page = await visitor.newPage();
+  const forged = new URL(url);
+  forged.searchParams.set("token", "0".repeat(64));
+  expect((await page.goto(forged.href))!.status()).toBe(403);
+  expect(await starts()).toBe(0);
+  await page.goto(url);
+  await expect(
+    page.getByRole("heading", { name: "This preview is starting…" }),
+  ).toBeVisible();
+  // The page refreshes by itself until the application answers.
+  await expect(
+    page.getByRole("heading", { name: "Interactive preview" }),
+  ).toBeVisible();
+  expect(await starts()).toBe(1);
+  await visitor.close();
+});

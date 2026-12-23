@@ -70,11 +70,14 @@ import {
   type EnvironmentDeps,
 } from "./worker-environment.ts";
 import { z } from "zod";
-import type {
-  CiReport,
-  HarnessLoginState,
-  HarnessModel,
-  Job,
+import {
+  previewInUse,
+  type CiReport,
+  type Environment,
+  type HarnessLoginState,
+  type HarnessModel,
+  type Job,
+  type Session,
 } from "../shared/types.ts";
 
 const url = process.env.WORKSPACE_URL || "http://127.0.0.1:3080",
@@ -574,6 +577,12 @@ const status = (value: "ready" | "draining" | "stopping") =>
     }),
     ...workerHealth(config.root),
   });
+/** Whether the session had work when it was listed. */
+const working = (s: Session, e: Environment) =>
+  !!s.writer ||
+  !!s.activeExecutionId ||
+  e.operation?.status === "queued" ||
+  e.operation?.status === "running";
 /** Environments that idled or were archived go to sleep. */
 async function sleepIdle(environments: Environments) {
   for (const { environment: e, session: s, project } of environments) {
@@ -596,10 +605,7 @@ async function sleepIdle(environments: Environments) {
     if (
       ["ready", "failed"].includes(e.status) &&
       (idle || archived || runtime.testsMayRun(s.id)) &&
-      !s.writer &&
-      !s.activeExecutionId &&
-      e.operation?.status !== "queued" &&
-      e.operation?.status !== "running" &&
+      !working(s, e) &&
       !terminals.active(s.id)
     ) {
       try {
@@ -614,6 +620,21 @@ async function sleepIdle(environments: Environments) {
           throw error;
       });
     }
+  }
+}
+/** Stops previews nobody uses; the application checks use and work again. */
+async function stopUnusedPreviews(environments: Environments) {
+  for (const { environment: e, session: s } of environments) {
+    if (stopping) return;
+    if (working(s, e) || previewInUse(e)) continue;
+    await runtime
+      .stopUnusedPreview(
+        s.id,
+        async (current) => (await app("previewStop", current, s.id)).stop,
+      )
+      .catch((error) =>
+        console.error(`Stopping the preview: ${redact(String(error))}`),
+      );
   }
 }
 /** Environments, storage, quotas and status, about every 20 seconds. */
@@ -631,6 +652,8 @@ async function maintenance() {
       .catch((e) => console.error(`Storage maintenance: ${redact(String(e))}`))
       .finally(() => (engineMaintenance = undefined));
   }
+  // Last: a stop takes seconds, and what sleeps is decided on the listing.
+  await stopUnusedPreviews(environments);
 }
 /**
  * Follows GitHub Actions on the commit a main merge pushed, at a modest pace,

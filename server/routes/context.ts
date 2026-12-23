@@ -10,6 +10,7 @@ import type { createWorkspace } from "../workspace.ts";
 import type { SubSessions } from "../sub-sessions.ts";
 import type { Approvals } from "../approvals.ts";
 import type { createPush } from "../push.ts";
+import type { Previews } from "../preview-use.ts";
 import type { HarnessLoginState, Provider } from "../../shared/types.ts";
 
 export type { AppEnv };
@@ -40,6 +41,7 @@ export interface AppDeps {
   subSessions: SubSessions;
   approvals: Approvals;
   push: ReturnType<typeof createPush>;
+  previews: Previews;
   logins: LoginState;
 }
 

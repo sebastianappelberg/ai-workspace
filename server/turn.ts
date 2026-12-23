@@ -1174,24 +1174,6 @@ async function checkAndFix(
       await s.evidence(report(environmentError));
     }
     const changed = revision !== s.checkpointRevision;
-    // A failed rebuild is a check failure the agent gets to fix.
-    let refreshError: string | undefined;
-    if (
-      e.editable &&
-      changed &&
-      state.definition.refresh &&
-      !(await runtime.merging(id)) &&
-      state.status === "ready" &&
-      !stopped()
-    ) {
-      try {
-        state = await runtime.refreshPreview(id);
-      } catch (error) {
-        refreshError = redact((error as Error).message).slice(-20_000);
-        state = runtime.state(id) ?? state;
-      }
-      await s.evidence(report(refreshError));
-    }
     conflictPaths =
       e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
     question =
@@ -1205,11 +1187,6 @@ async function checkAndFix(
           step: "definition",
           detail: `The environment definition you last applied was not saved to the project:\n${pending.proof.error ?? ""}`,
         });
-      else if (refreshError)
-        failures.push({
-          step: "preview",
-          detail: `Rebuilding the preview after your changes failed (${state.definition.refresh}):\n${refreshError}`,
-        });
       else if (state.status === "failed")
         failures.push({
           step: "environment",
@@ -1218,22 +1195,7 @@ async function checkAndFix(
             state.preview?.error ||
             "Environment preparation failed; read operation logs.",
         });
-      // A turn that changed code or the environment leaves its preview working.
-      if (
-        !failures.length &&
-        state.status === "ready" &&
-        state.services.length &&
-        (changed || turn.attempts.length)
-      )
-        try {
-          state = await runtime.waitForPreview(id);
-        } catch (error) {
-          state = runtime.state(id) ?? state;
-          failures.push({
-            step: "preview",
-            detail: `${(error as Error).message}\nRead operation logs (preview.log) for the start command's output.`,
-          });
-        }
+      const prepared = !failures.length && state.status === "ready";
       if (
         state.status !== "failed" &&
         shouldRunFullTests(job, changed, state.definition) &&
@@ -1266,6 +1228,29 @@ async function checkAndFix(
               detail: `$ ${state.definition.test}\nExit code: ${test.code}${test.status === "timed_out" ? " (timed out)" : ""}\n${test.output}`,
             });
         }
+      }
+      // A turn that changed code or the environment leaves a preview that
+      // opens. Checked after the tests, so the two don't share the container's
+      // memory, and also when they failed: one fix round then gets both. With
+      // merge conflicts left in the files there is nothing to check yet.
+      if (
+        prepared &&
+        (changed || turn.attempts.length) &&
+        !stopped() &&
+        !(await runtime.merging(id))
+      ) {
+        let error: string | undefined;
+        try {
+          await runtime.checkPreview(id);
+        } catch (failure) {
+          error = redact((failure as Error).message).slice(-20_000);
+          failures.push({
+            step: "preview",
+            detail: `The preview does not open after your changes:\n${error}\nRead operation logs (preview.log, refresh.log) for the output of the start and refresh commands.`,
+          });
+        }
+        state = runtime.state(id) ?? state;
+        await s.evidence(report(error));
       }
     }
     if (

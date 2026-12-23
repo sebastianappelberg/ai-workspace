@@ -66,14 +66,29 @@ test(
     assert.match(fix, /compile error in main\.go/);
     assert.ok(
       r.activity.some((a) =>
-        /Validation failed \(Preview\); fixing, round 1 of 2/.test(a.title),
+        /Validation failed \(Test command, Preview\); fixing, round 1 of 2/.test(
+          a.title,
+        ),
       ),
     );
-    // The test ran only once the rebuild worked.
+    // One round got both failures: the tests run first, then the rebuild.
+    assert.match(fix, /## Test command/);
     assert.deepEqual(
       r.tests.map((t) => t.content.split("\n")[0]),
-      ["Exit code: 0"],
+      ["Exit code: 1", "Exit code: 0"],
     );
+  },
+);
+
+test(
+  "a changed turn checks its preview after the tests",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const r = await turn(1, [], true, { start: "serve", ports: [5173] });
+    assert.equal(r.completed.status, "succeeded", JSON.stringify(r.completed));
+    const steps = r.steps.filter((s, i, all) => s !== all[i - 1]);
+    // Also when the tests failed. It then stays up until the turn ends.
+    assert.deepEqual(steps, ["stopped", "test", "starting", "ready", "test"]);
   },
 );
 

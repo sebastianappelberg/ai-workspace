@@ -269,6 +269,7 @@ test("a stable preview door protects the runtime and survives replacing it", asy
     image,
     ports: [4173],
     start: "python3 -m http.server 4173 --bind 0.0.0.0",
+    previewAlwaysOn: true,
   };
   const project = projectFor(`port-project-${id}`, definition);
   const store = new Store();
@@ -509,6 +510,7 @@ test("pre-merge tests cut short end with their container, whatever they started,
     image,
     setup: "echo x >> /repo/.cache/setups",
     start: "exec python3 -m http.server 5173 --bind 0.0.0.0",
+    previewAlwaysOn: true,
     test: "",
     testBeforeMerge: "env -i setsid sleep 7777 & sleep 8888",
     volumes: [{ name: "home", mount: "/data" }],
@@ -591,6 +593,7 @@ test("agents can use a prepared runtime before its delayed preview opens, and ne
     setupCache: { inputs: ["lock.txt"], directories: ["node_modules"] },
     refresh: "false",
     refreshOnPrepare: false,
+    previewAlwaysOn: true,
     start: `python3 -u -c 'import time; from http.server import HTTPServer,SimpleHTTPRequestHandler; time.sleep(2); HTTPServer(("0.0.0.0",5173),SimpleHTTPRequestHandler).serve_forever()'`,
   };
   const project = projectFor(`startup-project-${Date.now()}`, definition);
@@ -635,6 +638,183 @@ test("agents can use a prepared runtime before its delayed preview opens, and ne
   } finally {
     await r.stopPreviewChecks();
     await cleanup(r, ids, cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a preview starts on request, ends with everything it started, and starts again on the same address", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-on-demand-"));
+  // Like a launcher, the command puts its server in a group of its own, and
+  // the server ignores a polite stop.
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [4173],
+    volumes: [{ name: "home", mount: "/data" }],
+    start: `echo started >> /data/starts; setsid python3 -u -c 'import signal; from http.server import HTTPServer,SimpleHTTPRequestHandler; signal.signal(signal.SIGTERM,signal.SIG_IGN); HTTPServer(("0.0.0.0",4173),SimpleHTTPRequestHandler).serve_forever()' & sleep infinity`,
+  };
+  const id = `on-demand-${Date.now().toString(36)}`;
+  const project = projectFor(`on-demand-project-${id}`, definition);
+  const r = new Runtime({
+    root,
+    repositoryRoot: root,
+    image,
+    previewPorts: [43200, 43299],
+  });
+  const running = async (command: string) =>
+    Number(
+      await exec(
+        r,
+        id,
+        `for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done 2>/dev/null | grep -c '^${command}' || true`,
+      ),
+    );
+  const servers = () => running("python3 -u -c import signal");
+  const container = () =>
+    r.docker([
+      "inspect",
+      "--format",
+      "{{.Id}} {{.State.StartedAt}}",
+      r.name(id),
+    ]);
+  try {
+    const f = fixture(id, definition, project);
+    const { state, error } = await r.prepareChecked(f);
+    assert.equal(error, undefined);
+    assert.equal(state.preview?.status, "stopped");
+    const before = await container();
+    const { target } = state.services[0];
+    const refused = () => assert.rejects(fetch(target));
+    await refused();
+    // A process beside the preview is none of its business.
+    await r.docker(["exec", "-d", r.name(id), "sleep", "987654"]);
+    for (let round = 0; round < 2; round++) {
+      await Promise.all([r.openPreview(id), r.waitForPreview(id)]);
+      assert.equal((await fetch(target)).status, 200);
+      assert.equal(await servers(), 1);
+      await r.stopUnusedPreview(id, async () => true);
+      assert.equal(r.state(id)?.preview?.status, "stopped");
+      assert.equal(await servers(), 0);
+      await refused();
+    }
+    assert.equal(await container(), before);
+    assert.deepEqual(r.state(id)?.services, state.services);
+    assert.deepEqual(r.state(id)?.publicPorts, state.publicPorts);
+    assert.equal(await exec(r, id, "cat /data/starts"), "started\nstarted");
+    assert.equal(await running("sleep 987654"), 1);
+  } finally {
+    await r.stopPreviewChecks();
+    await cleanup(r, [id], cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a preview whose port the start command's own processes don't hold runs on whole, and still restarts", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-foreign-port-"));
+  // Like `docker compose up -d`: what serves has no tie to the command left.
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [4173],
+    volumes: [{ name: "home", mount: "/data" }],
+    start: `echo started >> /data/starts; sh -c 'env -i PATH="$PATH" setsid python3 -m http.server 4173 --bind 0.0.0.0 &'; sleep 765432`,
+  };
+  const id = `foreign-port-${Date.now().toString(36)}`;
+  const project = projectFor(`foreign-port-project-${id}`, definition);
+  const r = new Runtime({
+    root,
+    repositoryRoot: root,
+    image,
+    previewPorts: [43400, 43499],
+  });
+  try {
+    await r.prepareChecked(fixture(id, definition, project));
+    const { services } = await r.waitForPreview(id);
+    await r.stopUnusedPreview(id, () => assert.fail("asked to stop"));
+    assert.equal(r.state(id)?.preview?.status, "ready");
+    assert.equal((await fetch(services[0].target)).status, 200);
+    // The command itself was not ended either.
+    await exec(
+      r,
+      id,
+      `for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done 2>/dev/null | grep -q '^sleep 765432'`,
+    );
+    r.save(id, {
+      ...r.state(id)!,
+      preview: { ...r.state(id)!.preview!, status: "failed" },
+    });
+    assert.equal((await r.waitForPreview(id)).preview?.status, "ready");
+    assert.equal(await exec(r, id, "cat /data/starts"), "started\nstarted");
+  } finally {
+    await r.stopPreviewChecks();
+    await cleanup(r, [id], cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a build left by a stopped worker ends before the next one starts", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-left-build-"));
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [4173],
+    volumes: [{ name: "home", mount: "/data" }],
+    setup: "true",
+    // The build told to hang puts its work in a group of its own.
+    refresh:
+      "echo built >> /data/builds; if rm /data/hang 2>/dev/null; then setsid sleep 876543 & wait; fi",
+    start: "exec python3 -m http.server 4173 --bind 0.0.0.0",
+  };
+  const id = `left-build-${Date.now().toString(36)}`;
+  const project = projectFor(`left-build-project-${id}`, definition);
+  const make = () =>
+    new Runtime({
+      root,
+      repositoryRoot: root,
+      image,
+      previewPorts: [43300, 43399],
+    });
+  const r = make(),
+    next = make();
+  const hanging = async () =>
+    Number(
+      await exec(
+        next,
+        id,
+        `for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done 2>/dev/null | grep -c '^sleep 876543' || true`,
+      ),
+    );
+  try {
+    assert.equal(
+      (await r.prepareChecked(fixture(id, definition, project))).error,
+      undefined,
+    );
+    await exec(r, id, "touch /data/hang");
+    writeFileSync(resolve(r.repo(id), "edit.txt"), "new");
+    await r.openPreview(id);
+    for (let i = 0; i < 100 && !(await hanging()); i++) await delay(100);
+    assert.equal(await hanging(), 1);
+    await r.stopPreviewChecks();
+    assert.equal((await next.waitForPreview(id)).preview?.status, "ready");
+    assert.equal(await hanging(), 0);
+    assert.equal(await exec(next, id, "wc -l < /data/builds"), "3");
+    // So does one left behind when the next worker prepares again first,
+    // because dependency files changed.
+    await exec(r, id, "touch /data/hang");
+    await next.stopUnusedPreview(id, async () => true);
+    writeFileSync(resolve(r.repo(id), "edit.txt"), "newer");
+    await r.openPreview(id);
+    for (let i = 0; i < 100 && !(await hanging()); i++) await delay(100);
+    assert.equal(await hanging(), 1);
+    await r.stopPreviewChecks();
+    writeFileSync(resolve(r.directory(id), "setup.stale"), "");
+    const again = await next.prepareChecked(fixture(id, definition, project));
+    assert.equal(again.error, undefined);
+    assert.equal(await hanging(), 0);
+    assert.equal(await exec(next, id, "wc -l < /data/builds"), "5");
+  } finally {
+    await next.stopPreviewChecks();
+    await cleanup(next, [id], cacheVolumes(project.id));
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -128,7 +128,10 @@ function EnvironmentForm({
         that run once per merge or draft PR instead: after its review passes and
         before anything is published. Failures go back to the agent. Watching
         development servers can set <code>refreshOnPrepare: false</code>
-        to skip the initial build while retaining explicit rebuilds. To reuse
+        to skip the initial build while retaining explicit rebuilds. The preview
+        starts when someone opens it and stops after <code>idleMinutes</code>
+        without use; set <code>previewAlwaysOn: true</code> to keep it running
+        with the environment, for an application that is slow to start. To reuse
         installed dependencies across sessions, set <code>setupCache</code> with
         tracked input files and ignored directories, for example{" "}
         <code>
@@ -190,7 +193,7 @@ export function ContextPanel({
                 Workspace ready after{" "}
                 {((e.startup.workspaceMs ?? 0) / 1000).toFixed(1)} seconds.
                 {e.startup.previewMs !== undefined &&
-                  ` Preview checked after ${(e.startup.previewMs / 1000).toFixed(1)} seconds.`}
+                  ` ${e.definition.previewAlwaysOn ? "Preview checked after" : "The preview last opened in"} ${(e.startup.previewMs / 1000).toFixed(1)} seconds.`}
               </p>
               <table>
                 <thead>

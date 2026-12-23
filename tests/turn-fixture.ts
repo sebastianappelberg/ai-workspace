@@ -71,6 +71,7 @@ if(args.includes('workbench.role=agent')) {
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:round?'Fix attempt '+round+'.':'Saved edit.'}}));
  process.exit(0);
 }
+if(args[0]==='port') { console.log('0.0.0.0:'+process.env.FIX_FIXTURE_PORT); process.exit(0); }
 if(args[0]==='exec' && args.includes('build-preview')) {
  if(fs.existsSync(path.join(repo,'round-0.txt')) && !fs.existsSync(path.join(repo,'fixed.txt'))) { console.log('compile error in main.go'); process.exit(2); }
  process.exit(0);
@@ -99,6 +100,7 @@ exec '${git}' "$@"
     "workbench.role=agent",
     "build-preview",
     "validate",
+    "port",
   ]);
   writeFileSync(
     resolve(root, "fixture-auth.json"),
@@ -200,6 +202,10 @@ exec '${git}' "$@"
       EXECUTION_DIR: resolve(root, "runtime"),
       CODEX_AUTH_FILE: resolve(root, "fixture-auth.json"),
       FIX_FIXTURE_ROOT: root,
+      // The fixture's own server also plays the application in the preview.
+      FIX_FIXTURE_PORT: String(port),
+      // Its container always exists, so no local address is ever chosen.
+      PUBLISH_HOST: "127.0.0.1",
     },
   });
   let output = "";
@@ -239,6 +245,14 @@ exec '${git}' "$@"
       tests: requests
         .map((r) => r.body.systemArtifact)
         .filter((a) => a?.kind === "test"),
+      /** Test results, and what was reported about the preview. */
+      steps: requests.flatMap(({ path, body }) =>
+        body.systemArtifact?.kind === "test"
+          ? ["test"]
+          : path === "/environments/fix-session/preview"
+            ? [body.preview.status as string]
+            : [],
+      ),
       summaries: requests
         .map((r) => r.body.systemArtifact)
         .filter((a) => a?.kind === "summary"),

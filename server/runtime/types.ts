@@ -25,7 +25,10 @@ export interface RuntimeState {
   services: { port: number; target: string; url?: string }[];
   previewRevision?: string;
   preview?: PreviewState;
+  /** Its start command has not run yet; a new worker runs it. */
+  previewLaunching?: boolean;
   startup?: StartupTiming;
+  /** The files the preview was last built from. */
   previewTree?: string;
   generation: number;
   status: Environment["status"];
@@ -265,7 +268,12 @@ export interface RuntimeHost {
   hasLock(key: string): boolean;
   docker(args: string[], input?: string): Promise<string>;
   containers(definition: EnvironmentDefinition): string[];
-  exec(id: string, script: string): Promise<{ code: number; output: string }>;
+  /** `mark` names a variable its processes carry, by which they are found. */
+  exec(
+    id: string,
+    script: string,
+    mark?: string,
+  ): Promise<{ code: number; output: string }>;
 
   git(id: string, args: string[], input?: string): Promise<string>;
   gitResult(
@@ -372,6 +380,7 @@ export interface RuntimeHost {
     previous?: Record<string, number>,
   ): Promise<Record<string, number>>;
   startPreview(id: string, start: string): Promise<void>;
+  /** Fails unless nothing of it is left running. */
   stopPreview(id: string): Promise<void>;
   refreshPreview(id: string, force?: boolean): Promise<RuntimeState>;
   waitForPreview(id: string): Promise<RuntimeState>;
