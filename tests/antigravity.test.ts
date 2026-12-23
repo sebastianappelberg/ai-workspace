@@ -418,19 +418,25 @@ test("only a complete Google sign-in page is relayed, and the owner pastes its c
   );
 });
 
-test("the sign-in driver picks Google OAuth, relays the whole page once drawn, passes the code and ends once agy saved a login", async () => {
-  using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-agy-login-"));
-  const bin = resolve(dir.path, "bin"),
-    home = resolve(dir.path, "home");
-  mkdirSync(bin);
-  mkdirSync(home);
-  // Like agy: a menu, then the page, drawn in pieces (part of the address,
-  // then the line redrawn whole), and a prompt; it never exits by itself.
-  const page =
-    "https://accounts.google.com/o/oauth2/auth?client_id=fixture&code_challenge=c&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&scope=a+b&state=s";
-  writeFileSync(
-    resolve(bin, "agy"),
-    `#!/usr/bin/env python3
+// The agent image driver runs Python with a Unix pseudo-terminal.
+const driverTest = process.platform === "win32" ? test.skip : test;
+driverTest(
+  "the sign-in driver picks Google OAuth, relays the whole page once drawn, passes the code and ends once agy saved a login",
+  async () => {
+    using dir = mkdtempDisposableSync(
+      resolve(tmpdir(), "workbench-agy-login-"),
+    );
+    const bin = resolve(dir.path, "bin"),
+      home = resolve(dir.path, "home");
+    mkdirSync(bin);
+    mkdirSync(home);
+    // Like agy: a menu, then the page, drawn in pieces (part of the address,
+    // then the line redrawn whole), and a prompt; it never exits by itself.
+    const page =
+      "https://accounts.google.com/o/oauth2/auth?client_id=fixture&code_challenge=c&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&scope=a+b&state=s";
+    writeFileSync(
+      resolve(bin, "agy"),
+      `#!/usr/bin/env python3
 import json, os, sys, time
 print("\\x1b[1mHow would you like to sign in?\\x1b[0m\\n 1. Google OAuth\\n 2. Use a Google Cloud project", flush=True)
 sys.stdin.readline()
@@ -446,56 +452,59 @@ with open(os.path.join(path, "antigravity-oauth-token"), "w") as f:
   json.dump({"token": {"access_token": "a-" + code, "refresh_token": "r"}, "auth_method": "consumer"}, f)
 time.sleep(60)
 `,
-  );
-  chmodSync(resolve(bin, "agy"), 0o755);
-  const child = spawn("python3", ["-c", agyLogin], {
-    env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let output = "";
-  const exited = new Promise<number | null>((done) =>
-    child.on("close", (code) => done(code)),
-  );
-  await new Promise<void>((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(output)), 15_000);
-    child.stdout.on("data", (chunk) => {
-      output += chunk;
-      const prompt = loginPrompt("antigravity", output);
-      if (prompt) {
-        clearTimeout(timer);
-        assert.equal(prompt.url, page);
-        assert.equal(prompt.needsCode, true);
-        child.stdin.write("fixture-code\n");
-        done();
-      }
+    );
+    chmodSync(resolve(bin, "agy"), 0o755);
+    const child = spawn("python3", ["-c", agyLogin], {
+      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
+      stdio: ["pipe", "pipe", "pipe"],
     });
-  });
-  assert.equal(await exited, 0);
-  assert.match(output, /Signed in\.\n$/);
-  // agy's screen is not relayed, only the driver's own lines, and the page once.
-  assert.doesNotMatch(output, /How would you like|\x1b/);
-  assert.equal(output.split("https://").length, 2);
-  const saved = JSON.parse(
-    readFileSync(
-      resolve(home, ".gemini/antigravity-cli/antigravity-oauth-token"),
-      "utf8",
-    ),
-  );
-  assert.equal(saved.token.access_token, "a-fixture-code");
-});
+    let output = "";
+    const exited = new Promise<number | null>((done) =>
+      child.on("close", (code) => done(code)),
+    );
+    await new Promise<void>((done, fail) => {
+      const timer = setTimeout(() => fail(new Error(output)), 15_000);
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+        const prompt = loginPrompt("antigravity", output);
+        if (prompt) {
+          clearTimeout(timer);
+          assert.equal(prompt.url, page);
+          assert.equal(prompt.needsCode, true);
+          child.stdin.write("fixture-code\n");
+          done();
+        }
+      });
+    });
+    assert.equal(await exited, 0);
+    assert.match(output, /Signed in\.\n$/);
+    // agy's screen is not relayed, only the driver's own lines, and the page once.
+    assert.doesNotMatch(output, /How would you like|\x1b/);
+    assert.equal(output.split("https://").length, 2);
+    const saved = JSON.parse(
+      readFileSync(
+        resolve(home, ".gemini/antigravity-cli/antigravity-oauth-token"),
+        "utf8",
+      ),
+    );
+    assert.equal(saved.token.access_token, "a-fixture-code");
+  },
+);
 
-test("the sign-in driver also handles Continue with Google and long OAuth URLs (>400 chars)", async () => {
-  using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-agy-long-"));
-  const bin = resolve(dir.path, "bin"),
-    home = resolve(dir.path, "home");
-  mkdirSync(bin);
-  mkdirSync(home);
-  const longState = "s".repeat(180);
-  const page = `https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=884354919052-fixture.apps.googleusercontent.com&code_challenge=c&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=${longState}`;
-  assert.ok(page.length > 400);
-  writeFileSync(
-    resolve(bin, "agy"),
-    `#!/usr/bin/env python3
+driverTest(
+  "the sign-in driver also handles Continue with Google and long OAuth URLs (>400 chars)",
+  async () => {
+    using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-agy-long-"));
+    const bin = resolve(dir.path, "bin"),
+      home = resolve(dir.path, "home");
+    mkdirSync(bin);
+    mkdirSync(home);
+    const longState = "s".repeat(180);
+    const page = `https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=884354919052-fixture.apps.googleusercontent.com&code_challenge=c&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=${longState}`;
+    assert.ok(page.length > 400);
+    writeFileSync(
+      resolve(bin, "agy"),
+      `#!/usr/bin/env python3
 import json, os, shutil, sys, time
 cols = shutil.get_terminal_size((80, 24)).columns
 print("Select login method:\\n > 1. Continue with Google\\n2. Use enterprise SSO", flush=True)
@@ -511,56 +520,62 @@ with open(os.path.join(path, "antigravity-oauth-token"), "w") as f:
   json.dump({"token": {"access_token": "a-" + code, "refresh_token": "r"}, "auth_method": "consumer"}, f)
 time.sleep(60)
 `,
-  );
-  chmodSync(resolve(bin, "agy"), 0o755);
-  const child = spawn("python3", ["-c", agyLogin], {
-    env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let output = "";
-  const exited = new Promise<number | null>((done) =>
-    child.on("close", (code) => done(code)),
-  );
-  await new Promise<void>((done, fail) => {
-    const timer = setTimeout(() => fail(new Error(output)), 15_000);
-    child.stdout.on("data", (chunk) => {
-      output += chunk;
-      const prompt = loginPrompt("antigravity", output);
-      if (prompt) {
-        clearTimeout(timer);
-        assert.equal(prompt.url, page);
-        assert.equal(prompt.needsCode, true);
-        child.stdin.write("fixture-code\n");
-        done();
-      }
+    );
+    chmodSync(resolve(bin, "agy"), 0o755);
+    const child = spawn("python3", ["-c", agyLogin], {
+      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
+      stdio: ["pipe", "pipe", "pipe"],
     });
-  });
-  assert.equal(await exited, 0);
-});
+    let output = "";
+    const exited = new Promise<number | null>((done) =>
+      child.on("close", (code) => done(code)),
+    );
+    await new Promise<void>((done, fail) => {
+      const timer = setTimeout(() => fail(new Error(output)), 15_000);
+      child.stdout.on("data", (chunk) => {
+        output += chunk;
+        const prompt = loginPrompt("antigravity", output);
+        if (prompt) {
+          clearTimeout(timer);
+          assert.equal(prompt.url, page);
+          assert.equal(prompt.needsCode, true);
+          child.stdin.write("fixture-code\n");
+          done();
+        }
+      });
+    });
+    assert.equal(await exited, 0);
+  },
+);
 
-test("the sign-in driver explains an agent image without agy instead of failing with a traceback", async () => {
-  using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-agy-login-"));
-  const python = execFileSync("sh", ["-c", "command -v python3"], {
-    encoding: "utf8",
-  }).trim();
-  const child = spawn(python, ["-c", agyLogin], {
-    env: { ...process.env, HOME: dir.path, PATH: dir.path },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let output = "",
-    errors = "";
-  child.stdout.on("data", (chunk) => (output += chunk));
-  child.stderr.on("data", (chunk) => (errors += chunk));
-  const code = await new Promise<number | null>((done) =>
-    child.on("close", done),
-  );
-  assert.equal(code, 1);
-  assert.equal(errors, "");
-  assert.equal(
-    output,
-    "This agent image has no Antigravity CLI yet. Sign in again once the agent image has updated.\n",
-  );
-});
+driverTest(
+  "the sign-in driver explains an agent image without agy instead of failing with a traceback",
+  async () => {
+    using dir = mkdtempDisposableSync(
+      resolve(tmpdir(), "workbench-agy-login-"),
+    );
+    const python = execFileSync("sh", ["-c", "command -v python3"], {
+      encoding: "utf8",
+    }).trim();
+    const child = spawn(python, ["-c", agyLogin], {
+      env: { ...process.env, HOME: dir.path, PATH: dir.path },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let output = "",
+      errors = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (errors += chunk));
+    const code = await new Promise<number | null>((done) =>
+      child.on("close", done),
+    );
+    assert.equal(code, 1);
+    assert.equal(errors, "");
+    assert.equal(
+      output,
+      "This agent image has no Antigravity CLI yet. Sign in again once the agent image has updated.\n",
+    );
+  },
+);
 
 test("quota comes from agy usage: one bucket per model group with its 5-hour and weekly windows", () => {
   const skipped: string[] = [];

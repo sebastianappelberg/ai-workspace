@@ -8,8 +8,12 @@ import { DomainError } from "./domain.ts";
 import type { CodeQuery, CodeResult } from "./protocol.ts";
 // The same descriptor-relative boundary as the editor, with bounded read-only
 // ranges and discovery. No pathname is opened through a followed symlink.
-const codeScript = String.raw`import os,sys,json,stat,hashlib,time,resource
-resource.setrlimit(resource.RLIMIT_AS,(256*1024*1024,256*1024*1024))
+export const codeScript = String.raw`import os,sys,json,stat,hashlib,time,resource
+# Darwin maps shared libraries into an address space already larger than
+# this cap. Only Darwin needs a separate bound on directory discovery.
+darwin=sys.platform=='darwin'
+if not darwin:
+ resource.setrlimit(resource.RLIMIT_AS,(256*1024*1024,256*1024*1024))
 r=json.load(sys.stdin); q=r['inspection']; started=time.monotonic()
 def fail(message,status=400):
  print(json.dumps({'error':message,'status':status}));sys.exit(0)
@@ -60,10 +64,22 @@ try:
   emit(value)
  else:
   allowed=q.get('files'); selected=set(allowed) if allowed is not None else None
+  # Charge for both the path and Python object overhead. Share the budget
+  # across directories so a recursive ignored-file search stays bounded.
+  remaining=128*1024*1024
+  def bounded_names(fd,path):
+   global remaining
+   with os.scandir(fd) as entries:
+    for entry in entries:
+     timed()
+     remaining-=256+4*(len(path)+len(entry.name))
+     if remaining<0:fail('Source listing budget exceeded; narrow the source path',429)
+     yield entry.name
   def entries(path):
    fd=directory(path)
    try:
-    for name in sorted(os.listdir(fd)):
+    names=bounded_names(fd,path) if darwin else os.listdir(fd)
+    for name in sorted(names):
      timed()
      if name.rstrip('. ').lower()=='.git' or (name.lower().startswith('git~') and name[4:].isdigit()): continue
      full=(path+'/' if path else '')+name

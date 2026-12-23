@@ -149,6 +149,7 @@ export interface HarnessAdapter {
   conversation: {
     /** Where native conversation logs live, relative to the agent home. */
     root: string[];
+    /** Paths relative to root use "/" on every host. */
     matches(file: string, id: string): boolean;
     /**
      * The conversation an entry under `root` (relative, "/"-separated) holds

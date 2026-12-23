@@ -2,12 +2,15 @@
 // real Runtime and SIGKILLs itself right after one Git step, the way a crash
 // or a host restart cuts an update short: nothing after that step runs, not
 // even a `finally`. Tests then recover with a fresh Runtime on the same root.
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { Runtime } from "../server/runtime.ts";
 import { followMain, type FollowTarget } from "../server/follow-main.ts";
 import { sourceFor } from "./source-fixture.ts";
 
 export type CrashPoint = "merge" | "replay";
+// Windows does not report a child's self-termination as a POSIX signal.
+const crashExit = 137;
 const after: Record<CrashPoint, (args: string[]) => boolean> = {
   // The no-commit merge wrote its conflicts; setup isn't marked stale yet.
   merge: (args) => args.includes("merge") && args.includes("--no-commit"),
@@ -21,7 +24,7 @@ export interface Crash {
   at: CrashPoint;
 }
 
-/** Runs the update in a child that kills itself at `at`; returns how it ended. */
+/** Runs the update in a child that kills itself at `at`; checks that it died at the requested step. */
 export async function crashDuringUpdate(crash: Crash) {
   const child = spawn(
     process.execPath,
@@ -37,7 +40,8 @@ export async function crashDuringUpdate(crash: Crash) {
   const [code, signal] = await new Promise<
     [number | null, NodeJS.Signals | null]
   >((done) => child.on("exit", (c, s) => done([c, s])));
-  return { code, signal, output };
+  if (process.platform === "win32") assert.equal(code, crashExit, output);
+  else assert.equal(signal, "SIGKILL", output);
 }
 
 if (
@@ -53,7 +57,10 @@ if (
     input?: string,
   ) {
     const result = await original.call(this, id, args, input);
-    if (after[crash.at](args)) process.kill(process.pid, "SIGKILL");
+    if (after[crash.at](args)) {
+      if (process.platform === "win32") process.exit(crashExit);
+      process.kill(process.pid, "SIGKILL");
+    }
     return result;
   };
   const runtime = new Runtime(crash.config);

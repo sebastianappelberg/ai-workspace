@@ -3,7 +3,7 @@
 // This is the only place the model is invoked.
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { projectTmpfs, type Runtime } from "./runtime.ts";
 import {
   containerPidsArg,
@@ -75,15 +75,21 @@ export interface HarnessOptions {
   measured?: ExecutionContext;
 }
 
+// Match adapter paths in their portable form, keeping the native name for I/O.
+function conversationFile(root: string, harness: Provider, id: string) {
+  const { conversation } = harnesses[harness];
+  return readdirSync(root, { recursive: true, encoding: "utf8" }).find((file) =>
+    conversation.matches(file.split(sep).join("/"), id),
+  );
+}
+
 /** A native conversation's log in an agent home. */
 function harnessLog(home: string, harness: Provider, id: string | undefined) {
   const conversation = harnesses[harness].conversation;
   const root = resolve(home, ...conversation.root);
   if (!id || !existsSync(root)) return;
   try {
-    const file = readdirSync(root, { recursive: true, encoding: "utf8" }).find(
-      (f) => conversation.matches(f, id),
-    );
+    const file = conversationFile(root, harness, id);
     return file ? readFileSync(resolve(root, file)) : undefined;
   } catch (error) {
     console.error(`Conversation log: ${redact(String(error))}`);
@@ -104,12 +110,7 @@ export function conversationMissing(
   if (!conversation.idOf) return false;
   const root = resolve(home, ...conversation.root);
   try {
-    return !(
-      existsSync(root) &&
-      readdirSync(root, { recursive: true, encoding: "utf8" }).some((f) =>
-        conversation.matches(f, id),
-      )
-    );
+    return !existsSync(root) || !conversationFile(root, harness, id);
   } catch {
     return false;
   }

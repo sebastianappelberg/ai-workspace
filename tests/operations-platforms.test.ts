@@ -1884,6 +1884,8 @@ test("end to end: a real runner takes a sealed token, and no application file ev
     }
     await close(server);
     await close(api);
+    data.close();
+    store.close();
     rmSync(home, { recursive: true, force: true });
     rmSync(vaultDir, { recursive: true, force: true });
   });

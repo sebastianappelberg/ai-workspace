@@ -220,7 +220,7 @@ for (const at of ["merge", "replay"] as const)
     try {
       const before = s.setupLog();
       assert.match(before, /^\{\}/);
-      const crashed = await crashDuringUpdate({
+      await crashDuringUpdate({
         config: s.config,
         target: {
           session: { ...s.session, writer: "agent" },
@@ -230,7 +230,6 @@ for (const at of ["merge", "replay"] as const)
         },
         at,
       });
-      assert.equal(crashed.signal, "SIGKILL", crashed.output);
       assert.ok(s.r.savedUpdate(s.id), "the crash left no update record");
       const { runtime, done } = await wake(s);
       assert.equal(done.status, "succeeded", JSON.stringify(done));

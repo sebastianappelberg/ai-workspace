@@ -2027,7 +2027,7 @@ test("a worker killed mid-update leaves it for the next wake to recover, with th
     try {
       const own = await updateUnderWork(f, at);
       const oldBase = f.runtime.state("session")!.baseRevision!;
-      const crashed = await crashDuringUpdate({
+      await crashDuringUpdate({
         config: f.runtime.config,
         target: {
           session: f.session,
@@ -2037,7 +2037,6 @@ test("a worker killed mid-update leaves it for the next wake to recover, with th
         },
         at,
       });
-      assert.equal(crashed.signal, "SIGKILL", crashed.output);
       const dir = f.runtime.directory("session");
       assert.equal(
         f.runtime.savedUpdate("session")?.kind,
@@ -2155,7 +2154,7 @@ test("taking manual control through the application recovers an unfinished updat
     const f = await fixture();
     try {
       const own = await updateUnderWork(f, at);
-      const crashed = await crashDuringUpdate({
+      await crashDuringUpdate({
         config: f.runtime.config,
         target: {
           session: f.session,
@@ -2165,7 +2164,6 @@ test("taking manual control through the application recovers an unfinished updat
         },
         at,
       });
-      assert.equal(crashed.signal, "SIGKILL", crashed.output);
       const c = controlApp(f);
       if (at === "replay") {
         // Recovery can't finish (its reset fails): control is refused,

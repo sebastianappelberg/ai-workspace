@@ -378,7 +378,12 @@ async function localRuntime(
     { root, repositoryRoot: root, image: "agent" },
     async (cmd, args, options) => {
       const real = async () => {
-        if (args[0] === "stop" && args.at(-1) === r.name("one"))
+        // Only the Linux process-tree tests leave descendants behind.
+        if (
+          process.platform === "linux" &&
+          args[0] === "stop" &&
+          args.at(-1) === r.name("one")
+        )
           await killIn(r.repo("one"));
         if (args[0] !== "exec" || !args.includes("validate"))
           return docker.run(cmd, args, options);
@@ -438,7 +443,10 @@ test("a pass is reused for the same code only, never between the two commands", 
   assert.equal((await slow()).status, "superseded");
   assert.equal(runs.length, ran);
   // Nor does a run that changes them pass, however often it is asked.
-  await r.configure("one", { ...definition, testBeforeMerge: "date +%N >b" });
+  await r.configure("one", {
+    ...definition,
+    testBeforeMerge: "echo change >>b",
+  });
   for (const label of ["one", "two"]) {
     const { revision: at } = await r.checkpoint("one", label);
     const run = await slow(at);
