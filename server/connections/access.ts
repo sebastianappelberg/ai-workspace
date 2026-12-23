@@ -231,6 +231,18 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
       const known = storage.get("accessGrants", b.id);
       if (known) {
         ensure(known.ownerId === owner, "Access not found", 404);
+        // Sent again after its answer was lost, it's the same grant; signed
+        // again with other choices, it must never pass for the first.
+        ensure(
+          known.connectionId === connectionId &&
+            known.expiresAt === b.expiresAt &&
+            known.replaces === b.replaces &&
+            known.request === b.request &&
+            JSON.stringify(normalScope(known.signed)) ===
+              JSON.stringify(normalScope(b.scope)),
+          "Your earlier signature was received, with what you chose then. Go back to the list to see it, and change or revoke it there.",
+          409,
+        );
         return accessGrantView(known);
       }
       const c = connectionOf(owner, connectionId);
@@ -400,6 +412,14 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
     return storage.transaction(() => {
       const g = owned(owner, id);
       ensure(g.status === "active", "Only access in use can be narrowed", 409);
+      // Its replacement would undo the narrowing once it's verified.
+      ensure(
+        !storage
+          .all("accessGrants", { ownerId: owner, status: "verifying" })
+          .some((x) => x.replaces === id),
+        "A signature replacing this access is being checked. Go back to the list to see it once it's done.",
+        409,
+      );
       const scope = normalScope(b.scope);
       ensure(
         scopeWithin(scope, g.scope),
@@ -571,6 +591,7 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map((c) => {
         const offered = [...operationsOf(c).values()];
+        const free = describe(c.adapter)?.builtIn;
         return {
           id: c.id,
           name: c.name,
@@ -584,7 +605,12 @@ export function createConnectionAccess(ports: Ports, data: OperationsData) {
           })),
           reads: offered
             .filter((o) => o.kind === "read")
-            .map((o) => ({ id: o.id, title: o.title })),
+            .map((o) => ({
+              id: o.id,
+              title: o.title,
+              // Runs with no grant, so there's nothing to choose.
+              ...((free === "*" || free?.includes(o.id)) && { builtIn: true }),
+            })),
           writes: offered
             .filter((o) => o.kind === "write")
             .map((o) => ({

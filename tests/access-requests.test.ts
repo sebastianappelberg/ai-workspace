@@ -350,3 +350,71 @@ test("a read that isn't built in runs only under access that covers it, checked 
   );
   assert.throws(() => w.read(), /Nothing grants access/);
 });
+
+test("signing again after a lost answer never passes other choices for what was signed", () => {
+  const w = world();
+  const scope: AccessScope = {
+    resources: "*",
+    reads: ["list"],
+    writes: ["rename"],
+    autoApprove: ["rename"],
+    to: { projects: ["garden"], automations: [] },
+  };
+  const first = {
+    id: crypto.randomUUID(),
+    scope,
+    expiresAt: later(90),
+    assertion,
+  };
+  const sign = (more: object = {}) =>
+    w.access.grant(owner, w.connection.id, { ...first, ...more });
+  sign();
+  // The same again, with a new signature, is the same grant.
+  assert.equal(
+    sign({ assertion: { ...assertion, signature: "again" } }).id,
+    first.id,
+  );
+  // Anything else is refused, and the first stands as signed.
+  for (const other of [
+    { scope: { ...scope, writes: [], autoApprove: [] } },
+    { expiresAt: later(30) },
+    { replaces: crypto.randomUUID() },
+  ])
+    assert.throws(() => sign(other), {
+      status: 409,
+      message: /earlier signature was received/,
+    });
+  assert.deepEqual(w.access.get(owner, first.id).scope, scope);
+  assert.equal(w.access.list(owner).length, 1);
+});
+
+test("access isn't narrowed while a signature replacing it is checked", () => {
+  const w = world();
+  const scope: AccessScope = {
+    resources: "*",
+    reads: ["list"],
+    writes: ["rename"],
+    autoApprove: [],
+    to: { projects: ["garden"], automations: [] },
+  };
+  const g = w.active(scope);
+  const wider = crypto.randomUUID();
+  w.access.grant(owner, w.connection.id, {
+    id: wider,
+    scope: { ...scope, autoApprove: ["rename"] },
+    expiresAt: later(90),
+    assertion,
+    replaces: g.id,
+  });
+  const narrow = () =>
+    w.access.narrow(owner, g.id, { scope: { ...scope, writes: [] } });
+  assert.throws(narrow, { status: 409, message: /is being checked/ });
+  // Refused, it replaces nothing, and narrowing goes on.
+  const [job] = w.take(`access:${wider}`);
+  w.connections.jobs.report(job.id, {
+    leaseToken: job.leaseToken,
+    operation: job.operation,
+    output: { ok: false, error: "Bad signature" },
+  });
+  assert.deepEqual(narrow().scope.writes, []);
+});

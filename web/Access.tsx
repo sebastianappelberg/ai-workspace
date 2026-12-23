@@ -2,28 +2,48 @@
 // every time. Creating or widening access is signed with a passkey, here in
 // the browser, and the runner checks it; narrowing or revoking it needs only
 // the signed-in session.
-import { useEffect, useMemo, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { ChevronLeft } from "lucide-react";
 import type { Project } from "../shared/types.ts";
 import {
   accessDefaultMs,
   accessResourcesProblem,
+  distinctLabels,
   linkedResources,
   normalScope,
+  quoted,
+  scopeSentences,
   scopeWithin,
-  scopeWords,
   type AccessGrantView,
   type AccessRequest,
+  type AccessResource,
   type AccessScope,
 } from "../contract/access.ts";
-import type { ApprovalPlace, PasskeyView } from "../contract/approvals.ts";
+import type { PasskeyView } from "../contract/approvals.ts";
 import {
   passkeyError,
   prepareAccess,
   signWithPasskey,
   type Prepared,
 } from "./passkeys.ts";
-import { api } from "./ui.tsx";
+import { api, Icon, Select } from "./ui.tsx";
 
+/** The access being signed or changed, on a page of its own. */
+export interface AccessEditing {
+  connectionId: string;
+  /** A grant to change or renew. */
+  grantId?: string;
+  renew?: boolean;
+  /** What work asked for. */
+  requestId?: string;
+}
 interface AccessConnection {
   id: string;
   name: string;
@@ -35,18 +55,14 @@ interface AccessConnection {
     address?: string;
     projects: string[];
   }[];
-  reads: { id: string; title: string }[];
+  /** A built-in read runs with no access at all. */
+  reads: { id: string; title: string; builtIn?: boolean }[];
   writes: { id: string; title: string; alwaysAsks?: string }[];
 }
-/** Which automation, and where its runs work: the Workspace's work across projects. */
-function automationLabel(
-  a: { name: string; projectId: string },
-  projects: Project[],
-) {
-  const p = projects.find((x) => x.id === a.projectId);
-  return p?.scope
-    ? `Workspace automation ${a.name}`
-    : `Automation ${a.name}${p ? ` in ${p.name}` : ""}`;
+type Names = Map<string, string>;
+/** A connection with what to call each thing on it, gone ones included. */
+interface NamedConnection extends AccessConnection {
+  names: { resources: Names; operations: Names };
 }
 interface AccessState {
   connections: AccessConnection[];
@@ -54,6 +70,84 @@ interface AccessState {
   grants: AccessGrantView[];
   /** What work asked for, waiting for the owner's passkey. */
   requests: AccessRequest[];
+}
+/** The same, with the projects, and one name for each thing wherever it's shown. */
+interface NamedState extends AccessState {
+  connections: NamedConnection[];
+  projects: Project[];
+  names: { projects: Names; automations: Names };
+}
+/**
+ * Names everything access can cover so no two read the same, including what
+ * a grant or request covers that's no longer there.
+ */
+function withDistinctNames(
+  state: AccessState,
+  projects: Project[],
+): NamedState {
+  const covering = [...state.grants, ...state.requests];
+  const ids = (list: "*" | string[]) => (list === "*" ? [] : list);
+  const projectNames = distinctLabels(
+    projects.map((p) => ({
+      id: p.id,
+      name: p.archivedAt ? `${p.name} (archived)` : p.name,
+    })),
+    {
+      ids: covering.flatMap((g) => ids(g.scope.to.projects)),
+      note: "removed",
+    },
+  );
+  // Which automation, and where its runs work: the Workspace's work across
+  // projects.
+  const automations = distinctLabels(
+    state.automations.map((a) => {
+      const p = projects.find((x) => x.id === a.projectId);
+      const where = p && (p.scope ? "Workspace" : projectNames.get(p.id));
+      return { id: a.id, name: where ? `${a.name} · ${where}` : a.name };
+    }),
+    { ids: covering.flatMap((g) => g.scope.to.automations), note: "removed" },
+  );
+  return {
+    ...state,
+    projects,
+    names: { projects: projectNames, automations },
+    connections: state.connections.map((c) => {
+      const scopes = covering
+        .filter((g) => g.connectionId === c.id)
+        .map((g) => g.scope);
+      const resources = distinctLabels(c.resources, {
+        ids: scopes.flatMap((s) =>
+          s.resources === "*" ? [] : s.resources.map((r) => r.id),
+        ),
+        note: "no longer found",
+      });
+      const operations = distinctLabels(
+        [...c.reads, ...c.writes].map((o) => ({ id: o.id, name: o.title })),
+        {
+          ids: scopes.flatMap((s) => [
+            ...ids(s.reads),
+            ...s.writes,
+            ...s.autoApprove,
+          ]),
+          note: "no longer offered",
+        },
+      );
+      const titled = <T extends { id: string }>(o: T) => ({
+        ...o,
+        title: operations.get(o.id)!,
+      });
+      return {
+        ...c,
+        names: { resources, operations },
+        resources: c.resources.map((r) => ({
+          ...r,
+          name: resources.get(r.id)!,
+        })),
+        reads: c.reads.map(titled),
+        writes: c.writes.map(titled),
+      };
+    }),
+  };
 }
 const statusWords: Record<AccessGrantView["status"], string> = {
   verifying: "Checking signature",
@@ -72,6 +166,46 @@ const statusClass: Record<AccessGrantView["status"], string> = {
 const durations = [30, 90, 180, 365];
 const toggle = (list: string[], id: string, on: boolean) =>
   on ? [...new Set([...list, id])] : list.filter((x) => x !== id);
+const day = (at: string) =>
+  new Date(at).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+/** What a scope on a connection covers, in sentences with its own names. */
+function describeScope(
+  scope: AccessScope,
+  c: NamedConnection,
+  state: NamedState,
+  most?: number,
+) {
+  const named = (names: Names) => (id: string) => names.get(id) ?? id;
+  return scopeSentences(
+    scope,
+    {
+      connection: c.name,
+      resource: named(c.names.resources),
+      project: named(state.names.projects),
+      automation: named(state.names.automations),
+      operation: named(c.names.operations),
+    },
+    most,
+  );
+}
+/** What's offered, and anything already covered that no longer is: nothing
+ *  is ever signed or kept unseen. */
+function withGone<T extends { id: string }>(
+  offered: T[],
+  covered: "*" | string[],
+  gone: (id: string) => T,
+) {
+  return covered === "*"
+    ? offered
+    : [
+        ...offered,
+        ...covered.filter((id) => !offered.some((o) => o.id === id)).map(gone),
+      ];
+}
 /** Waits for the runner to check a new grant's signature. */
 async function verdict(id: string, ms = 90_000) {
   const deadline = Date.now() + ms;
@@ -86,10 +220,47 @@ async function verdict(id: string, ms = 90_000) {
   }
 }
 
+/** One checkbox or radio with its words beside it, and an optional note. */
+function Option({
+  type = "checkbox",
+  name,
+  checked,
+  onChange,
+  note,
+  children,
+}: {
+  type?: "checkbox" | "radio";
+  name?: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  note?: string;
+  children: ReactNode;
+}) {
+  const noteId = useId();
+  return (
+    <div className="access-option">
+      <label className="checkbox">
+        <input
+          type={type}
+          name={name}
+          checked={checked}
+          aria-describedby={note ? noteId : undefined}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        <span>{children}</span>
+      </label>
+      {note && (
+        <p className="hint" id={noteId}>
+          {note}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function AccessForm({
   connection,
   state,
-  projects,
   passkeys,
   existing,
   renew,
@@ -97,10 +268,10 @@ function AccessForm({
   done,
   cancel,
 }: {
-  connection: AccessConnection;
-  state: AccessState;
-  projects: Project[];
-  passkeys: PasskeyView[];
+  connection: NamedConnection;
+  state: NamedState;
+  /** Undefined until they're read. */
+  passkeys?: PasskeyView[];
   /** Access to change: narrowing saves it, widening signs a replacement. */
   existing?: AccessGrantView;
   /** Sign the same access again for longer. */
@@ -110,84 +281,141 @@ function AccessForm({
   done: (message: string) => void;
   cancel: () => void;
 }) {
-  const operable = projects.filter((p) => !p.scope && !p.archivedAt);
-  const [scope, setScope] = useState<AccessScope>(
-    request?.scope ??
-      existing?.scope ?? {
-        // The resources of the projects it's for, as they're chosen below:
-        // covering whatever the connection finds later is the owner's own
-        // choice, never the default.
-        resources: [],
-        reads: "*",
-        writes: [],
-        autoApprove: [],
-        to: { projects: [], automations: [] },
-      },
+  const [start] = useState<AccessScope | undefined>(
+    () => request?.scope ?? existing?.scope,
   );
-  const [days, setDays] = useState(accessDefaultMs / 86400_000);
-  const [prepared, setPrepared] = useState<Prepared>();
+  const group = useId();
+  // Whose work. "Some" may name none, for access that's only an automation's.
+  const [everyProject, setEveryProject] = useState(start?.to.projects === "*"),
+    [someProjects, setSomeProjects] = useState<string[]>(
+      start && start.to.projects !== "*" ? start.to.projects : [],
+    ),
+    [automations, setAutomations] = useState(start?.to.automations ?? []);
+  const toProjects = everyProject ? "*" : someProjects;
+  // New access covers the resources of the projects it's for, as they're
+  // chosen; covering whatever the connection finds later is the owner's own
+  // choice, never the default.
+  const linked = linkedResources(
+    connection.resources,
+    toProjects === "*"
+      ? "*"
+      : [
+          ...toProjects,
+          ...automations.flatMap(
+            (id) => state.automations.find((a) => a.id === id)?.projectId ?? [],
+          ),
+        ],
+  );
+  const [covers, setCovers] = useState<"linked" | "some" | "all">(
+      !start ? "linked" : start.resources === "*" ? "all" : "some",
+    ),
+    [someResources, setSomeResources] = useState<AccessResource[]>(
+      start && start.resources !== "*" ? start.resources : [],
+    );
+  const [everyRead, setEveryRead] = useState(
+      start
+        ? start.reads === "*"
+        : // Nothing to grant when every read is built in.
+          connection.reads.some((o) => !o.builtIn),
+    ),
+    [someReads, setSomeReads] = useState<string[]>(
+      start && start.reads !== "*" ? start.reads : [],
+    );
+  const [writes, setWrites] = useState(start?.writes ?? []),
+    [autoApprove, setAutoApprove] = useState(start?.autoApprove ?? []);
+  // A change keeps its expiry unless the owner picks another.
+  const [lasts, setLasts] = useState<"keep" | number>(
+    existing && !renew ? "keep" : accessDefaultMs / 86400_000,
+  );
+  const [prepared, setPrepared] = useState<Prepared & { key: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const accessId = useMemo(() => crypto.randomUUID(), []);
-  const normal = normalScope(scope);
+  const [accessId, setAccessId] = useState(() => crypto.randomUUID());
+  const live = useRef(false);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+
+  const normal = normalScope({
+    resources:
+      covers === "all" ? "*" : covers === "linked" ? linked : someResources,
+    reads: everyRead ? "*" : someReads,
+    writes,
+    autoApprove,
+    to: { projects: toProjects, automations },
+  });
+  const changing = !!existing && !renew;
+  const unchanged =
+    changing &&
+    lasts === "keep" &&
+    JSON.stringify(normal) === JSON.stringify(normalScope(existing.scope));
   // Taking away needs no passkey; anything more is a new signature.
-  const narrowing = !!existing && !renew && scopeWithin(normal, existing.scope);
-  const key = JSON.stringify([normal, days]);
+  const narrowing =
+    changing && lasts === "keep" && scopeWithin(normal, existing.scope);
+  const key = JSON.stringify([accessId, connection.credential, normal, lasts]);
   // The statement is ready before the click, as Safari requires.
   useEffect(() => {
     if (narrowing) return setPrepared(undefined);
     let cancelled = false;
-    const expiresAt = new Date(Date.now() + days * 86400_000).toISOString();
     void prepareAccess({
       accessId,
       connectionId: connection.id,
       credential: connection.credential,
       scope: normal,
-      expiresAt,
-    }).then((p) => !cancelled && setPrepared(p));
+      expiresAt:
+        lasts === "keep"
+          ? existing!.expiresAt
+          : new Date(Date.now() + lasts * 86400_000).toISOString(),
+    }).then((p) => !cancelled && setPrepared({ ...p, key }));
     return () => {
       cancelled = true;
     };
   }, [key, narrowing]);
-  // A new grant's resources follow whose work it's for, until the owner
-  // picks them.
-  const [picked, setPicked] = useState(!!(request || existing));
-  const set = (patch: Partial<AccessScope>) => {
-    const next = { ...scope, ...patch };
-    if (picked || !patch.to) return setScope(next);
-    const p = next.to.projects;
-    const automations = next.to.automations.flatMap(
-      (id) => state.automations.find((a) => a.id === id)?.projectId ?? [],
-    );
-    setScope({
-      ...next,
-      resources: linkedResources(
-        connection.resources,
-        p === "*" ? "*" : [...p, ...automations],
-      ),
-    });
-  };
-  const pick = (resources: AccessScope["resources"]) => {
-    setPicked(true);
-    setScope({ ...scope, resources });
-  };
-  // None, or more than a grant can name one by one: the server would refuse
-  // it, so the owner chooses; it's never all of them by omission.
-  const resourcesProblem = accessResourcesProblem(scope.resources);
-  const nobody =
-    scope.to.projects !== "*" &&
-    !scope.to.projects.length &&
-    !scope.to.automations.length;
+
+  const writeOptions = withGone<AccessConnection["writes"][number]>(
+    connection.writes,
+    start?.writes ?? [],
+    (id) => ({
+      id,
+      title: connection.names.operations.get(id)!,
+      alwaysAsks: "Can't run without asking while it isn't offered",
+    }),
+  );
+  // Kept from before: it may stay in a narrowing, but not be signed again.
+  const cantRun = narrowing
+    ? undefined
+    : writeOptions.find((o) => o.alwaysAsks && autoApprove.includes(o.id));
+
+  // What's still missing, in the order it's asked. No resources, or more
+  // than a grant can name one by one, is refused by the server too: it's
+  // never all of them by omission.
+  const nobody = !everyProject && !someProjects.length && !automations.length;
+  const problem = nobody
+    ? "Choose the projects or automations it's for."
+    : (accessResourcesProblem(normal.resources) ??
+      (normal.reads !== "*" && !normal.reads.length && !normal.writes.length
+        ? existing
+          ? "Choose what it may read or change, or go back and revoke it."
+          : "Choose what it may read or change."
+        : cantRun &&
+          `${cantRun.title} can't run without asking now. Choose another option for it.`));
+  const noPasskey = !narrowing && passkeys && !passkeys.length;
+
   const submit = async () => {
     setBusy(true);
     setError("");
     try {
       if (narrowing) {
-        await api(`/access/${existing!.id}/narrow`, "POST", { scope: normal });
-        return done(`Narrowed access on ${connection.name}.`);
+        await api(`/access/${existing.id}/narrow`, "POST", { scope: normal });
+        if (live.current) done(`Reduced access on ${connection.name}.`);
+        return;
       }
-      if (!prepared) throw new Error("Getting ready; try again in a moment.");
-      const assertion = await signWithPasskey(prepared, passkeys);
+      if (prepared?.key !== key)
+        throw new Error("Getting ready; try again in a moment.");
+      const assertion = await signWithPasskey(prepared, passkeys ?? []);
       await api(`/connections/${connection.id}/access`, "POST", {
         id: accessId,
         scope: normal,
@@ -197,15 +425,59 @@ function AccessForm({
         ...(request && { request: request.id }),
       });
       const g = await verdict(accessId);
-      if (g.status !== "active")
+      if (g.status !== "active") {
+        // A refused grant keeps its id, so trying again signs a new one.
+        setAccessId(crypto.randomUUID());
         throw new Error(g.error ?? "The runner refused the signature.");
-      done(`Access on ${connection.name} is active.`);
+      }
+      if (live.current) done(`Access on ${connection.name} is active.`);
     } catch (e) {
       setError(passkeyError(e));
     } finally {
       setBusy(false);
     }
   };
+
+  const { names } = state;
+  const projectOptions = withGone(
+    state.projects
+      .filter((p) => !p.scope && !p.archivedAt)
+      .map((p) => ({ id: p.id, name: names.projects.get(p.id)! })),
+    start?.to.projects ?? [],
+    (id) => ({ id, name: names.projects.get(id)! }),
+  );
+  const automationOptions = withGone(
+    state.automations.map((a) => ({
+      id: a.id,
+      name: names.automations.get(a.id)!,
+    })),
+    start?.to.automations ?? [],
+    (id) => ({ id, name: names.automations.get(id)! }),
+  );
+  const resourceOptions = withGone(
+    connection.resources.map((r) => ({
+      id: r.id,
+      name: r.name,
+      address: r.address,
+    })),
+    !start || start.resources === "*" ? [] : start.resources.map((r) => r.id),
+    (id) => ({
+      id,
+      name: connection.names.resources.get(id)!,
+      address: undefined,
+    }),
+  );
+  const builtIn = connection.reads.filter((o) => o.builtIn);
+  const readOptions = withGone<{ id: string; title: string }>(
+    connection.reads.filter(
+      (o) => !o.builtIn || (start?.reads ?? []).includes(o.id),
+    ),
+    start?.reads ?? [],
+    (id) => ({ id, title: connection.names.operations.get(id)! }),
+  );
+  const linkedNames = linked.map(
+    (r) => connection.resources.find((x) => x.id === r.id)?.name ?? r.id,
+  );
   return (
     // Not a <form>: Settings is one already, and forms don't nest.
     <div
@@ -214,227 +486,432 @@ function AccessForm({
       aria-label={`Access on ${connection.name}`}
     >
       {request && (
-        <p className="hint">
-          Asked for by work in{" "}
-          {projects.find((p) => p.id === request.projectId)?.name ??
-            "a project"}
-          : {request.reason} Change anything before you sign it.
-        </p>
+        <div className="access-asked">
+          <strong>
+            Asked for by work in{" "}
+            {names.projects.get(request.projectId) ?? "a project"}
+          </strong>
+          <p>{request.reason}</p>
+          <p className="hint">You can change anything before you sign it.</p>
+        </div>
       )}
       <fieldset>
-        <legend>Resources</legend>
-        <label>
-          <input
-            type="checkbox"
-            checked={scope.resources === "*"}
-            onChange={(e) => pick(e.target.checked ? "*" : [])}
-          />
-          All of {connection.name}, including any found later
-        </label>
-        {scope.resources !== "*" &&
-          connection.resources.map((r) => (
-            <label key={r.id}>
-              <input
-                type="checkbox"
-                checked={(scope.resources as { id: string }[]).some(
-                  (x) => x.id === r.id,
-                )}
-                onChange={(e) =>
-                  pick(
-                    e.target.checked
-                      ? [
-                          ...(scope.resources as { id: string }[]),
-                          {
-                            id: r.id,
-                            ...(r.address && { address: r.address }),
-                          },
-                        ]
-                      : (scope.resources as { id: string }[]).filter(
-                          (x) => x.id !== r.id,
-                        ),
-                  )
+        <legend>Who can use it</legend>
+        <p className="hint">
+          Covers your sessions and the Workspace's work in these projects.
+          Automations' own runs are covered only if you choose them.
+        </p>
+        <Option
+          type="radio"
+          name={`${group}-projects`}
+          checked={everyProject}
+          onChange={() => setEveryProject(true)}
+        >
+          All projects, including new ones
+        </Option>
+        <Option
+          type="radio"
+          name={`${group}-projects`}
+          checked={!everyProject}
+          onChange={() => setEveryProject(false)}
+        >
+          Only the projects I choose
+        </Option>
+        {!everyProject && (
+          <div className="access-choices" role="group" aria-label="Projects">
+            {projectOptions.map((p) => (
+              <Option
+                key={p.id}
+                checked={someProjects.includes(p.id)}
+                onChange={(on) =>
+                  setSomeProjects(toggle(someProjects, p.id, on))
                 }
-              />
-              {r.name}
-            </label>
-          ))}
+              >
+                {p.name}
+              </Option>
+            ))}
+            {!projectOptions.length && <p className="hint">No projects yet.</p>}
+          </div>
+        )}
+        {!!automationOptions.length && (
+          <div role="group" aria-label="Automations">
+            <h4>Automations</h4>
+            <div className="access-choices flush">
+              {automationOptions.map((a) => (
+                <Option
+                  key={a.id}
+                  checked={automations.includes(a.id)}
+                  onChange={(on) =>
+                    setAutomations(toggle(automations, a.id, on))
+                  }
+                >
+                  {a.name}
+                </Option>
+              ))}
+            </div>
+          </div>
+        )}
       </fieldset>
       <fieldset>
-        <legend>Reads</legend>
-        <label>
-          <input
-            type="checkbox"
-            checked={scope.reads === "*"}
-            onChange={(e) => set({ reads: e.target.checked ? "*" : [] })}
-          />
-          Everything it offers to read
-        </label>
-        {scope.reads !== "*" &&
-          connection.reads.map((o) => (
-            <label key={o.id}>
-              <input
-                type="checkbox"
-                checked={(scope.reads as string[]).includes(o.id)}
-                onChange={(e) =>
-                  set({
-                    reads: toggle(
-                      scope.reads as string[],
-                      o.id,
-                      e.target.checked,
-                    ),
-                  })
+        <legend>Resources</legend>
+        <Option
+          type="radio"
+          name={`${group}-resources`}
+          checked={covers === "linked"}
+          onChange={() => setCovers("linked")}
+          note={
+            nobody
+              ? "Follows who can use it, chosen above."
+              : linkedNames.length
+                ? linkedNames.map(quoted).join(", ")
+                : "None are linked. Choose them yourself below."
+          }
+        >
+          {everyProject
+            ? "Those linked to your projects now"
+            : "Those linked to what I chose above"}
+        </Option>
+        <Option
+          type="radio"
+          name={`${group}-resources`}
+          checked={covers === "some"}
+          onChange={() => {
+            // Starts from what was covered until now.
+            if (covers === "linked" || !someResources.length)
+              setSomeResources(linked);
+            setCovers("some");
+          }}
+        >
+          Only the ones I choose
+        </Option>
+        {covers === "some" && (
+          <div
+            className="access-choices"
+            role="group"
+            aria-label={`Resources of ${connection.name}`}
+          >
+            {resourceOptions.map((r) => (
+              <Option
+                key={r.id}
+                checked={someResources.some((x) => x.id === r.id)}
+                onChange={(on) =>
+                  setSomeResources([
+                    ...someResources.filter((x) => x.id !== r.id),
+                    ...(on
+                      ? [{ id: r.id, ...(r.address && { address: r.address }) }]
+                      : []),
+                  ])
                 }
-              />
-              {o.title}
-            </label>
-          ))}
+              >
+                {r.name}
+              </Option>
+            ))}
+            {!resourceOptions.length && (
+              <p className="hint">None found on this connection yet.</p>
+            )}
+          </div>
+        )}
+        <Option
+          type="radio"
+          name={`${group}-resources`}
+          checked={covers === "all"}
+          onChange={() => setCovers("all")}
+        >
+          All of {connection.name}, including any added later
+        </Option>
       </fieldset>
-      {!!connection.writes.length && (
+      {(!!connection.reads.length || !!readOptions.length || everyRead) && (
         <fieldset>
-          <legend>Writes</legend>
-          <p className="hint">
-            Proposed writes wait for your passkey, unless you let one run
-            without asking. Destructive writes, and writes with secrets, always
-            ask.
-          </p>
-          {connection.writes.map((o) => (
-            <div key={o.id} className="access-write">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={scope.writes.includes(o.id)}
-                  onChange={(e) =>
-                    set({
-                      writes: toggle(scope.writes, o.id, e.target.checked),
-                      autoApprove: e.target.checked
-                        ? scope.autoApprove
-                        : scope.autoApprove.filter((x) => x !== o.id),
-                    })
-                  }
-                />
-                {o.title}
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  aria-label={`Run ${o.title} without asking`}
-                  disabled={!!o.alwaysAsks || !scope.writes.includes(o.id)}
-                  checked={scope.autoApprove.includes(o.id)}
-                  onChange={(e) =>
-                    set({
-                      autoApprove: toggle(
-                        scope.autoApprove,
-                        o.id,
-                        e.target.checked,
-                      ),
-                    })
-                  }
-                />
-                {o.alwaysAsks ?? "Without asking"}
-              </label>
-            </div>
-          ))}
+          <legend>What it can read</legend>
+          {!!builtIn.length && (
+            <p className="hint">
+              Always available, without access:{" "}
+              {builtIn.map((o) => o.title).join(", ")}.
+            </p>
+          )}
+          {(!!readOptions.length || everyRead) && (
+            <>
+              <Option
+                type="radio"
+                name={`${group}-reads`}
+                checked={everyRead}
+                onChange={() => setEveryRead(true)}
+              >
+                Everything it offers, including any added later
+              </Option>
+              <Option
+                type="radio"
+                name={`${group}-reads`}
+                checked={!everyRead}
+                onChange={() => setEveryRead(false)}
+              >
+                {readOptions.length
+                  ? "Only what I choose"
+                  : "Only what's always available"}
+              </Option>
+              {!everyRead && !!readOptions.length && (
+                <div className="access-choices" role="group" aria-label="Reads">
+                  {readOptions.map((o) => (
+                    <Option
+                      key={o.id}
+                      checked={someReads.includes(o.id)}
+                      onChange={(on) =>
+                        setSomeReads(toggle(someReads, o.id, on))
+                      }
+                    >
+                      {o.title}
+                    </Option>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </fieldset>
+      )}
+      {!!writeOptions.length && (
+        <fieldset>
+          <legend>What it can change</legend>
+          <ul className="access-writes">
+            {writeOptions.map((o) => {
+              const auto = autoApprove.includes(o.id);
+              const noteId = `${group}-write-${o.id}`;
+              return (
+                <li key={o.id}>
+                  <span>
+                    {o.title}
+                    {o.alwaysAsks && (
+                      <small className="hint" id={noteId}>
+                        {o.alwaysAsks}
+                      </small>
+                    )}
+                  </span>
+                  <Select
+                    aria-label={o.title}
+                    aria-describedby={o.alwaysAsks ? noteId : undefined}
+                    value={auto ? "auto" : writes.includes(o.id) ? "ask" : "no"}
+                    onChange={(e) => {
+                      const to = e.target.value;
+                      setWrites(toggle(writes, o.id, to !== "no"));
+                      setAutoApprove(toggle(autoApprove, o.id, to === "auto"));
+                    }}
+                  >
+                    <option value="no">Not allowed</option>
+                    <option value="ask">Ask me each time</option>
+                    {(!o.alwaysAsks || auto) && (
+                      <option value="auto">Without asking</option>
+                    )}
+                  </Select>
+                </li>
+              );
+            })}
+          </ul>
         </fieldset>
       )}
       <fieldset>
-        <legend>For</legend>
-        <label>
-          <input
-            type="checkbox"
-            checked={scope.to.projects === "*"}
-            onChange={(e) =>
-              set({
-                to: { ...scope.to, projects: e.target.checked ? "*" : [] },
-              })
-            }
-          />
-          Your and the Workspace's turns in every project
-        </label>
-        {scope.to.projects !== "*" &&
-          operable.map((p) => (
-            <label key={p.id}>
-              <input
-                type="checkbox"
-                checked={(scope.to.projects as string[]).includes(p.id)}
-                onChange={(e) =>
-                  set({
-                    to: {
-                      ...scope.to,
-                      projects: toggle(
-                        scope.to.projects as string[],
-                        p.id,
-                        e.target.checked,
-                      ),
-                    },
-                  })
-                }
-              />
-              Turns in {p.name}
-            </label>
-          ))}
-        {state.automations.map((a) => (
-          <label key={a.id}>
-            <input
-              type="checkbox"
-              checked={scope.to.automations.includes(a.id)}
-              onChange={(e) =>
-                set({
-                  to: {
-                    ...scope.to,
-                    automations: toggle(
-                      scope.to.automations,
-                      a.id,
-                      e.target.checked,
-                    ),
-                  },
-                })
-              }
-            />
-            {automationLabel(a, projects)}
-          </label>
-        ))}
-      </fieldset>
-      {!narrowing && (
-        <label>
-          Lasts{" "}
-          <select
-            value={days}
-            onChange={(e) => setDays(Number(e.target.value))}
-          >
-            {durations.map((d) => (
-              <option key={d} value={d}>
-                {d} days
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      <div className="operations-buttons">
-        <button
-          type="button"
-          className="primary"
-          onClick={() => void submit()}
-          disabled={
-            busy || nobody || !!resourcesProblem || (!narrowing && !prepared)
+        <legend>How long it lasts</legend>
+        <Select
+          className="access-lasts"
+          aria-label="How long it lasts"
+          value={lasts}
+          onChange={(e) =>
+            setLasts(
+              e.target.value === "keep" ? "keep" : Number(e.target.value),
+            )
           }
         >
-          {busy
-            ? "Saving…"
-            : narrowing
-              ? "Save: it only takes access away"
-              : "Sign with passkey"}
-        </button>
-        <button type="button" onClick={cancel}>
-          Cancel
-        </button>
+          {changing && (
+            <option value="keep">
+              Until {day(existing.expiresAt)}, as now
+            </option>
+          )}
+          {durations.map((d) => (
+            <option key={d} value={d}>
+              {d} days{changing ? " from now" : ""}
+            </option>
+          ))}
+        </Select>
+      </fieldset>
+      <div className="access-footer">
+        {error && (
+          <p role="alert" className="error-text">
+            {error}
+          </p>
+        )}
+        <div className="access-summary" aria-live="polite">
+          {problem ? (
+            <p>{problem}</p>
+          ) : (
+            describeScope(normal, connection, state, 3).map((line) => (
+              <p key={line}>{line}</p>
+            ))
+          )}
+          {!problem && changing && !unchanged && (
+            <p className="hint">
+              {narrowing
+                ? "This only takes access away, so it needs no passkey."
+                : "This adds access, so it needs your passkey."}
+            </p>
+          )}
+          {noPasskey && (
+            <p className="hint">
+              Signing needs a passkey. Add one under Passkeys in Accounts first.
+            </p>
+          )}
+        </div>
+        <div className="access-buttons">
+          <button type="button" onClick={cancel}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => void submit()}
+            disabled={
+              busy ||
+              !!problem ||
+              unchanged ||
+              (!narrowing && (!prepared || !passkeys?.length))
+            }
+          >
+            {busy
+              ? narrowing
+                ? "Saving…"
+                : "Signing…"
+              : narrowing
+                ? "Save"
+                : "Sign with passkey"}
+          </button>
+        </div>
       </div>
-      {nobody && (
-        <p className="hint">Choose the projects or automations it's for.</p>
+    </div>
+  );
+}
+
+/**
+ * The form on a page of its own within Accounts, holding what it opened with.
+ * The list refreshes behind it, but nothing the owner is reviewing changes
+ * unless they change it: a resource linked meanwhile never joins what's
+ * signed, and a request stays while its signature is checked.
+ */
+function AccessPage({
+  editing,
+  state,
+  passkeys,
+  done,
+  back,
+}: {
+  editing: AccessEditing;
+  state: NamedState;
+  passkeys?: PasskeyView[];
+  done: (message: string) => void;
+  back: () => void;
+}) {
+  const [opened] = useState(() => ({
+    state,
+    connection: state.connections.find((c) => c.id === editing.connectionId),
+    existing: state.grants.find(
+      (g) => g.id === editing.grantId && g.status === "active",
+    ),
+    request: state.requests.find((r) => r.id === editing.requestId),
+  }));
+  const { connection, existing, request } = opened;
+  const gone =
+    !connection ||
+    (editing.grantId && !existing) ||
+    (editing.requestId && !request);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    const panel = heading.current?.closest(".settings-panel");
+    if (panel) panel.scrollTop = 0;
+    heading.current?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <section className="settings-section access-page" aria-label="Access">
+      <button type="button" className="access-back" onClick={back}>
+        <Icon icon={ChevronLeft} /> Accounts
+      </button>
+      <h3 ref={heading} tabIndex={-1}>
+        {editing.renew
+          ? "Renew access to"
+          : editing.grantId
+            ? "Change access to"
+            : editing.requestId
+              ? "Review access to"
+              : "Add access to"}{" "}
+        {connection?.name ?? "a connection"}
+      </h3>
+      {gone ? (
+        <p>
+          {editing.requestId
+            ? "This request isn't waiting any more: it was signed, turned down or withdrawn."
+            : "This access isn't in use any more."}
+        </p>
+      ) : (
+        <AccessForm
+          connection={connection}
+          state={opened.state}
+          passkeys={passkeys}
+          existing={existing}
+          renew={editing.renew}
+          request={request}
+          done={done}
+          cancel={back}
+        />
       )}
-      {resourcesProblem && <p className="hint">{resourcesProblem}</p>}
-      {error && (
+    </section>
+  );
+}
+
+/** One grant in the list: how it stands, what it covers, what can be done. */
+function GrantRow({
+  grant: g,
+  lines,
+  change,
+  renew,
+  revoke,
+}: {
+  grant: AccessGrantView;
+  lines: string[];
+  change: () => void;
+  renew: () => void;
+  revoke: () => void;
+}) {
+  return (
+    <div className="access-grant" role="group" aria-label={`Access ${g.id}`}>
+      <div className="access-grant-head">
+        <span className={`operations-state ${statusClass[g.status]}`}>
+          {statusWords[g.status]}
+        </span>
+        <small>
+          {g.status === "active" || g.status === "verifying"
+            ? `Until ${day(g.expiresAt)}`
+            : g.status === "expired"
+              ? day(g.expiresAt)
+              : day(g.revokedAt ?? g.updatedAt)}
+          {g.syncing && " · telling the runner"}
+        </small>
+        {g.status === "active" && (
+          <span className="access-grant-actions">
+            {g.renewable && (
+              <button type="button" onClick={renew}>
+                Renew
+              </button>
+            )}
+            <button type="button" onClick={change}>
+              Change
+            </button>
+            <button type="button" onClick={revoke}>
+              Revoke
+            </button>
+          </span>
+        )}
+      </div>
+      {lines.map((line) => (
+        <p key={line}>{line}</p>
+      ))}
+      {g.error && (
         <p role="alert" className="error-text">
-          {error}
+          {g.error}
         </p>
       )}
     </div>
@@ -447,64 +924,89 @@ function AccessForm({
  */
 export function AccessSettings({
   projects,
-  focus,
+  editing,
+  setEditing,
 }: {
   projects: Project[];
-  /** Access an approval opened: a request to sign, or a grant to renew. */
-  focus?: Extract<ApprovalPlace, { kind: "access" }>;
+  /** The access whose page is open, instead of the list. */
+  editing?: AccessEditing;
+  setEditing: (editing: AccessEditing | undefined) => void;
 }) {
-  const [state, setState] = useState<AccessState>(),
-    [passkeys, setPasskeys] = useState<PasskeyView[]>([]),
-    [editing, setEditing] = useState<
-      | {
-          connectionId: string;
-          grantId?: string;
-          renew?: boolean;
-          requestId?: string;
-        }
-      | undefined
-    >(
-      focus && {
-        connectionId: focus.connectionId,
-        ...(focus.requestId && { requestId: focus.requestId }),
-        ...(focus.grantId && { grantId: focus.grantId, renew: true }),
-      },
-    ),
+  const [loaded, setLoaded] = useState<AccessState>(),
+    [passkeys, setPasskeys] = useState<PasskeyView[]>(),
     [notice, setNotice] = useState(""),
     [error, setError] = useState("");
+  const state = useMemo(
+    () => loaded && withDistinctNames(loaded, projects),
+    [loaded, projects],
+  );
   const load = () =>
     api<AccessState>("/access").then(
       (value) => {
-        setState(value);
+        setLoaded(value);
         setError("");
       },
       (e) => setError((e as Error).message),
     );
-  useEffect(() => {
-    void load();
-    void api<{ passkeys: PasskeyView[] }>("/passkeys").then(
+  const loadPasskeys = () =>
+    api<{ passkeys: PasskeyView[] }>("/passkeys").then(
       (p) => setPasskeys(p.passkeys),
       () => undefined,
     );
-    const timer = setInterval(() => void load(), 10_000);
+  useEffect(() => {
+    void load();
+    void loadPasskeys();
+    const timer = setInterval(() => {
+      void load();
+      // One added below, in Passkeys, can sign here without reopening.
+      void loadPasskeys();
+    }, 10_000);
     return () => clearInterval(timer);
   }, []);
-  // The access an approval opened is in view once it's drawn.
+  // Leaving the page returns to the connection it was for.
+  const section = useRef<HTMLElement>(null),
+    left = useRef<string>(undefined);
   useEffect(() => {
-    if (focus && state)
-      document
-        .querySelector(`[data-access-connection="${focus.connectionId}"]`)
-        ?.scrollIntoView({ block: "start" });
-  }, [focus, !!state]);
+    if (editing) {
+      left.current = editing.connectionId;
+      return;
+    }
+    if (!left.current) return;
+    const row = section.current?.querySelector<HTMLElement>(
+      `[data-access-connection="${left.current}"]`,
+    );
+    left.current = undefined;
+    row?.scrollIntoView({ block: "center" });
+    row?.querySelector("button")?.focus({ preventScroll: true });
+  }, [editing]);
+  if (editing && state)
+    return (
+      <AccessPage
+        key={JSON.stringify(editing)}
+        editing={editing}
+        state={state}
+        passkeys={passkeys}
+        done={(message) => {
+          setNotice(message);
+          setEditing(undefined);
+          void load();
+        }}
+        back={() => setEditing(undefined)}
+      />
+    );
   if (!state?.connections.length) return null;
-  const names = (id: string) =>
-    projects.find((p) => p.id === id)?.name ??
-    state.automations.find((a) => a.id === id)?.name ??
-    state.connections.flatMap((c) => c.resources).find((r) => r.id === id)
-      ?.name ??
-    id;
-  const revoke = (g: AccessGrantView) => {
-    if (!confirm(`Revoke this access on ${g.connectionName}?`)) return;
+  const canSign = !!passkeys?.length;
+  const open = (next: AccessEditing) => {
+    setNotice("");
+    setEditing(next);
+  };
+  const revoke = (g: AccessGrantView, lines: string[]) => {
+    if (
+      !confirm(
+        [`Revoke this access on ${g.connectionName}?`, ...lines].join("\n\n"),
+      )
+    )
+      return;
     api(`/access/${g.id}/revoke`, "POST").then(
       () => {
         setNotice(`Revoked access on ${g.connectionName}.`);
@@ -514,153 +1016,17 @@ export function AccessSettings({
     );
   };
   return (
-    <section className="settings-section" aria-label="Access">
+    <section ref={section} className="settings-section" aria-label="Access">
       <h3>Access</h3>
       <p className="hint">
         What agents and automations may use on each connection without asking
-        you every time. You sign it with a passkey, and the operations runner
-        checks it on everything it runs. Taking access away needs no passkey.
+        you every time. You sign it with a passkey; taking it away needs none.
       </p>
-      {!passkeys.length && (
+      {passkeys && !canSign && (
         <p className="hint">Add a passkey below to sign access.</p>
       )}
-      <ul className="operations-list" aria-label="Access by connection">
-        {state.connections.map((c) => {
-          const grants = state.grants.filter(
-            (g) =>
-              g.connectionId === c.id &&
-              (g.status === "active" ||
-                g.status === "verifying" ||
-                Date.parse(g.updatedAt) > Date.now() - 7 * 86400_000),
-          );
-          const asked = state.requests.filter((r) => r.connectionId === c.id);
-          const form = editing?.connectionId === c.id && (
-            <AccessForm
-              key={`${editing.grantId ?? editing.requestId ?? "new"}:${editing.renew ?? ""}`}
-              connection={c}
-              state={state}
-              projects={projects}
-              passkeys={passkeys}
-              existing={grants.find((g) => g.id === editing.grantId)}
-              renew={editing.renew}
-              request={asked.find((r) => r.id === editing.requestId)}
-              done={(message) => {
-                setNotice(message);
-                setEditing(undefined);
-                void load();
-              }}
-              cancel={() => setEditing(undefined)}
-            />
-          );
-          return (
-            <li key={c.id} data-access-connection={c.id}>
-              <div className="operations-row">
-                <strong>{c.name}</strong>
-                <small>
-                  {grants.some((g) => g.status === "active")
-                    ? "Access granted"
-                    : "Only what's built in"}
-                </small>
-                <div className="operations-actions">
-                  <button
-                    type="button"
-                    disabled={!passkeys.length}
-                    onClick={() => setEditing({ connectionId: c.id })}
-                  >
-                    Add access
-                  </button>
-                </div>
-              </div>
-              {asked.map((r) => (
-                <div
-                  key={r.id}
-                  className="operations-detail access-grant"
-                  aria-label={`Request ${r.id}`}
-                >
-                  <span className="operations-state">Asked for</span>
-                  <span>
-                    {r.reason} · {scopeWords(r.scope, names).join(" · ")}
-                  </span>
-                  <span className="operations-actions">
-                    <button
-                      type="button"
-                      disabled={!passkeys.length}
-                      onClick={() =>
-                        setEditing({ connectionId: c.id, requestId: r.id })
-                      }
-                    >
-                      Review and sign
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        api(`/approvals/${r.id}/discard`, "POST").then(
-                          () => {
-                            setNotice(`Turned down the request on ${c.name}.`);
-                            void load();
-                          },
-                          (e) => setError((e as Error).message),
-                        )
-                      }
-                    >
-                      Turn down
-                    </button>
-                  </span>
-                </div>
-              ))}
-              {grants.map((g) => (
-                <div
-                  key={g.id}
-                  className="operations-detail access-grant"
-                  aria-label={`Access ${g.id}`}
-                >
-                  <span className={`operations-state ${statusClass[g.status]}`}>
-                    {statusWords[g.status]}
-                    {g.syncing && " · telling the runner"}
-                  </span>
-                  <span>
-                    {scopeWords(g.scope, names).join(" · ")} · until{" "}
-                    {new Date(g.expiresAt).toLocaleDateString()}
-                  </span>
-                  {g.error && <span role="alert">{g.error}</span>}
-                  {g.status === "active" && (
-                    <span className="operations-actions">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setEditing({ connectionId: c.id, grantId: g.id })
-                        }
-                      >
-                        Change
-                      </button>
-                      {g.renewable && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEditing({
-                              connectionId: c.id,
-                              grantId: g.id,
-                              renew: true,
-                            })
-                          }
-                        >
-                          Renew
-                        </button>
-                      )}
-                      <button type="button" onClick={() => revoke(g)}>
-                        Revoke
-                      </button>
-                    </span>
-                  )}
-                </div>
-              ))}
-              {form}
-            </li>
-          );
-        })}
-      </ul>
       {notice && (
-        <p role="status" className="hint">
+        <p role="status" className="access-notice">
           {notice}
         </p>
       )}
@@ -669,6 +1035,109 @@ export function AccessSettings({
           {error}
         </p>
       )}
+      <ul
+        className="operations-list access-list"
+        aria-label="Access by connection"
+      >
+        {state.connections.map((c) => {
+          const grants = state.grants.filter(
+            (g) =>
+              g.connectionId === c.id &&
+              (g.status === "active" ||
+                g.status === "verifying" ||
+                Date.parse(g.updatedAt) > Date.now() - 7 * 86400_000),
+          );
+          // Ended access folds away, once the runner knows it ended.
+          const ended = (g: AccessGrantView) =>
+            g.status === "expired" || (g.status === "revoked" && !g.syncing);
+          const past = grants.filter(ended);
+          const asked = state.requests.filter((r) => r.connectionId === c.id);
+          const rows = (list: AccessGrantView[]) =>
+            list.map((g) => {
+              const lines = describeScope(g.scope, c, state);
+              return (
+                <GrantRow
+                  key={g.id}
+                  grant={g}
+                  lines={lines}
+                  change={() => open({ connectionId: c.id, grantId: g.id })}
+                  renew={() =>
+                    open({ connectionId: c.id, grantId: g.id, renew: true })
+                  }
+                  revoke={() => revoke(g, lines)}
+                />
+              );
+            });
+          return (
+            <li key={c.id} data-access-connection={c.id}>
+              <div className="operations-row">
+                <strong>{c.name}</strong>
+                {!grants.some((g) => g.status === "active") && (
+                  <small>Only what's built in</small>
+                )}
+                <div className="operations-actions">
+                  <button
+                    type="button"
+                    disabled={!canSign}
+                    onClick={() => open({ connectionId: c.id })}
+                  >
+                    Add access
+                  </button>
+                </div>
+              </div>
+              {asked.map((r) => (
+                <div
+                  key={r.id}
+                  className="access-grant"
+                  role="group"
+                  aria-label={`Request ${r.id}`}
+                >
+                  <div className="access-grant-head">
+                    <span className="operations-state blocked">Asked for</span>
+                    <span className="access-grant-actions">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          api(`/approvals/${r.id}/discard`, "POST").then(
+                            () => {
+                              setNotice(
+                                `Turned down the request on ${c.name}.`,
+                              );
+                              void load();
+                            },
+                            (e) => setError((e as Error).message),
+                          )
+                        }
+                      >
+                        Turn down
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          open({ connectionId: c.id, requestId: r.id })
+                        }
+                      >
+                        Review
+                      </button>
+                    </span>
+                  </div>
+                  <p>“{r.reason}”</p>
+                  {describeScope(r.scope, c, state).map((line) => (
+                    <p key={line}>{line}</p>
+                  ))}
+                </div>
+              ))}
+              {rows(grants.filter((g) => !ended(g)))}
+              {!!past.length && (
+                <details className="access-past">
+                  <summary>Ended in the last week ({past.length})</summary>
+                  {rows(past)}
+                </details>
+              )}
+            </li>
+          );
+        })}
+      </ul>
     </section>
   );
 }

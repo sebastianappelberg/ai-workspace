@@ -221,7 +221,7 @@ test("access names only what exists, and is active only once the runner verified
   const again = w.access.grant(owner, w.app.connectionId, {
     id: g.id,
     scope: w.scope(),
-    expiresAt: later(90),
+    expiresAt: g.expiresAt,
     assertion,
   });
   assert.equal(again.status, "active");

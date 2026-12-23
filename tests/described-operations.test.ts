@@ -17,6 +17,8 @@ import {
   accessResourcesProblem,
   accessResourcesTooMany,
   linkedResources,
+  distinctLabels,
+  scopeSentences,
   scopeWords,
   type AccessScope,
 } from "../contract/access.ts";
@@ -573,6 +575,147 @@ test("two resources of one name and account, of different types, are labelled by
     approvals.get(owner, b.id)?.title,
     `Create tag on ${labels[worker.id]}`,
   );
+});
+
+test("a scope reads as sentences: who, what and where, and which writes ask", () => {
+  const sentences = (scope: Partial<AccessScope>, most?: number) =>
+    scopeSentences(
+      {
+        resources: [{ id: "a" }],
+        reads: "*",
+        writes: [],
+        autoApprove: [],
+        to: { projects: "*", automations: [] },
+        ...scope,
+      },
+      {
+        connection: "GitHub",
+        resource: (id) => `repo ${id}`,
+        project: (id) => `project ${id}`,
+        automation: (id) => `run ${id}`,
+        operation: (id) => `do ${id}`,
+      },
+      most,
+    );
+  assert.deepEqual(sentences({}), [
+    "Work in all projects can read everything on “repo a”.",
+  ]);
+  assert.deepEqual(
+    sentences({
+      resources: "*",
+      reads: [],
+      writes: ["x", "y"],
+      autoApprove: ["y"],
+      to: { projects: ["p", "q"], automations: ["n"] },
+    }),
+    [
+      "Work in “project p” and “project q”, and the automation “run n” can make changes on all of GitHub, including anything added later.",
+      "Asks you each time: “do x”.",
+      "Runs without asking: “do y”.",
+    ],
+  );
+  // Every one is named, so two scopes never read the same.
+  const over = (...ids: string[]) => ({ resources: ids.map((id) => ({ id })) });
+  assert.deepEqual(sentences(over("a", "b", "c", "d", "e")), [
+    "Work in all projects can read everything on “repo a”, “repo b”, “repo c”, “repo d” and “repo e”.",
+  ]);
+  assert.notDeepEqual(
+    sentences(over("a", "b", "c", "d", "e")),
+    sentences(over("a", "b", "c", "d", "f")),
+  );
+  // One whose name reads as several is told apart by its quotes.
+  assert.equal(
+    sentences({ writes: ["stop and do start"] })[1],
+    "Asks you each time: “do stop and do start”.",
+  );
+  assert.equal(
+    sentences({ writes: ["stop", "start"] })[1],
+    "Asks you each time: “do stop” and “do start”.",
+  );
+  // Shortened, the rest are counted.
+  assert.deepEqual(sentences(over("a", "b", "c", "d", "e"), 3), [
+    "Work in all projects can read everything on “repo a”, “repo b”, “repo c” and 2 more.",
+  ]);
+});
+
+test("no two scopes read the same, whatever the things they cover are called", () => {
+  // Names that pass for the sentence's own words, or for several names.
+  const names = distinctLabels(
+    ["everything", "all projects", "a", "a” and “b", 'a" and "b'].map(
+      (name, i) => ({ id: `id${i}`, name }),
+    ),
+  );
+  const name = (id: string) => names.get(id)!;
+  const some = [...names.keys()].flatMap((a, i, all) => [
+    [a],
+    ...all.slice(i + 1).map((b) => [a, b]),
+  ]);
+  const seen = new Map<string, string>();
+  for (const reads of ["*" as const, ...some])
+    for (const resources of ["*" as const, ...some])
+      for (const projects of ["*" as const, [], ...some])
+        for (const automations of [[], ...some]) {
+          const scope: AccessScope = {
+            resources:
+              resources === "*" ? "*" : resources.map((id) => ({ id })),
+            reads,
+            writes: [],
+            autoApprove: [],
+            to: { projects, automations },
+          };
+          const words = scopeSentences(scope, {
+            connection: "GitHub",
+            resource: name,
+            project: name,
+            automation: name,
+            operation: name,
+          }).join("\n");
+          const key = JSON.stringify(scope);
+          assert.equal(seen.get(words) ?? key, key, words);
+          seen.set(words, key);
+        }
+});
+
+test("things that read the same are told apart by their ids", () => {
+  const labels = (...items: [string, string][]) => [
+    ...distinctLabels(items.map(([id, name]) => ({ id, name }))).values(),
+  ];
+  assert.deepEqual(
+    labels(["test", "Restart"], ["live", "restart "], ["stop", "Stop"]),
+    ["Restart (test)", "restart  (live)", "Stop"],
+  );
+  // One's name may be another's id.
+  assert.deepEqual(labels(["a", "b"], ["b", "Bees"]), ["b (a)", "Bees"]);
+  // Or read as another's name with its id.
+  assert.deepEqual(
+    labels(
+      ["live", "Restart"],
+      ["test", "Restart"],
+      ["restart_live", "Restart (live)"],
+    ),
+    ["Restart (live)", "Restart (test)", "Restart (live) (restart_live)"],
+  );
+  // What's gone is named by its id, which nothing still there may pass for.
+  const gone = (name: string) => [
+    ...distinctLabels([{ id: "now", name }], {
+      ids: ["old", "now", "old"],
+      note: "no longer offered",
+    }).values(),
+  ];
+  assert.deepEqual(gone("Old"), ["Old (now)", "old (no longer offered)"]);
+  assert.deepEqual(gone("old (no longer offered)"), [
+    "old (no longer offered) (now)",
+    "old (no longer offered) (old)",
+  ]);
+});
+
+test("the access editor knows which reads need no access", (t) => {
+  const w = world(t);
+  const { reads } = w.connections.access
+    .overview(owner)
+    .connections.find((c) => c.id === w.repo.connectionId)!;
+  assert.equal(reads.find((o) => o.id === "tags")?.builtIn, true);
+  assert.equal(reads.find((o) => o.id === "workflow_runs")?.builtIn, undefined);
 });
 
 test("a grant over every resource says it covers those found later", () => {

@@ -14,7 +14,7 @@ import {
   type HarnessId,
 } from "../shared/harnesses.ts";
 import type { Model, PushDevice } from "../shared/types.ts";
-import { AccessSettings } from "./Access.tsx";
+import { AccessSettings, type AccessEditing } from "./Access.tsx";
 import { AppearanceSettings } from "./Appearance.tsx";
 import { ConnectionSettings } from "./Connections.tsx";
 import { ModelFields } from "./Models.tsx";
@@ -52,32 +52,41 @@ type SettingsCategory = (typeof settingsCategories)[number]["id"];
  * beneath, which comes in from a little to the left and brightens as it
  * does, and the list slides off the dimmed page. Runs before paint, so a
  * finished swipe's page stays where the finger left it until the next one
- * replaces it.
+ * replaces it. Access, a page within Accounts, slides off under the header,
+ * and Accounts takes its place.
  */
 function useSettingsSwipe(
   form: RefObject<HTMLFormElement | null>,
   category: SettingsCategory | undefined,
-  setCategory: (category: SettingsCategory | undefined) => void,
-  onClose: () => void,
+  /** A page within the category is open. */
+  nested: boolean,
+  onBack: () => void,
 ) {
-  // The page refreshing mid-swipe gives a new close, which mustn't restart it.
-  const close = useRef(onClose);
-  close.current = onClose;
+  // The page refreshing mid-swipe gives a new back, which mustn't restart it.
+  const back = useRef(onBack);
+  back.current = onBack;
   useLayoutEffect(() => {
     const node = form.current,
       dialog = node?.closest("dialog"),
       panel = node?.querySelector<HTMLElement>(".settings-panel");
     if (!node || !dialog || !panel) return;
-    // What slides: the category over the list, or Settings over the page.
-    const page = category ? panel : dialog;
+    // What slides: a page within the category, the category over the list, or
+    // Settings over the page.
+    const overList = !!category && !nested;
+    const page = nested
+      ? (panel.querySelector<HTMLElement>(":scope > div:not([hidden])") ??
+        panel)
+      : category
+        ? panel
+        : dialog;
     // What a category uncovers: Settings' header and its list, shaded.
-    const beneath = category
+    const beneath = overList
       ? [
           dialog.querySelector<HTMLElement>(":scope > header"),
           node.querySelector<HTMLElement>(".settings-nav"),
         ].filter((el): el is HTMLElement => !!el)
       : [];
-    const shade = category
+    const shade = overList
       ? node.querySelector<HTMLElement>(".settings-dim")
       : null;
     const moving = [page, ...beneath, ...(shade ? [shade] : [])];
@@ -95,7 +104,7 @@ function useSettingsSwipe(
     /** The page x from where it rests, which is part of the way back. */
     const slide = (x: number) => {
       page.style.transform = x ? `translateX(${x}px)` : "";
-      if (!category) return;
+      if (!overList) return;
       const left = 1 - x / width();
       for (const el of beneath)
         el.style.transform = left
@@ -108,17 +117,12 @@ function useSettingsSwipe(
       width,
       follow: (dx) => {
         clearTimeout(timer);
-        if (category) node.classList.add("swiping-back");
+        if (overList) node.classList.add("swiping-back");
         for (const el of moving) el.style.transition = "none";
         slide(Math.max(0, dx));
       },
       release: (done) => {
-        const finish = () =>
-          done
-            ? category
-              ? setCategory(undefined)
-              : close.current()
-            : settle();
+        const finish = () => (done ? back.current() : settle());
         if (reducedMotion()) return finish();
         for (const el of moving)
           el.style.transition = "transform 0.2s ease, opacity 0.2s ease";
@@ -137,7 +141,7 @@ function useSettingsSwipe(
       dialog.removeEventListener("touchend", swipe.end);
       dialog.removeEventListener("touchcancel", swipe.cancel);
     };
-  }, [form, category, setCategory]);
+  }, [form, category, nested]);
 }
 
 export function SettingsDialog({
@@ -164,9 +168,24 @@ export function SettingsDialog({
     // A phone starts on the list of categories; a wider screen on the first.
     [category, setCategory] = useState<SettingsCategory | undefined>(() =>
       accessFocus || !narrowScreen.matches ? "accounts" : undefined,
+    ),
+    // The access being signed or changed: a page of its own within Accounts.
+    [accessEditing, setAccessEditing] = useState<AccessEditing | undefined>(
+      accessFocus && {
+        connectionId: accessFocus.connectionId,
+        ...(accessFocus.requestId && { requestId: accessFocus.requestId }),
+        ...(accessFocus.grantId && {
+          grantId: accessFocus.grantId,
+          renew: true,
+        }),
+      },
     );
+  const onAccess = category === "accounts" && !!accessEditing;
   const form = useRef<HTMLFormElement>(null);
-  useSettingsSwipe(form, category, setCategory, onClose);
+  /** From access to Accounts, then to the list. */
+  const back = () =>
+    onAccess ? setAccessEditing(undefined) : setCategory(undefined);
+  useSettingsSwipe(form, category, onAccess, category ? back : onClose);
   const tabsId = useId();
   const githubInProgress = [
     "connecting",
@@ -194,10 +213,11 @@ export function SettingsDialog({
     <Modal
       title="Settings"
       onClose={onClose}
-      // A phone's Back goes from a category to the list before closing.
+      // A phone's Back goes from access to Accounts, and from a category to
+      // the list, before closing.
       onBack={() => {
         if (!narrowScreen.matches || !category) return false;
-        setCategory(undefined);
+        back();
         return true;
       }}
       className="settings-dialog"
@@ -280,12 +300,8 @@ export function SettingsDialog({
           {/* A phone shows one category at a time as a page of its own, whose
               header goes with it when it slides back to the list. */}
           <header className="settings-page-header">
-            <button
-              type="button"
-              className="settings-back"
-              onClick={() => setCategory(undefined)}
-            >
-              <Icon icon={ChevronLeft} /> Settings
+            <button type="button" className="settings-back" onClick={back}>
+              <Icon icon={ChevronLeft} /> {onAccess ? "Accounts" : "Settings"}
             </button>
             <button
               type="button"
@@ -379,7 +395,11 @@ export function SettingsDialog({
               )}
             </section>
             <ConnectionSettings projects={state.projects} />
-            <AccessSettings projects={state.projects} focus={accessFocus} />
+            <AccessSettings
+              projects={state.projects}
+              editing={accessEditing}
+              setEditing={setAccessEditing}
+            />
             <PasskeySettings />
           </div>
           <div hidden={category !== "agents"}>

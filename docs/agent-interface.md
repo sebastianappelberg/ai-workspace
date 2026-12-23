@@ -55,10 +55,10 @@ For example, find a failure and then inspect it:
 
 **Granting access.** One grant can cover every session, present and future. In **Settings → Accounts**, under **Access**, press **Add access** beside GitHub (it needs a passkey, which you add on the same page):
 
-1. Under **For**, choose **Your and the Workspace's turns in every project**.
-2. Under **Resources**, choose **All of GitHub, including any found later**.
-3. Under **Reads**, leave **Everything it offers to read**, or choose only the three. Leave **Writes** empty.
-4. Choose how long it lasts (90 days unless changed, at most 365) and sign with your passkey.
+1. Under **Who can use it**, choose **All projects, including new ones**.
+2. Under **Resources**, choose **All of GitHub, including any added later**. The default covers only the repositories linked to your projects now.
+3. Under **What it can read**, leave **Everything it offers, including any added later**, or choose only the three. Under **What it can change**, leave each write at **Not allowed**.
+4. Choose how long it lasts (90 days unless changed, at most 365), check the summary beside the button, and sign with your passkey.
 
 Automations' own runs are covered only if you name each automation too. Until access is granted, or after it expires or is revoked, `connection_catalogue` leaves these reads out and `connection_read` refuses them.
 

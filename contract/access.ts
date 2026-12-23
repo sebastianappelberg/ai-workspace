@@ -360,3 +360,103 @@ export function scopeWords(s: AccessScope, names: (id: string) => string) {
     }`,
   ];
 }
+/**
+ * What the owner sees each thing called: its own name, with its id when that
+ * could be taken for another beside it, so no two ever read the same. `gone`
+ * names what access still covers but is no longer there, by id and a note.
+ */
+export function distinctLabels(
+  items: readonly { id: string; name: string }[],
+  gone?: { ids: readonly string[]; note: string },
+): Map<string, string> {
+  const known = new Set(items.map((x) => x.id));
+  const all = [
+    ...items,
+    ...[...new Set(gone?.ids)]
+      .filter((id) => !known.has(id))
+      .map((id) => ({ id, name: `${id} (${gone!.note})` })),
+  ];
+  const read = (s: string) =>
+    s.trim().replace(/\s+/g, " ").replace(/[“”]/g, '"').toLowerCase();
+  const withId = (x: { id: string; name: string }) => `${x.name} (${x.id})`;
+  const seen = new Map<string, Set<string>>();
+  // A name is only shown alone if it's no other's name, id, or name with id.
+  for (const x of all)
+    for (const words of [x.name, x.id, withId(x)].map(read))
+      seen.set(words, (seen.get(words) ?? new Set()).add(x.id));
+  return new Map(
+    all.map((x) => [
+      x.id,
+      seen.get(read(x.name))!.size > 1 ? withId(x) : x.name,
+    ]),
+  );
+}
+/** A name in a sentence, in quotes nothing within it can close. */
+export const quoted = (name: string) => `“${name.replace(/[“”]/g, '"')}”`;
+/** Names in a sentence: all of them, or `most` and a count of the rest. */
+function listed(all: string[], most: number) {
+  const names = all.map(quoted);
+  const shown = names.length > most + 1 ? names.slice(0, most) : names;
+  const last =
+    shown.length < names.length
+      ? `${names.length - shown.length} more`
+      : shown[shown.length - 1];
+  const rest = shown.length < names.length ? shown : shown.slice(0, -1);
+  return rest.length ? `${rest.join(", ")} and ${last}` : last;
+}
+/**
+ * A scope in sentences the owner reads. They name everything it covers, and
+ * quote each name so it can't pass for several or for the sentence's own words
+ * ("everything"): two scopes never read the same, unless `most` shortens each list where the
+ * whole of it is shown beside them.
+ */
+export function scopeSentences(
+  s: AccessScope,
+  names: {
+    connection: string;
+    resource: (id: string) => string;
+    project: (id: string) => string;
+    automation: (id: string) => string;
+    operation: (id: string) => string;
+  },
+  most = Infinity,
+): string[] {
+  const few = (list: string[]) => listed(list, most);
+  const who = [
+    ...(s.to.projects === "*"
+      ? ["work in all projects"]
+      : s.to.projects.length
+        ? [`work in ${few(s.to.projects.map(names.project))}`]
+        : []),
+    ...(s.to.automations.length
+      ? [
+          `the ${s.to.automations.length === 1 ? "automation" : "automations"} ${few(s.to.automations.map(names.automation))}`,
+        ]
+      : []),
+  ].join(
+    s.to.projects !== "*" && s.to.projects.length > 1 ? ", and " : " and ",
+  );
+  const on =
+    s.resources === "*"
+      ? `all of ${names.connection}, including anything added later`
+      : few(s.resources.map((r) => names.resource(r.id)));
+  const what =
+    s.reads === "*"
+      ? "read everything"
+      : s.reads.length
+        ? `read ${few(s.reads.map(names.operation))}`
+        : "make changes";
+  const asks = s.writes.filter((w) => !s.autoApprove.includes(w));
+  const first = who || "no one";
+  return [
+    `${first[0].toUpperCase()}${first.slice(1)} can ${what} on ${on}.`,
+    ...(asks.length
+      ? [`Asks you each time: ${few(asks.map(names.operation))}.`]
+      : []),
+    ...(s.autoApprove.length
+      ? [
+          `Runs without asking: ${listed(s.autoApprove.map(names.operation), Infinity)}.`,
+        ]
+      : []),
+  ];
+}

@@ -89,6 +89,15 @@ dialog textarea {
   transform: scale(0);
   transition: transform 0.1s;
 }
+.checkbox input[type="radio"] {
+  border-radius: 50%;
+}
+.checkbox input[type="radio"]::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  clip-path: none;
+}
 .checkbox input:checked {
   background: var(--accent);
   border-color: var(--accent);
