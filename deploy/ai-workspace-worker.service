@@ -16,7 +16,7 @@ Environment=WORKER_PEERS=172.16.0.0/12
 EnvironmentFile=/etc/ai-workspace/worker.env
 Environment=HOME=/var/lib/workspace-worker
 Environment=PATH=/opt/ai-workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/opt/ai-workspace/bin/node --import tsx server/worker.ts
+ExecStart=/opt/ai-workspace/bin/node server/worker.ts
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=90

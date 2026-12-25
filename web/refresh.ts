@@ -15,11 +15,12 @@ export type Covered = { state?: number; view?: number };
  * no retry.
  */
 export class PartsFailed extends Error {
-  constructor(
-    override readonly cause: Error,
-    readonly parts: { state: boolean; view: boolean },
-  ) {
+  override readonly cause: Error;
+  readonly parts: { state: boolean; view: boolean };
+  constructor(cause: Error, parts: { state: boolean; view: boolean }) {
     super(cause.message);
+    this.cause = cause;
+    this.parts = parts;
   }
 }
 

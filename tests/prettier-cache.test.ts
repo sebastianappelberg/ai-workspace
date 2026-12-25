@@ -42,14 +42,7 @@ function setup(directory: string) {
       const { PRETTIER_SHARED_CACHE: _, ...env } = process.env;
       const result = spawnSync(
         process.execPath,
-        [
-          "--import",
-          import.meta.resolve("tsx"),
-          resolve(root, "scripts/prettier.ts"),
-          mode,
-          "--cache",
-          "a.ts",
-        ],
+        [resolve(root, "scripts/prettier.ts"), mode, "--cache", "a.ts"],
         {
           cwd: checkout,
           encoding: "utf8",

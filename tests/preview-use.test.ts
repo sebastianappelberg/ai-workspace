@@ -153,10 +153,10 @@ test("only a page visit with access starts a stopped preview", async (t) => {
     for (const token of [undefined, "forged", f.grant("visitor", -1)])
       assert.ok([302, 403].includes((await f.visit(way, token)).status));
     // An open tab's scripts and polls start nothing either.
-    for (const headers of <Record<string, string>[]>[
+    for (const headers of [
       { accept: "*/*" },
       { "sec-fetch-mode": "cors", accept: "text/html" },
-    ]) {
+    ] as Record<string, string>[]) {
       const refused = await f.visit(way, share, headers);
       assert.equal(refused.status, 503);
       assert.equal(refused.type, "text/plain");

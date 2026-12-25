@@ -85,11 +85,10 @@ const hostCommand = (executable: string, args: string[]) =>
   });
 /** A failed command run with its output kept: the tail of what it printed. */
 class CommandFailed extends Error {
-  constructor(
-    message: string,
-    readonly output: string,
-  ) {
+  readonly output: string;
+  constructor(message: string, output: string) {
     super(message);
+    this.output = output;
   }
 }
 function foreground(
@@ -286,7 +285,7 @@ async function start(develop = false) {
   // Services that said they have started (service-started).
   const begun = new WeakSet<ChildProcess>();
   const spawnService = (entry: string, environment: NodeJS.ProcessEnv) => {
-    const child = spawn(process.execPath, ["--import", "tsx", entry], {
+    const child = spawn(process.execPath, [entry], {
       cwd: root,
       env: environment,
       stdio: [

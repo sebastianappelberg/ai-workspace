@@ -51,10 +51,15 @@ const dockerShell: ShellCommand = (container) => [
 ];
 export class Terminals {
   private states = new Map<string, TerminalState>();
+  private runtime: Pick<Runtime, "name" | "directory">;
+  private shell: ShellCommand;
   constructor(
-    private runtime: Pick<Runtime, "name" | "directory">,
-    private shell = dockerShell,
-  ) {}
+    runtime: Pick<Runtime, "name" | "directory">,
+    shell = dockerShell,
+  ) {
+    this.runtime = runtime;
+    this.shell = shell;
+  }
   active(id: string) {
     return this.states.has(id);
   }

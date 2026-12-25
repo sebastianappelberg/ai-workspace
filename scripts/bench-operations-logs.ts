@@ -1,7 +1,7 @@
 // How long reads of collected logs take at the size the plan promises: 14 days
 // of a million lines, across a busy app and a quiet one. Not part of `npm test`,
 // because it writes about half a gigabyte under TMPDIR, so point that at a real
-// disk. Run: TMPDIR=<dir> node --import tsx scripts/bench-operations-logs.ts
+// disk. Run: TMPDIR=<dir> node scripts/bench-operations-logs.ts
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";

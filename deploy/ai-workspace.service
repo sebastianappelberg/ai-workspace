@@ -13,7 +13,7 @@ WorkingDirectory=/opt/ai-workspace/current
 Environment=TLS_ASK_PORT=3002
 EnvironmentFile=/etc/ai-workspace/app.env
 Environment=PATH=/opt/ai-workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/opt/ai-workspace/bin/node --import tsx server/index.ts
+ExecStart=/opt/ai-workspace/bin/node server/index.ts
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=60

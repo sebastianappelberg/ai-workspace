@@ -125,7 +125,9 @@ export class Domain {
   private readonly deliveryPublication: DeliveryPublication;
   private readonly turns: Turns;
   private readonly scheduler: Scheduler;
-  constructor(public store: Store) {
+  store: Store;
+  constructor(store: Store) {
+    this.store = store;
     this.worker = createWorkerStatus(store, { recover: () => this.recover() });
     this.models = createModels(store);
     this.artifacts = createArtifacts(store, {

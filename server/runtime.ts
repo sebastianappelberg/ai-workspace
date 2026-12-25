@@ -197,10 +197,11 @@ export class Runtime {
   // given minutes again before a turn's agent can start repairing it.
   previewWait = { start: previewStartTimeout, repeat: 30_000 };
   serviceWait = { timeoutMs: 300_000, pollMs: 1000 };
-  constructor(
-    public config: WorkerConfig,
-    public run = command,
-  ) {
+  config: WorkerConfig;
+  run: typeof command;
+  constructor(config: WorkerConfig, run = command) {
+    this.config = config;
+    this.run = run;
     mkdirSync(config.root, { recursive: true, mode: 0o700 });
   }
   private createHost(): RuntimeHost {

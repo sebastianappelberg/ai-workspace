@@ -21,14 +21,18 @@ export function Icon({
   );
 }
 export class ApiError extends Error {
+  /** The response's status, or 0 when no response arrived. */
+  readonly status: number;
+  /** Why an input was refused, field by field, when the server says. */
+  readonly fields?: { field?: string; message: string }[];
   constructor(
     message: string,
-    /** The response's status, or 0 when no response arrived. */
-    readonly status: number,
-    /** Why an input was refused, field by field, when the server says. */
-    readonly fields?: { field?: string; message: string }[],
+    status: number,
+    fields?: { field?: string; message: string }[],
   ) {
     super(message);
+    this.status = status;
+    this.fields = fields;
   }
 }
 /**

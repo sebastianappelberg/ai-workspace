@@ -27,10 +27,12 @@ export interface Gateway {
   }): Promise<HarnessLoginState | { ok: true }>;
 }
 export class WorkerGateway implements Gateway {
-  constructor(
-    public url: string,
-    private token: string,
-  ) {}
+  url: string;
+  private token: string;
+  constructor(url: string, token: string) {
+    this.url = url;
+    this.token = token;
+  }
   async call(
     operation: string,
     session: Session,

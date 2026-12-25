@@ -82,11 +82,14 @@ function apply(m: Model, r: Real, step: StepOutcome) {
 type Account = "fixed" | "not-fixed" | "withdrawn" | "omit";
 /** Runs the queued step: it crashes, or succeeds as these choices say. */
 class Next implements fc.Command<Model, Real> {
-  constructor(
-    readonly crash: boolean,
-    readonly accounts: Account[],
-    readonly found: number,
-  ) {}
+  readonly crash: boolean;
+  readonly accounts: Account[];
+  readonly found: number;
+  constructor(crash: boolean, accounts: Account[], found: number) {
+    this.crash = crash;
+    this.accounts = accounts;
+    this.found = found;
+  }
   check = (m: Readonly<Model>) => !!m.next;
   run(m: Model, r: Real) {
     const kind = m.next!;

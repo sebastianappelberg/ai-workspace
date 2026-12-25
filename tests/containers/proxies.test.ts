@@ -95,8 +95,6 @@ async function host(t: TestContext) {
     ]),
     agent,
     "node",
-    "--import",
-    "tsx",
     "tests/containers/proxies-fixture.ts",
     "serve",
   );
@@ -143,8 +141,6 @@ async function host(t: TestContext) {
     async visit(name = seeded.preview) {
       const visited = await inside(
         "node",
-        "--import",
-        "tsx",
         "tests/containers/proxies-fixture.ts",
         "visit",
         name,
@@ -340,8 +336,6 @@ test("the documented Traefik configuration does, with certificates from a DNS ch
     "/repo",
     agent,
     "node",
-    "--import",
-    "tsx",
     "tests/containers/proxies-fixture.ts",
     "dns",
   );

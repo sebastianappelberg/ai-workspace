@@ -1124,7 +1124,7 @@ async function liveWorkbench(dataPath?: string) {
   const appPort = await listen(appServer);
   const directory = mkdtempSync(resolve(tmpdir(), "ops-runner-"));
   const start = () =>
-    spawn(process.execPath, ["--import", "tsx", "runner/main.ts"], {
+    spawn(process.execPath, ["runner/main.ts"], {
       cwd: root,
       env: {
         PATH: process.env.PATH,

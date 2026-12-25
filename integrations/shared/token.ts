@@ -22,13 +22,17 @@ import type {
 } from "../../contract/integration.ts";
 
 export class PlatformError extends Error {
+  readonly outcome: "unauthorized" | "unreachable" | "invalid" | "not_found";
+  /** Refused for one area only, such as builds; the rest still works. */
+  readonly area?: PlatformArea;
   constructor(
-    readonly outcome: "unauthorized" | "unreachable" | "invalid" | "not_found",
+    outcome: "unauthorized" | "unreachable" | "invalid" | "not_found",
     message: string,
-    /** Refused for one area only, such as builds; the rest still works. */
-    readonly area?: PlatformArea,
+    area?: PlatformArea,
   ) {
     super(message);
+    this.outcome = outcome;
+    this.area = area;
   }
 }
 export interface PlatformApi {

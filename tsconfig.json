@@ -12,6 +12,7 @@
     "noImplicitOverride": true,
     "noUncheckedSideEffectImports": true,
     "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,

@@ -188,7 +188,7 @@ exec '${git}' "$@"
   await new Promise<void>((done) => probe.listen(0, "127.0.0.1", done));
   const workerPort = (probe.address() as { port: number }).port;
   await new Promise<void>((done) => probe.close(() => done()));
-  const c = spawn(process.execPath, ["--import", "tsx", "server/worker.ts"], {
+  const c = spawn(process.execPath, ["server/worker.ts"], {
     detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe", "ipc"],
     env: {

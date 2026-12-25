@@ -58,7 +58,10 @@ export class UsageMeter implements MeterState {
   current?: Tokens;
   total?: Tokens;
   turns?: number;
-  constructor(private harness: Provider) {}
+  private harness: Provider;
+  constructor(harness: Provider) {
+    this.harness = harness;
+  }
   line(line: string) {
     let parsed: unknown;
     try {

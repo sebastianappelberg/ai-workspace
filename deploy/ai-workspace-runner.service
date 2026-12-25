@@ -11,7 +11,7 @@ WorkingDirectory=/opt/ai-workspace/current
 EnvironmentFile=/etc/ai-workspace/runner.env
 Environment=HOME=/var/lib/workspace-runner
 Environment=PATH=/opt/ai-workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/opt/ai-workspace/bin/node --import tsx runner/main.ts
+ExecStart=/opt/ai-workspace/bin/node runner/main.ts
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

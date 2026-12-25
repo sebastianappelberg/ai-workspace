@@ -154,22 +154,18 @@ test("a refused peer is disconnected before its request or upgrade is handled", 
 
 test("the worker does not start with peers it cannot read", async () => {
   using root = mkdtempDisposableSync(resolve(tmpdir(), "workbench-peers-"));
-  const worker = spawn(
-    process.execPath,
-    ["--import", "tsx", "server/worker.ts"],
-    {
-      env: {
-        ...process.env,
-        WORKER_TOKEN: "fixture",
-        WORKER_PORT: "0",
-        WORKER_PEERS: "172.16.0.0",
-        WORKSPACE_URL: "http://127.0.0.1:9",
-        EXECUTION_DIR: resolve(root.path, "executions"),
-        REPOSITORY_ROOT: root.path,
-      },
-      stdio: ["ignore", "ignore", "pipe"],
+  const worker = spawn(process.execPath, ["server/worker.ts"], {
+    env: {
+      ...process.env,
+      WORKER_TOKEN: "fixture",
+      WORKER_PORT: "0",
+      WORKER_PEERS: "172.16.0.0",
+      WORKSPACE_URL: "http://127.0.0.1:9",
+      EXECUTION_DIR: resolve(root.path, "executions"),
+      REPOSITORY_ROOT: root.path,
     },
-  );
+    stdio: ["ignore", "ignore", "pipe"],
+  });
   let errors = "";
   worker.stderr.setEncoding("utf8").on("data", (data) => (errors += data));
   const [code] = await once(worker, "close");

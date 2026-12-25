@@ -26,14 +26,10 @@ export interface Crash {
 
 /** Runs the update in a child that kills itself at `at`; checks that it died at the requested step. */
 export async function crashDuringUpdate(crash: Crash) {
-  const child = spawn(
-    process.execPath,
-    ["--import", "tsx", import.meta.filename],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, WORKBENCH_UPDATE_CRASH: JSON.stringify(crash) },
-    },
-  );
+  const child = spawn(process.execPath, [import.meta.filename], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, WORKBENCH_UPDATE_CRASH: JSON.stringify(crash) },
+  });
   let output = "";
   child.stdout!.on("data", (b) => (output += b));
   child.stderr!.on("data", (b) => (output += b));

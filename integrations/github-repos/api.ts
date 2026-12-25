@@ -41,11 +41,10 @@ type Failure =
   | "invalid"
   | "unreachable";
 export class GitHubError extends Error {
-  constructor(
-    readonly kind: Failure,
-    message: string,
-  ) {
+  readonly kind: Failure;
+  constructor(kind: Failure, message: string) {
     super(message);
+    this.kind = kind;
   }
 }
 interface Answer {

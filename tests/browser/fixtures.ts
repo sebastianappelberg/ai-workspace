@@ -23,19 +23,15 @@ export const test = base.extend<
     async ({ serverHost }, use, workerInfo) => {
       const port = 4300 + workerInfo.parallelIndex * 4;
       const origin = `http://${serverHost}:${port}`;
-      const server = spawn(
-        process.execPath,
-        ["--import", "tsx", "tests/browser-server.ts"],
-        {
-          env: {
-            ...process.env,
-            BROWSER_PORT: String(port),
-            BROWSER_HOST: serverHost,
-            BROWSER_PREVIEW_APP_PORT: String(port + 2),
-          },
-          stdio: ["ignore", "ignore", "pipe"],
+      const server = spawn(process.execPath, ["tests/browser-server.ts"], {
+        env: {
+          ...process.env,
+          BROWSER_PORT: String(port),
+          BROWSER_HOST: serverHost,
+          BROWSER_PREVIEW_APP_PORT: String(port + 2),
         },
-      );
+        stdio: ["ignore", "ignore", "pipe"],
+      });
       let stderr = "";
       server.stderr!.on("data", (chunk) => (stderr += chunk));
       const exited = new Promise<void>((done) =>

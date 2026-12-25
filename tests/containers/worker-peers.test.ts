@@ -26,23 +26,19 @@ test("with the peers of its unit, the worker serves session containers and hangs
   const root = mkdtempSync(resolve(tmpdir(), "workbench-peers-"));
   const port = await freePort();
   const stamp = Date.now().toString(36);
-  const worker = spawn(
-    process.execPath,
-    ["--import", "tsx", "server/worker.ts"],
-    {
-      env: {
-        ...process.env,
-        WORKER_TOKEN: "fixture",
-        WORKER_PORT: String(port),
-        WORKER_PEERS: peers,
-        WORKSPACE_URL: "http://127.0.0.1:9",
-        AGENT_IMAGE_UPDATE_HOURS: "0",
-        EXECUTION_DIR: resolve(root, "executions"),
-        REPOSITORY_ROOT: root,
-      },
-      stdio: "ignore",
+  const worker = spawn(process.execPath, ["server/worker.ts"], {
+    env: {
+      ...process.env,
+      WORKER_TOKEN: "fixture",
+      WORKER_PORT: String(port),
+      WORKER_PEERS: peers,
+      WORKSPACE_URL: "http://127.0.0.1:9",
+      AGENT_IMAGE_UPDATE_HOURS: "0",
+      EXECUTION_DIR: resolve(root, "executions"),
+      REPOSITORY_ROOT: root,
     },
-  );
+    stdio: "ignore",
+  });
   const networks: string[] = [];
   // As a session's agent calls its tools, without a capability.
   const call = async (name: string, subnet: string) => {

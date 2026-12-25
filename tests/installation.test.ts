@@ -13,19 +13,15 @@ test("direct application startup refuses an owned database before creating data"
   const database = resolve(root, "workbench.sqlite");
   const release = acquireInstallation(database);
   try {
-    const result = await command(
-      process.execPath,
-      ["--import", "tsx", "server/index.ts"],
-      {
-        env: {
-          PATH: process.env.PATH,
-          DATA_DIR: root,
-          APP_ORIGIN: "http://localhost:39991",
-          PORT: "39991",
-        },
-        timeout: 15_000,
+    const result = await command(process.execPath, ["server/index.ts"], {
+      env: {
+        PATH: process.env.PATH,
+        DATA_DIR: root,
+        APP_ORIGIN: "http://localhost:39991",
+        PORT: "39991",
       },
-    );
+      timeout: 15_000,
+    });
     assert.notEqual(result.code, 0);
     assert.match(
       result.stderr,
@@ -47,8 +43,6 @@ test("database ownership ignores ports, survives crashes and permits clean hando
     const child = spawn(
       process.execPath,
       [
-        "--import",
-        "tsx",
         "--input-type=module",
         "--eval",
         `import { acquireInstallation } from './server/installation.ts';

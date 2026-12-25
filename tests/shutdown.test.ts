@@ -139,7 +139,7 @@ if(args.some(arg=>arg.includes('account/rateLimits/read'))) {
   });
   await new Promise<void>((done) => api.listen(0, "127.0.0.1", done));
   const port = (api.address() as { port: number }).port;
-  const c = spawn(process.execPath, ["--import", "tsx", "server/worker.ts"], {
+  const c = spawn(process.execPath, ["server/worker.ts"], {
     detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe", "ipc"],
     env: {
@@ -589,22 +589,18 @@ else if(args[0]==='image' && args.includes('{{json .Config.Labels}}')) console.l
           `PORT=${port}`,
         ),
       );
-      const c = spawn(
-        process.execPath,
-        ["--import", "tsx", "scripts/local.ts", "start"],
-        {
-          detached: process.platform !== "win32",
-          stdio: ["ignore", "pipe", "pipe"],
-          env: {
-            PATH: bin + ":" + process.env.PATH,
-            HOME: home,
-            WORKBENCH_HOME: home,
-            OPEN_BROWSER: "false",
-            AUTO_UPDATE: "false",
-            HOST: "127.0.0.1",
-          },
+      const c = spawn(process.execPath, ["scripts/local.ts", "start"], {
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          PATH: bin + ":" + process.env.PATH,
+          HOME: home,
+          WORKBENCH_HOME: home,
+          OPEN_BROWSER: "false",
+          AUTO_UPDATE: "false",
+          HOST: "127.0.0.1",
         },
-      );
+      });
       let output = "";
       c.stdout!.on("data", (b) => (output += b));
       c.stderr!.on("data", (b) => (output += b));

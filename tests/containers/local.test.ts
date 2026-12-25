@@ -29,8 +29,6 @@ for (const mode of ["start", "dev"]) {
       const launcher = spawn(
         process.execPath,
         [
-          "--import",
-          "tsx",
           "--input-type=module",
           "--eval",
           `process.argv[2] = ${JSON.stringify(mode)};

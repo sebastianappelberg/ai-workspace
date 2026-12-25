@@ -212,25 +212,21 @@ test("the installed application listens for the certificate check on loopback, a
     return port;
   };
   const [main, ask] = [await free(), await free()];
-  const child = spawn(
-    process.execPath,
-    ["--import", "tsx", "server/index.ts"],
-    {
-      stdio: ["ignore", "pipe", "inherit"],
-      env: {
-        PATH: process.env.PATH,
-        NODE_ENV: "production",
-        // As a proxy in a container would need it; the check stays on loopback.
-        HOST: "0.0.0.0",
-        PORT: String(main),
-        TLS_ASK_PORT: String(ask),
-        APP_ORIGIN: "https://work.example.com",
-        PREVIEW_ORIGIN: "https://preview.example.com",
-        DATA_DIR: data.path,
-        WORKER_TOKEN: "a".repeat(64),
-      },
+  const child = spawn(process.execPath, ["server/index.ts"], {
+    stdio: ["ignore", "pipe", "inherit"],
+    env: {
+      PATH: process.env.PATH,
+      NODE_ENV: "production",
+      // As a proxy in a container would need it; the check stays on loopback.
+      HOST: "0.0.0.0",
+      PORT: String(main),
+      TLS_ASK_PORT: String(ask),
+      APP_ORIGIN: "https://work.example.com",
+      PREVIEW_ORIGIN: "https://preview.example.com",
+      DATA_DIR: data.path,
+      WORKER_TOKEN: "a".repeat(64),
     },
-  );
+  });
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, "exit");

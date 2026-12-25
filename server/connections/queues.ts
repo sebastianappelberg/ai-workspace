@@ -40,7 +40,9 @@ const itemOf = (r: Row): QueueItem & { open: boolean; closedAt?: string } => ({
 });
 
 export class OperationsQueues {
-  constructor(private db: DatabaseSync) {
+  private db: DatabaseSync;
+  constructor(db: DatabaseSync) {
+    this.db = db;
     // A table of its own, with no change to the file's version, so the code
     // before queues still opens it.
     db.exec(`CREATE TABLE IF NOT EXISTS queue_items(connection_id TEXT NOT NULL,queue_id TEXT NOT NULL,item_id TEXT NOT NULL,position INTEGER NOT NULL,open INTEGER NOT NULL,first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,closed_at TEXT,data TEXT NOT NULL,PRIMARY KEY(connection_id,queue_id,item_id));

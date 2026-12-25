@@ -306,7 +306,7 @@ async function workbench(t: test.TestContext) {
   });
   let runner: ChildProcess | undefined;
   const start = () => {
-    runner = spawn(process.execPath, ["--import", "tsx", "runner/main.ts"], {
+    runner = spawn(process.execPath, ["runner/main.ts"], {
       cwd: root,
       env: {
         PATH: process.env.PATH,

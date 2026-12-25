@@ -44,7 +44,9 @@ export function targetOf(
 }
 
 export class OperationsCatalogues {
-  constructor(private db: DatabaseSync) {
+  private db: DatabaseSync;
+  constructor(db: DatabaseSync) {
+    this.db = db;
     // Tables of their own, with no change to the file's version, so the code
     // before operations still opens it.
     db.exec(`CREATE TABLE IF NOT EXISTS operation_catalogues(connection_id TEXT PRIMARY KEY,at TEXT NOT NULL,seal_key TEXT,data TEXT NOT NULL);

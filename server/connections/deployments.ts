@@ -14,7 +14,9 @@ export const buildLogsKept = 20;
 type Row = Record<string, unknown>;
 
 export class OperationsDeployments {
-  constructor(private db: DatabaseSync) {
+  private db: DatabaseSync;
+  constructor(db: DatabaseSync) {
+    this.db = db;
     // Tables of their own, with no change to the file's version, so the code
     // before them still opens it.
     db.exec(`CREATE TABLE IF NOT EXISTS deployments(connection_id TEXT NOT NULL,deployment_id TEXT NOT NULL,created_on TEXT NOT NULL,environment TEXT NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(connection_id,deployment_id));

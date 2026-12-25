@@ -1860,23 +1860,19 @@ test("end to end: a real runner takes a sealed token, and no application file ev
     getRequestListener(app.fetch)(req, res),
   );
   const appPort = await listen(server);
-  const runner = spawn(
-    process.execPath,
-    ["--import", "tsx", "runner/main.ts"],
-    {
-      cwd: resolve(import.meta.dirname, ".."),
-      env: {
-        PATH: process.env.PATH,
-        WORKSPACE_URL: `http://127.0.0.1:${appPort}`,
-        RUNNER_TOKEN: config.runnerToken,
-        RUNNER_DIR: vaultDir,
-        RUNNER_APP_ORIGIN: config.origin,
-        RUNNER_ALLOW_PRIVATE_ADDRESSES: "true",
-        RUNNER_API_CLOUDFLARE: `http://127.0.0.1:${apiPort}/client/v4`,
-      },
-      stdio: "ignore",
+  const runner = spawn(process.execPath, ["runner/main.ts"], {
+    cwd: resolve(import.meta.dirname, ".."),
+    env: {
+      PATH: process.env.PATH,
+      WORKSPACE_URL: `http://127.0.0.1:${appPort}`,
+      RUNNER_TOKEN: config.runnerToken,
+      RUNNER_DIR: vaultDir,
+      RUNNER_APP_ORIGIN: config.origin,
+      RUNNER_ALLOW_PRIVATE_ADDRESSES: "true",
+      RUNNER_API_CLOUDFLARE: `http://127.0.0.1:${apiPort}/client/v4`,
     },
-  );
+    stdio: "ignore",
+  });
   t.after(async () => {
     if (runner.exitCode === null && runner.signalCode === null) {
       runner.kill("SIGKILL");

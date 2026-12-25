@@ -103,10 +103,11 @@ export interface TurnDeps {
 class TurnRecorder {
   state: TurnState;
   private saving: Promise<unknown> = Promise.resolve();
-  constructor(
-    private app: AppCall,
-    private job: Job,
-  ) {
+  private app: AppCall;
+  private job: Job;
+  constructor(app: AppCall, job: Job) {
+    this.app = app;
+    this.job = job;
     const parsed = turnStateSchema.safeParse(job.execution.turn ?? {});
     this.state = parsed.success ? parsed.data : {};
   }

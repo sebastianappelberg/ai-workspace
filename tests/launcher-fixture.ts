@@ -153,7 +153,7 @@ ${hook}`,
   const start = (env: NodeJS.ProcessEnv = {}) => {
     const child = spawn(
       process.execPath,
-      ["--import", "tsx", "scripts/local.ts", "start"],
+      [...(from ? ["--import", "tsx"] : []), "scripts/local.ts", "start"],
       {
         cwd: host,
         env: {
