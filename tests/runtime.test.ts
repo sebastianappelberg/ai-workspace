@@ -2933,3 +2933,64 @@ test("a ready runtime whose preview was built from another tree rebuilds it on p
   await r.prepareChecked(target);
   assert.deepEqual(scripts, ["build"]);
 });
+
+test("startEngine caps DinD container memory by default and respects engineMemoryLimit", async () => {
+  for (const [configured, expected] of [
+    [undefined, "--memory=2048m"],
+    ["3g", "--memory=3g"],
+    ["512m", "--memory=512m"],
+  ] as const) {
+    using rootDir = mkdtempDisposableSync(
+      resolve(tmpdir(), "workbench-engine-memory-"),
+    );
+    const root = rootDir.path;
+    const docker = fakeDocker();
+    const r = new Runtime(
+      {
+        root,
+        repositoryRoot: root,
+        image: "agent",
+        engineMemoryLimit: configured,
+      },
+      docker.run,
+    );
+    const definition = { ...defaultDefinition(), ports: [], engine: true };
+    const result = await r.prepareChecked(
+      fixtureSession("mem", definition, { allowContainerEngine: true }),
+    );
+    assert.equal(result.error, undefined);
+    const engineArgs = docker.started("workbench-mem-engine")!;
+    assert.ok(engineArgs.includes("--pids-limit=8192"));
+    assert.ok(engineArgs.includes(expected), engineArgs.join(" "));
+  }
+});
+
+test("buildTemplate caps template builder memory to 1024m or lower engineMemoryLimit", async () => {
+  for (const [configured, expected] of [
+    [undefined, "--memory=1024m"],
+    ["4g", "--memory=1024m"],
+    ["512m", "--memory=512m"],
+  ] as const) {
+    using rootDir = mkdtempDisposableSync(
+      resolve(tmpdir(), "workbench-template-memory-"),
+    );
+    const root = rootDir.path;
+    const docker = templateDocker({ "workspace-agent:local": "sha256:m1" });
+    const r = new Runtime(
+      {
+        root,
+        repositoryRoot: root,
+        image: "agent",
+        engineMemoryLimit: configured,
+      },
+      docker.run,
+    );
+    const result = await r.prepareChecked(
+      fixtureSession("tpl", engineDefinition(), { allowContainerEngine: true }),
+    );
+    assert.equal(result.error, undefined);
+    const [build] = builds(docker.calls);
+    assert.ok(build, "expected template builder container to start");
+    assert.ok(build.includes(expected), build.join(" "));
+  }
+});

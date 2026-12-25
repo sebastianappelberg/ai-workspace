@@ -18,7 +18,11 @@ import { DomainError, ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
 import type { EnvironmentDefinition } from "../../shared/types.ts";
 import { engineDnsLauncher, engineDnsServer } from "../engine-dns.ts";
-import { pipeCommands } from "../execution.ts";
+import {
+  engineMemoryArg,
+  pipeCommands,
+  templateEngineMemoryArg,
+} from "../execution.ts";
 import { engineOf } from "../validation.ts";
 import {
   defaultEngineImage,
@@ -158,6 +162,7 @@ export async function startEngine(
       "--network",
       `container:${host.name(id)}`,
       "--pids-limit=8192",
+      engineMemoryArg(host.config),
       "-e",
       "DOCKER_TLS_CERTDIR=",
       "--mount",
@@ -408,6 +413,7 @@ async function buildTemplate(
       "--privileged",
       "--network",
       "none",
+      templateEngineMemoryArg(host.config),
       "-e",
       "DOCKER_TLS_CERTDIR=",
       "--mount",

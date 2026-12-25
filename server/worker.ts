@@ -23,11 +23,20 @@ import {
   buildCacheLimit,
   containerPidsLimit,
   credentialGeneration,
+  engineMemoryLimit,
   hasCredentialReceipt,
   recoverCredentials,
   stopSubscriptionContainer,
   type WorkerConfig,
 } from "./execution.ts";
+import {
+  createSessionActivity,
+  hostResources,
+  parseMemoryWatermark,
+  runMemoryMaintenance,
+  type PressureCandidate,
+  type ResourceReport,
+} from "./resources.ts";
 import { harnessLogins, loginCodeSchemaPattern } from "./logins.ts";
 import { DomainError, ensure } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
@@ -109,8 +118,14 @@ const config: WorkerConfig = {
     ? (process.env.PREVIEW_PORTS.split("-").map(Number) as [number, number])
     : undefined,
   engineImage: process.env.ENGINE_IMAGE || undefined,
+  engineMemoryLimit: engineMemoryLimit(
+    process.env.ENGINE_MEMORY_LIMIT || undefined,
+  ),
   workerToken: token,
 };
+const configuredMemoryWatermarkBytes = parseMemoryWatermark(
+  process.env.MEMORY_LOW_WATERMARK || undefined,
+);
 // Agents reach the tools endpoint here; a remote engine needs its own address.
 const toolsUrl = `${process.env.WORKER_PUBLIC_URL || `http://host.docker.internal:${process.env.WORKER_PORT || 3081}`}/tools`;
 const runtime = new Runtime(config),
@@ -188,8 +203,8 @@ const unrecorded = new Set<keyof AppCalls>([
 const active = new Map<string, ActiveTurn>();
 /** When a turn last started in each session, for file retention. */
 const turnStarted = new Map<string, number>();
-/** Running environment operations, by operation. */
-const operations = new Map<string, Promise<void>>();
+/** Running environment operations and in-flight short RPC calls by session. */
+const sessionActivity = createSessionActivity();
 /** Agents' tool capabilities, valid only while their turn runs. */
 const capabilities = new Map<
   string,
@@ -249,7 +264,9 @@ http.post("/rpc", async (c) => {
   );
   const { operation, input, ...target } = rpcSchema.parse(await c.req.json());
   return c.json(
-    (await operate(environmentDeps, operation, target, input ?? {})) ?? null,
+    (await sessionActivity.trackRpc(target.session.id, () =>
+      operate(environmentDeps, operation, target, input ?? {}),
+    )) ?? null,
   );
 });
 // The owner signs in to a subscription from the workspace; the application
@@ -316,7 +333,7 @@ let lastEngineMaintenance = 0,
 // Sampled every minute beside other work; `docker stats` takes a few seconds.
 let lastResourceReport = 0,
   resourceSample: Promise<unknown> | undefined,
-  resources: unknown;
+  resources: ResourceReport | undefined;
 function sampleResources() {
   if (resourceSample || Date.now() - lastResourceReport < 60_000) return;
   lastResourceReport = Date.now();
@@ -583,10 +600,45 @@ const working = (s: Session, e: Environment) =>
   !!s.activeExecutionId ||
   e.operation?.status === "queued" ||
   e.operation?.status === "running";
-/** Environments that idled or were archived go to sleep. */
-async function sleepIdle(environments: Environments) {
+const busySession = (id: string) =>
+  [...active.values()].some((x) => x.job.session.id === id) ||
+  sessionActivity.busy(id) ||
+  terminals.active(id);
+async function sleepEnvironment(id: string): Promise<boolean> {
+  if (busySession(id)) return false;
+  try {
+    await runtime.sleep(id);
+  } catch (error) {
+    console.error(`Sleep ${id}: ${redact(String(error))}`);
+    return false;
+  }
+  await app("sleep", {}, id).catch((error) => {
+    // Work started meanwhile; it prepares the environment again.
+    if (!(error instanceof DomainError && error.status === 409)) throw error;
+  });
+  return true;
+}
+const eligiblePressureCandidates = (
+  environments: Environments,
+): PressureCandidate[] =>
+  environments
+    .filter(
+      ({ environment: e, session: s }) =>
+        ["ready", "failed"].includes(e.status) &&
+        !working(s, e) &&
+        !busySession(s.id),
+    )
+    .map(({ environment: e, session: s }) => ({
+      id: s.id,
+      lastUsedAt: e.lastUsedAt,
+    }));
+/** Environments that idled or were archived go to sleep; returns remaining eligible candidates. */
+async function sleepNormalIdle(
+  environments: Environments,
+): Promise<PressureCandidate[]> {
+  const pressureCandidates: PressureCandidate[] = [];
   for (const { environment: e, session: s, project } of environments) {
-    if (stopping) return;
+    if (stopping) return pressureCandidates;
     runtime.resumePreviewCheck(s.id);
     const state = runtime.state(s.id);
     if (
@@ -604,29 +656,23 @@ async function sleepIdle(environments: Environments) {
     const archived = !!(s.archivedAt || project.archived);
     if (
       ["ready", "failed"].includes(e.status) &&
-      (idle || archived || runtime.testsMayRun(s.id)) &&
       !working(s, e) &&
-      !terminals.active(s.id)
+      !busySession(s.id)
     ) {
-      try {
-        await runtime.sleep(s.id);
-      } catch (error) {
-        console.error(`Sleep ${s.id}: ${redact(String(error))}`);
-        continue;
+      if (idle || archived || runtime.testsMayRun(s.id)) {
+        await sleepEnvironment(s.id);
+      } else {
+        pressureCandidates.push({ id: s.id, lastUsedAt: e.lastUsedAt });
       }
-      await app("sleep", {}, s.id).catch((error) => {
-        // Work started meanwhile; it prepares the environment again.
-        if (!(error instanceof DomainError && error.status === 409))
-          throw error;
-      });
     }
   }
+  return pressureCandidates;
 }
 /** Stops previews nobody uses; the application checks use and work again. */
-async function stopUnusedPreviews(environments: Environments) {
+async function stopUnusedPreviews(environments: Environments): Promise<void> {
   for (const { environment: e, session: s } of environments) {
     if (stopping) return;
-    if (working(s, e) || previewInUse(e)) continue;
+    if (working(s, e) || busySession(s.id) || previewInUse(e)) continue;
     await runtime
       .stopUnusedPreview(
         s.id,
@@ -643,17 +689,35 @@ async function maintenance() {
   sampleResources();
   maintainAgentImage();
   await status("ready");
-  const environments = await app("environments");
-  await sleepIdle(environments);
-  if (stopping) return;
-  if (!engineMaintenance && Date.now() - lastEngineMaintenance > 60_000) {
-    lastEngineMaintenance = Date.now();
-    engineMaintenance = maintainStorage(environments)
-      .catch((e) => console.error(`Storage maintenance: ${redact(String(e))}`))
-      .finally(() => (engineMaintenance = undefined));
-  }
-  // Last: a stop takes seconds, and what sleeps is decided on the listing.
-  await stopUnusedPreviews(environments);
+  await runMemoryMaintenance({
+    listEnvironments: () => app("environments"),
+    host: hostResources,
+    watermarkBytes: configuredMemoryWatermarkBytes,
+    stopUnusedPreviews,
+    sleepNormalIdle,
+    pressureCandidates: eligiblePressureCandidates,
+    sessions: () => resources?.sessions,
+    canEvict: (c) => !busySession(c.id),
+    evict: async (c) => {
+      const slept = await sleepEnvironment(c.id);
+      if (slept)
+        console.log(
+          `Slept ${c.id} under memory pressure (${Math.round(c.memoryBytes / 1024 ** 2)} MiB estimated).`,
+        );
+      return slept;
+    },
+    maintainStorage: (environments) => {
+      if (!engineMaintenance && Date.now() - lastEngineMaintenance > 60_000) {
+        lastEngineMaintenance = Date.now();
+        engineMaintenance = maintainStorage(environments)
+          .catch((e) =>
+            console.error(`Storage maintenance: ${redact(String(e))}`),
+          )
+          .finally(() => (engineMaintenance = undefined));
+      }
+    },
+    stopping: () => stopping,
+  });
 }
 /**
  * Follows GitHub Actions on the commit a main merge pushed, at a modest pace,
@@ -924,7 +988,7 @@ const claiming = (async () => {
   let lastDrainReport = 0;
   while (!stopping) {
     if (draining) {
-      if (active.size === 0 && operations.size === 0) {
+      if (active.size === 0 && sessionActivity.operationsCount === 0) {
         // Resolve claiming before stop waits for it.
         void stop();
         break;
@@ -963,20 +1027,12 @@ const claiming = (async () => {
         turnStarted.set(work.job.session.id, Date.now());
         void turn.promise.finally(() => active.delete(work.job.execution.id));
       } else if (work?.kind === "repository") {
-        const id = work.job.id;
-        operations.set(
-          id,
-          provisionRepository(app, work.job).finally(() =>
-            operations.delete(id),
-          ),
+        void sessionActivity.trackOperation(undefined, () =>
+          provisionRepository(app, work.job),
         );
       } else if (work?.kind === "operation") {
-        const id = work.job.operation.id;
-        operations.set(
-          id,
-          runOperation(environmentDeps, work.job).finally(() =>
-            operations.delete(id),
-          ),
+        void sessionActivity.trackOperation(work.job.session.id, () =>
+          runOperation(environmentDeps, work.job),
         );
       }
     } catch (error) {

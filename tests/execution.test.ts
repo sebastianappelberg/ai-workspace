@@ -6,8 +6,13 @@ import {
   containerPidsArg,
   buildCacheLimit,
   containerPidsLimit,
+  defaultEngineMemoryLimit,
+  engineMemoryArg,
+  engineMemoryLimit,
   pipeCommands,
   stopSubscriptionContainer,
+  templateEngineMemoryArg,
+  templateEngineMemoryLimit,
 } from "../server/execution.ts";
 
 test("commands survive a child closing stdin and preserve its causal error", async () => {
@@ -143,4 +148,45 @@ test("the build cache limit is a size or off, 2GB unless set", () => {
     assert.equal(buildCacheLimit(value), value);
   for (const value of ["", "0GB", "2", "2 GB", "all", "2GB --all"])
     assert.throws(() => buildCacheLimit(value), /BUILD_CACHE_LIMIT must be/);
+});
+
+test("engine memory limits default to 2048m/1024m, validate sizes, and cap template builds", () => {
+  const config = { root: "/unused", repositoryRoot: "/unused", image: "test" };
+  assert.equal(defaultEngineMemoryLimit, "2048m");
+  assert.equal(templateEngineMemoryLimit, "1024m");
+  assert.equal(engineMemoryLimit(), "2048m");
+  assert.equal(engineMemoryArg(config), "--memory=2048m");
+  assert.equal(templateEngineMemoryArg(config), "--memory=1024m");
+
+  assert.equal(engineMemoryLimit("256m"), "256m");
+  assert.equal(engineMemoryLimit("512m"), "512m");
+  assert.equal(engineMemoryLimit("4G"), "4g");
+  assert.equal(
+    engineMemoryArg({ ...config, engineMemoryLimit: "4G" }),
+    "--memory=4g",
+  );
+  assert.equal(
+    templateEngineMemoryArg({ ...config, engineMemoryLimit: "4g" }),
+    "--memory=1024m",
+  );
+  assert.equal(
+    templateEngineMemoryArg({ ...config, engineMemoryLimit: "512m" }),
+    "--memory=512m",
+  );
+
+  for (const value of [
+    "",
+    "0m",
+    "128m",
+    "255m",
+    "2048",
+    "2GB",
+    "2 g",
+    "2048m --privileged",
+    "-1g",
+  ])
+    assert.throws(
+      () => engineMemoryLimit(value),
+      /ENGINE_MEMORY_LIMIT must be/,
+    );
 });

@@ -44,6 +44,8 @@ export interface WorkerConfig {
   previewPorts?: [number, number];
   /** Image of the session-private container engine. */
   engineImage?: string;
+  /** Memory limit for session container engines (DinD), such as 2048m (default). */
+  engineMemoryLimit?: string;
   /** Derives each runtime's WORKBENCH_OWNER_TOKEN (see server/auth.ts). */
   workerToken?: string;
 }
@@ -62,6 +64,36 @@ export function buildCacheLimit(value = "2GB"): string {
   if (value !== "off" && !/^[1-9]\d*(KB|MB|GB|TB)$/.test(value))
     throw new Error('BUILD_CACHE_LIMIT must be a size such as 2GB, or "off"');
   return value;
+}
+export const defaultEngineMemoryLimit = "2048m";
+export const templateEngineMemoryLimit = "1024m";
+function parseDockerMemoryMb(value: string): number | undefined {
+  const m = /^([1-9]\d*)([mgMG])$/.exec(value);
+  if (!m) return undefined;
+  const amount = Number(m[1]);
+  const mb = m[2].toLowerCase() === "g" ? amount * 1024 : amount;
+  return Number.isSafeInteger(mb) ? mb : undefined;
+}
+/** Memory cap for per-session DinD engine containers (at least 256m). */
+export function engineMemoryLimit(value = defaultEngineMemoryLimit): string {
+  const mb = parseDockerMemoryMb(value);
+  if (mb === undefined || mb < 256)
+    throw new Error(
+      "ENGINE_MEMORY_LIMIT must be a Docker memory size of at least 256m (such as 2048m or 2g)",
+    );
+  return value.toLowerCase();
+}
+export function engineMemoryArg(config: WorkerConfig): string {
+  return `--memory=${engineMemoryLimit(config.engineMemoryLimit)}`;
+}
+export function templateEngineMemoryArg(config: WorkerConfig): string {
+  const configured = engineMemoryLimit(config.engineMemoryLimit);
+  const limit =
+    parseDockerMemoryMb(configured)! <
+    parseDockerMemoryMb(templateEngineMemoryLimit)!
+      ? configured
+      : templateEngineMemoryLimit;
+  return `--memory=${limit}`;
 }
 export function containerPidsArg(config: WorkerConfig): string {
   return `--pids-limit=${containerPidsLimit(config.containerPidsLimit)}`;
