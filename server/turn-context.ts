@@ -2,7 +2,7 @@ import {
   baseBranch,
   subSessionLimits,
   workspaceVia,
-  type Artifact,
+  type ClaimArtifact,
   type ContextPart,
   type Job,
 } from "../shared/types.ts";
@@ -19,8 +19,8 @@ import {
   workspaceLimits,
 } from "../shared/workspace.ts";
 // Latest snapshots per stable identity, in recording order.
-function latestVersions(artifacts: Artifact[]) {
-  const latest = new Map<string, Artifact>();
+function latestVersions(artifacts: ClaimArtifact[]) {
+  const latest = new Map<string, ClaimArtifact>();
   for (const a of artifacts) {
     const key = a.artifactId;
     latest.delete(key);
@@ -146,23 +146,23 @@ export function contextFor(
         })),
       more: plans.length > 20,
     },
-    artifacts: artifacts.map((a) => ({
-      ...a,
-      stream: undefined,
-      content:
-        a.kind === "attachment" || a.kind === "screenshot"
-          ? undefined
-          : a.content.slice(-20_000),
-      ...(a.kind !== "attachment" &&
-        a.kind !== "screenshot" &&
-        a.content.length > 20_000 && {
-          contentTruncated: true,
-          contentLength: a.content.length,
-        }),
-      ...(a.kind === "attachment" || a.kind === "screenshot"
-        ? { path: `/context/attachments/${a.id}` }
-        : {}),
-    })),
+    artifacts: artifacts.map(
+      ({ stream: _stream, contentLength: fullLength, ...a }) => {
+        const binary = a.kind === "attachment" || a.kind === "screenshot";
+        const length = Math.max(fullLength ?? 0, a.content.length);
+        return {
+          ...a,
+          stream: undefined,
+          content: binary ? undefined : a.content.slice(-20_000),
+          ...(!binary &&
+            length > 20_000 && {
+              contentTruncated: true,
+              contentLength: length,
+            }),
+          ...(binary ? { path: `/context/attachments/${a.id}` } : {}),
+        };
+      },
+    ),
     delivery: job.delivery,
     ...(job.main && { main: job.main }),
     ...(job.pendingDelivery && { pendingDelivery: job.pendingDelivery }),

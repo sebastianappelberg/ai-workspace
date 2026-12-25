@@ -37,6 +37,8 @@ export async function turn(
   scenario: {
     job?: object;
     rollout?: object[];
+    /** Raw binary bytes served by `/artifact-content`, keyed by artifact id. */
+    attachments?: Record<string, Buffer>;
     /** The owner stops the turn while its final tree lookup runs. */
     stopDuringLookup?: boolean;
   } = {},
@@ -58,7 +60,15 @@ if(args.includes('workbench.role=agent')) {
  const round=all.length-1;
  const env=(name)=>args.find(a=>a.startsWith(name+'='))?.slice(name.length+1);
  const mount=(dst)=>args.find(a=>a.includes(',dst='+dst))?.match(/src=([^,]+)/)?.[1];
- if(!round) fs.copyFileSync(path.join(mount('/context'),'context.json'),path.join(root,'context.json'));
+ if(!round) {
+  fs.copyFileSync(path.join(mount('/context'),'context.json'),path.join(root,'context.json'));
+  const attachDir=path.join(mount('/context'),'attachments');
+  if(fs.existsSync(attachDir)) {
+   const files={};
+   for(const name of fs.readdirSync(attachDir)) files[name]=fs.readFileSync(path.join(attachDir,name)).toString('base64');
+   fs.writeFileSync(path.join(root,'attachments.json'),JSON.stringify(files));
+  }
+ }
  const rollout=${JSON.stringify(scenario.rollout ?? null)};
  if(rollout && !round) { const dir=path.join(mount('/home/agent'),'.codex','sessions'); fs.mkdirSync(dir,{recursive:true}); fs.writeFileSync(path.join(dir,'rollout-native-fixture.jsonl'),rollout.map(l=>JSON.stringify(l)).join('\\n')+'\\n'); }
  if(!round) { const replies=[]; for(const body of ${JSON.stringify(tools)}) {
@@ -151,6 +161,7 @@ exec '${git}' "$@"
     ...scenario.job,
   };
   const requests: { path: string; body: any }[] = [];
+  const attachmentFetches: string[] = [];
   let claimed = false;
   const api = createServer(async (req, res) => {
     let data = "";
@@ -158,6 +169,20 @@ exec '${git}' "$@"
     const path = req.url!.replace("/api/worker", ""),
       body = JSON.parse(data || "{}");
     requests.push({ path, body });
+    if (path === "/executions/fix-execution/artifact-content") {
+      attachmentFetches.push(body.id);
+      const bytes = scenario.attachments?.[body.id];
+      if (!bytes) {
+        res.statusCode = 404;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: "Not found" }));
+        return;
+      }
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Content-Length", String(bytes.length));
+      res.end(bytes);
+      return;
+    }
     let value: unknown = {};
     if (path === "/executions/fix-execution/heartbeat")
       value = { interrupt: existsSync(lookup) };
@@ -238,6 +263,12 @@ exec '${git}' "$@"
       runs,
       lookedUp: existsSync(lookup),
       context: JSON.parse(readFileSync(resolve(root, "context.json"), "utf8")),
+      attachments: existsSync(resolve(root, "attachments.json"))
+        ? (JSON.parse(
+            readFileSync(resolve(root, "attachments.json"), "utf8"),
+          ) as Record<string, string>)
+        : {},
+      attachmentFetches,
       artifactCalls: requests.filter(
         (r) =>
           r.path === "/executions/fix-execution/artifacts" || r.body.artifact,

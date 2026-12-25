@@ -710,6 +710,12 @@ const projectReadTool = z.discriminatedUnion("operation", [
 ]);
 export type ProjectReadTool = z.infer<typeof projectReadTool>;
 
+/** Raw binary bytes for one artifact version in the leased execution's session. */
+export const artifactContentCall = {
+  path: "/executions/:id/artifact-content" as const,
+  input: z.object({ ...leased, id: idSchema }),
+};
+
 /** Worker → application, under /api/worker. Each `:id` comes from the call. */
 export const appCalls = {
   claim: call<Work | null>()("/claim", empty),

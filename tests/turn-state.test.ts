@@ -3,9 +3,21 @@
 // model already finished resumes by itself once after its worker stopped.
 import test from "node:test";
 import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { Store } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import {
+  materializeAttachments,
+  releaseJobPayloads,
   replayedResult,
   reviewBar,
   savedResult,
@@ -575,4 +587,126 @@ test("a reply asks the owner when its closing blocks hold a question", () => {
     false,
   );
   assert.equal(asksOwner("The tests pass."), false);
+});
+
+test("materializeAttachments fetches missing binaries once, caches them, handles inline/empty, and cleans temp files", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-attach-"));
+  try {
+    const cacheDir = resolve(root, "cache");
+    const firstDir = resolve(root, "exec-1", "attachments");
+    const secondDir = resolve(root, "exec-2", "attachments");
+    const fetched: string[] = [];
+    const remoteBytes = Buffer.from("downloaded-png-bytes");
+    const inlineBytes = Buffer.from("inline-bytes");
+    const artifacts = [
+      {
+        id: "remote-1",
+        artifactId: "r",
+        kind: "screenshot",
+        name: "Remote",
+        content: "",
+        contentLength: remoteBytes.toString("base64").length,
+      },
+      {
+        id: "inline-1",
+        artifactId: "i",
+        kind: "attachment",
+        name: "Inline",
+        content: inlineBytes.toString("base64"),
+      },
+      {
+        id: "empty-1",
+        artifactId: "e",
+        kind: "attachment",
+        name: "Empty",
+        content: "",
+        contentLength: 0,
+      },
+    ] as Job["artifacts"];
+    const fetcher = async (id: string, dest: string) => {
+      fetched.push(id);
+      writeFileSync(dest, remoteBytes);
+    };
+    await materializeAttachments(artifacts, firstDir, cacheDir, fetcher);
+    assert.deepEqual(fetched, ["remote-1"]);
+    assert.deepEqual(readFileSync(resolve(firstDir, "remote-1")), remoteBytes);
+    assert.deepEqual(readFileSync(resolve(firstDir, "inline-1")), inlineBytes);
+    assert.equal(readFileSync(resolve(firstDir, "empty-1")).length, 0);
+
+    // Next turn reuses session cache without downloading again.
+    await materializeAttachments(artifacts, secondDir, cacheDir, fetcher);
+    assert.deepEqual(fetched, ["remote-1"]);
+    assert.deepEqual(readFileSync(resolve(secondDir, "remote-1")), remoteBytes);
+
+    // Failed download cleans up its temp file.
+    await assert.rejects(
+      () =>
+        materializeAttachments(
+          [
+            {
+              id: "fail-1",
+              artifactId: "f",
+              kind: "attachment",
+              name: "Fail",
+              content: "",
+              contentLength: 100,
+            },
+          ] as Job["artifacts"],
+          firstDir,
+          cacheDir,
+          async (_id, dest) => {
+            writeFileSync(dest, "partial");
+            throw new Error("network down");
+          },
+        ),
+      /network down/,
+    );
+    assert.equal(existsSync(resolve(cacheDir, "fail-1")), false);
+    assert.deepEqual(
+      readdirSync(cacheDir).filter((n) => n.startsWith(".tmp-")),
+      [],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("releaseJobPayloads clears bulky arrays on both job and resumable copy", () => {
+  const f = setup();
+  const job = f.domain.claim()!;
+  job.artifacts = [
+    {
+      id: "a1",
+      artifactId: "a",
+      projectId: job.project.id,
+      sessionId: job.session.id,
+      kind: "document",
+      name: "Doc",
+      content: "big",
+      mime: "text/plain",
+      version: 1,
+      createdAt: "",
+      updatedAt: "",
+    },
+  ];
+  job.summary = job.artifacts[0];
+  job.plans = [
+    {
+      id: "p1",
+      artifactId: "p",
+      kind: "plan",
+      name: "Plan",
+      version: 1,
+      createdAt: "",
+    },
+  ];
+  const resumable: Job = { ...job, continuation: undefined };
+  releaseJobPayloads(job, resumable);
+  for (const target of [job, resumable]) {
+    assert.deepEqual(target.artifacts, []);
+    assert.deepEqual(target.messages, []);
+    assert.equal(target.summary, undefined);
+    assert.equal(target.plans, undefined);
+  }
+  assert.equal(job.execution.id, resumable.execution.id);
 });

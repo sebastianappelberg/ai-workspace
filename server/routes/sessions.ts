@@ -125,15 +125,7 @@ export function registerSessionRoutes(app: App, deps: AppDeps) {
   app.post("/api/sessions/:id/resume", (c) =>
     c.json(domain.resume(c.req.param("id"), owner(c))),
   );
-  app.get("/api/sessions/:id/diagnostics", (c) => {
-    const s = session(deps, c);
-    const d = domain.diagnostics(s.projectId, owner(c));
-    return c.json({
-      ...d,
-      sessions: d.sessions.filter((x) => x.id === s.id),
-      environments: d.environments.filter((x) => x.id === s.id),
-      executions: d.executions.filter((x) => x.sessionId === s.id),
-      evidence: d.evidence.filter((x) => x.sessionId === s.id),
-    });
-  });
+  app.get("/api/sessions/:id/diagnostics", (c) =>
+    c.json(domain.sessionDiagnostics(c.req.param("id"), owner(c))),
+  );
 }

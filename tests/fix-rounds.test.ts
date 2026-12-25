@@ -113,3 +113,64 @@ test(
     assert.equal(r.completed.status, "paused", JSON.stringify(r.completed));
   },
 );
+
+test(
+  "binary attachments omitted from claim are fetched once on demand and fallback commit message survives payload release",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const bytes = Buffer.from("fake-png-content-12345");
+    const r = await turn(
+      1,
+      [],
+      true,
+      {},
+      {
+        attachments: { "shot-1": bytes },
+        job: {
+          execution: {
+            id: "fix-execution",
+            kind: "turn",
+            harness: "codex",
+            model: "fixture",
+            effort: "low",
+            editable: true,
+            leaseToken: "fixture-lease",
+            messageId: "msg-1",
+            createdAt: new Date().toISOString(),
+            attempt: 1,
+          },
+          messages: [
+            {
+              id: "msg-1",
+              role: "user",
+              content: "Implement attachment handling",
+              attachments: ["shot-1"],
+            },
+          ],
+          artifacts: [
+            {
+              id: "shot-1",
+              artifactId: "shot",
+              kind: "screenshot",
+              name: "Mockup",
+              mime: "image/png",
+              version: 1,
+              content: "",
+              contentLength: bytes.toString("base64").length,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        },
+      },
+    );
+    assert.equal(r.completed.status, "succeeded", JSON.stringify(r.completed));
+    assert.deepEqual(r.attachmentFetches, ["shot-1"]);
+    assert.deepEqual(Buffer.from(r.attachments["shot-1"], "base64"), bytes);
+    assert.equal(r.context.artifacts[0].path, "/context/attachments/shot-1");
+    assert.equal(r.context.artifacts[0].content, undefined);
+    assert.ok(
+      r.checkpoints.some((c) => c.label === "Implement attachment handling"),
+      "fallback commit message survived payload release",
+    );
+  },
+);

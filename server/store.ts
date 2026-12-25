@@ -7,6 +7,7 @@ import {
   inlineArtifactLimit,
   testExitCode,
   type ArtifactVersion,
+  type ClaimArtifact,
   type Tables,
   type Event,
   type ViewArtifact,
@@ -93,7 +94,9 @@ const partialIndexes = `
       CREATE INDEX IF NOT EXISTS execution_records ON records(kind,json_extract(data,'$.executionId')) WHERE json_extract(data,'$.executionId') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS delivery_steps ON records(kind,json_extract(data,'$.deliveryId')) WHERE json_extract(data,'$.deliveryId') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS delivery_descriptions ON records(kind) WHERE json_extract(data,'$.descriptionUpdateRequested')=1;
-      CREATE INDEX IF NOT EXISTS delivery_ci ON records(kind) WHERE json_extract(data,'$.ciWatching')=1;`;
+      CREATE INDEX IF NOT EXISTS delivery_ci ON records(kind) WHERE json_extract(data,'$.ciWatching')=1;
+      CREATE INDEX IF NOT EXISTS project_evidence ON records(kind,json_extract(data,'$.projectId')) WHERE kind='artifacts' AND json_extract(data,'$.kind') IN ('log','test','review','screenshot');
+      CREATE INDEX IF NOT EXISTS session_evidence ON records(kind,json_extract(data,'$.sessionId')) WHERE kind='artifacts' AND json_extract(data,'$.kind') IN ('log','test','review','screenshot');`;
 const versionColumns = `id, ${meta.kind} kind, ${meta.name} name, ${meta.version} version, ${meta.executionId} executionId, ${meta.createdAt} createdAt`;
 /**
  * The newest version of each artifact of a session, as `rid` (its rowid) and
@@ -105,6 +108,31 @@ const latestHeads = (columns: string, kinds: string) =>
 const contentKinds = `${meta.kind} NOT IN ('diff','summary')`;
 const withoutNulls = <T>(r: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(r).filter(([, v]) => v !== null)) as T;
+/**
+ * Decodes a UTF-8 tail sliced at a byte boundary without stopping at embedded
+ * NULs, skipping up to 3 leading continuation bytes after a mid-character cut.
+ */
+function decodeUtf8Tail(
+  tail: Uint8Array | null,
+  totalBytes: number,
+  tailChars: number,
+): string {
+  if (!tail || tailChars <= 0) return "";
+  let offset = 0;
+  if (totalBytes > tail.byteLength)
+    while (
+      offset < 3 &&
+      offset < tail.byteLength &&
+      (tail[offset] & 0xc0) === 0x80
+    )
+      offset++;
+  const text = Buffer.from(
+    tail.buffer,
+    tail.byteOffset + offset,
+    tail.byteLength - offset,
+  ).toString("utf8");
+  return text.length > tailChars ? text.slice(-tailChars) : text;
+}
 export const now = () => new Date().toISOString();
 export const entity = (id: string = randomUUID()): Entity => ({
   id,
@@ -328,6 +356,80 @@ export class Store {
       )
       .all(sessionId, limit)
       .map((r) => JSON.parse(String(r.data)));
+  }
+  /**
+   * Latest artifacts for a claimed turn, oldest first: binary payloads stay in
+   * SQLite (fetched on demand via artifact-content), non-review text is tailed
+   * to `textLimit` UTF-16 code units with `contentLength` recording the full
+   * length, and review JSON stays intact so delivery reuse can parse it.
+   */
+  claimArtifacts(
+    sessionId: string,
+    limit = 100,
+    textLimit = 20_000,
+    projectId?: string,
+  ): ClaimArtifact[] {
+    const stmt = this.db.prepare(
+      `SELECT h.*, CASE WHEN h.kind NOT IN ('attachment','screenshot') THEN json_remove(r.data,'$.content') END record, CASE WHEN h.kind='review' THEN 1 WHEN h.kind IN ('attachment','screenshot') THEN 0 WHEN h.contentLength=octet_length(json_extract(r.data,'$.content')) THEN 0 ELSE 1 END fullContent, CASE WHEN h.kind='review' THEN json_extract(r.data,'$.content') WHEN h.kind IN ('attachment','screenshot') THEN NULL WHEN h.contentLength=octet_length(json_extract(r.data,'$.content')) THEN CASE WHEN ?>0 THEN substr(json_extract(r.data,'$.content'), -?) ELSE '' END ELSE json_extract(r.data,'$.content') END content FROM (${latestHeads(`${versionColumns}, ${meta.mime} mime, ${meta.contentLength} contentLength`, contentKinds)} ORDER BY latest DESC LIMIT ?) h LEFT JOIN records r ON r.rowid=h.rid AND h.kind NOT IN ('attachment','screenshot') ORDER BY h.rid`,
+    );
+    const results: ClaimArtifact[] = [];
+    for (const row of stmt.iterate(textLimit, textLimit, sessionId, limit)) {
+      const { latest: _, rid: __, record, fullContent, content, ...r } = row;
+      const parsed =
+        record != null
+          ? (JSON.parse(String(record)) as Record<string, unknown>)
+          : undefined;
+      const raw = content == null ? "" : String(content);
+      const isFull = Number(fullContent) === 1;
+      const contentLength = isFull ? raw.length : Number(r.contentLength ?? 0);
+      const kind = String(parsed?.kind ?? r.kind ?? "");
+      const trimmed =
+        isFull && kind !== "review"
+          ? textLimit > 0
+            ? raw.slice(-textLimit)
+            : ""
+          : raw;
+      results.push({
+        ...withoutNulls<ClaimArtifact>(r),
+        ...parsed,
+        sessionId,
+        projectId: String(parsed?.projectId ?? projectId ?? ""),
+        updatedAt: String(parsed?.updatedAt ?? r.createdAt),
+        content: trimmed,
+        contentLength,
+      } as ClaimArtifact);
+    }
+    return results;
+  }
+  /**
+   * Latest diagnostic evidence tails, oldest first, scoped directly in SQLite.
+   * Screenshots omit their base64 payload. Text is sliced at the byte level so
+   * embedded NULs never truncate early, then decoded to UTF-16 code units.
+   */
+  diagnosticEvidence(
+    scope: { projectId: string } | { sessionId: string },
+    limit = 12,
+    tailChars = 3000,
+  ): { id: string; sessionId: string; kind: string; content: string }[] {
+    const field = "projectId" in scope ? "projectId" : "sessionId";
+    const value = "projectId" in scope ? scope.projectId : scope.sessionId;
+    const tailBytes = tailChars > 0 ? tailChars * 3 + 3 : 0;
+    return this.db
+      .prepare(
+        `SELECT id, json_extract(data,'$.sessionId') sessionId, json_extract(data,'$.kind') kind, CASE WHEN json_extract(data,'$.kind')='screenshot' OR ?<=0 THEN NULL ELSE substr(CAST(json_extract(data,'$.content') AS BLOB), -?) END tail, CASE WHEN json_extract(data,'$.kind')='screenshot' OR ?<=0 THEN 0 ELSE octet_length(json_extract(data,'$.content')) END bytes FROM records WHERE kind='artifacts' AND json_extract(data,'$.${field}')=? AND json_extract(data,'$.kind') IN ('log','test','review','screenshot') ORDER BY rowid DESC LIMIT ?`,
+      )
+      .all(tailBytes, tailBytes, tailBytes, value, limit)
+      .map((r) => ({
+        id: String(r.id),
+        sessionId: String(r.sessionId),
+        kind: String(r.kind),
+        content: decodeUtf8Tail(
+          r.tail as Uint8Array | null,
+          Number(r.bytes ?? 0),
+          tailChars,
+        ),
+      }))
+      .reverse();
   }
   /**
    * The same artifacts as `latestArtifacts`, with content only for text of

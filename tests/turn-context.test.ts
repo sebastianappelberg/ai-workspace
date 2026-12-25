@@ -9,6 +9,7 @@ import {
   tunesEnvironment,
   withoutRuntime,
 } from "../server/turn-context.ts";
+import { Store } from "../server/store.ts";
 import type { Job } from "../shared/types.ts";
 const job = (): Job =>
   ({
@@ -536,4 +537,91 @@ test("the prompt carries the turn's message, so a continued conversation can't m
   assert.equal(sent.fromParentSession, "parent");
   j.execution.kind = "review";
   assert.doesNotMatch(promptFor(j), /message new in context\.messages/);
+});
+
+test("contextFor honors pre-trimmed ClaimArtifact lengths without leaking contentLength on short or binary artifacts", () => {
+  const j = job();
+  j.artifacts = [
+    {
+      id: "tailed-doc",
+      artifactId: "doc",
+      kind: "document",
+      name: "Long",
+      content: "t".repeat(20_000),
+      contentLength: 45_678,
+    },
+    {
+      id: "short-doc",
+      artifactId: "short",
+      kind: "document",
+      name: "Short",
+      content: "hello",
+      contentLength: 5,
+    },
+    {
+      id: "shot-1",
+      artifactId: "shot",
+      kind: "screenshot",
+      name: "Screen",
+      content: "",
+      contentLength: 99_999,
+    },
+  ] as Job["artifacts"];
+  const ctx = contextFor(j, {}, {});
+  const byId = new Map(ctx.artifacts.map((a) => [a.id, a]));
+  assert.equal(byId.get("tailed-doc")!.contentTruncated, true);
+  assert.equal(byId.get("tailed-doc")!.contentLength, 45_678);
+  assert.equal(byId.get("short-doc")!.contentTruncated, undefined);
+  assert.equal("contentLength" in byId.get("short-doc")!, false);
+  assert.equal(byId.get("shot-1")!.content, undefined);
+  assert.equal(byId.get("shot-1")!.path, "/context/attachments/shot-1");
+  assert.equal("contentLength" in byId.get("shot-1")!, false);
+});
+
+test("contextFor reports exact UTF-16 truncation and tails for emoji and embedded-NUL artifacts from Store", () => {
+  const store = new Store();
+  try {
+    const emojiDoc = "🚀".repeat(21_000);
+    const nulDoc = "prefix\0" + "a".repeat(21_000) + "-TAIL";
+    store.put("artifacts", {
+      id: "emoji-art",
+      artifactId: "emoji",
+      projectId: "project",
+      sessionId: "session",
+      kind: "document",
+      name: "Emoji",
+      version: 1,
+      mime: "text/plain",
+      content: emojiDoc,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    store.put("artifacts", {
+      id: "nul-art",
+      artifactId: "nul",
+      projectId: "project",
+      sessionId: "session",
+      kind: "document",
+      name: "Nul",
+      version: 1,
+      mime: "text/plain",
+      content: nulDoc,
+      createdAt: "2026-01-01T00:00:01.000Z",
+      updatedAt: "2026-01-01T00:00:01.000Z",
+    });
+    const j = job();
+    j.artifacts = store.claimArtifacts("session", 100, 20_000, "project");
+    const ctx = contextFor(j, {}, {});
+    const byId = new Map(ctx.artifacts.map((a) => [a.id, a]));
+    assert.equal(byId.get("emoji-art")!.contentTruncated, true);
+    assert.equal(byId.get("emoji-art")!.contentLength, 42_000);
+    assert.equal(byId.get("emoji-art")!.content!.length, 20_000);
+    assert.equal(byId.get("emoji-art")!.content, emojiDoc.slice(-20_000));
+    assert.equal(byId.get("nul-art")!.contentTruncated, true);
+    assert.equal(byId.get("nul-art")!.contentLength, 21_012);
+    assert.equal(byId.get("nul-art")!.content!.length, 20_000);
+    assert.equal(byId.get("nul-art")!.content, nulDoc.slice(-20_000));
+  } finally {
+    store.close();
+  }
 });

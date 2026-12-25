@@ -62,7 +62,7 @@ import {
   readAgyQuota,
   quotaFailureMessage,
 } from "./quotas.ts";
-import { createAppClient } from "./app-client.ts";
+import { createAppClient, createArtifactDownloader } from "./app-client.ts";
 import { provisionRepository } from "./repository-provisioning.ts";
 import {
   rpcSchema,
@@ -85,7 +85,6 @@ import {
   type Environment,
   type HarnessLoginState,
   type HarnessModel,
-  type Job,
   type Session,
 } from "../shared/types.ts";
 
@@ -206,10 +205,7 @@ const turnStarted = new Map<string, number>();
 /** Running environment operations and in-flight short RPC calls by session. */
 const sessionActivity = createSessionActivity();
 /** Agents' tool capabilities, valid only while their turn runs. */
-const capabilities = new Map<
-  string,
-  { job: Job; turn: ActiveTurn; expires: number }
->();
+const capabilities = new Map<string, { turn: ActiveTurn; expires: number }>();
 
 /** For manual control, which prepares the environment once the turn ended. */
 async function interruptSession(id: string) {
@@ -239,6 +235,7 @@ const turnDeps: TurnDeps = {
   config,
   runtime,
   app,
+  fetchAttachment: createArtifactDownloader(url, token, () => leaving()),
   toolsUrl,
   scope,
   agentPath: () => (agentPath ??= runtime.pathArgs(config.image)),

@@ -6,12 +6,20 @@
 // a finished model run is never repeated, and the agent's commit subject,
 // summary and definition attempts survive.
 import { setTimeout as delay } from "node:timers/promises";
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { command, type WorkerConfig } from "./execution.ts";
 import type { FollowUpdate, Runtime, RuntimeState } from "./runtime.ts";
-import type { AppCall } from "./app-client.ts";
+import type { AppCall, ArtifactDownloader } from "./app-client.ts";
 import {
   artifactName,
   artifactStream,
@@ -69,10 +77,13 @@ import {
 import { addUsage, freshStartLine } from "../shared/usage.ts";
 import { sessionSource, type AccessProvider } from "./sources.ts";
 import type {
+  Artifact,
+  ClaimArtifact,
   DefinitionValidation,
   EnvironmentDefinition,
   ExecutionContext,
   FollowJob,
+  FreshReason,
   MainContext,
   Job,
   Project,
@@ -84,6 +95,8 @@ export interface TurnDeps {
   config: WorkerConfig;
   runtime: Runtime;
   app: AppCall;
+  /** Streams binary artifact bytes to disk when omitted from claim. */
+  fetchAttachment?: ArtifactDownloader;
   toolsUrl: string;
   /** Labels this worker's containers. */
   scope: string;
@@ -176,7 +189,7 @@ const firstLine = (text: string) => text.trim().split("\n", 1)[0].slice(0, 300);
 export function startTurn(
   deps: TurnDeps,
   job: Job,
-  capabilities: Map<string, { job: Job; turn: ActiveTurn; expires: number }>,
+  capabilities: Map<string, { turn: ActiveTurn; expires: number }>,
 ): ActiveTurn {
   const capability = randomBytes(32).toString("hex");
   let stopped = false;
@@ -215,12 +228,156 @@ export function startTurn(
     leaveAsleep: () => leaveAsleep,
     authorize: () =>
       capabilities.set(capability, {
-        job,
         turn: active,
         expires: Date.now() + 2 * 3600_000,
       }),
   }).finally(() => capabilities.delete(capability));
   return active;
+}
+
+/**
+ * Ensures every binary artifact referenced by the turn exists under
+ * `attachmentDir/<id>`, caching decoded bytes in `cacheDir/<id>` so later
+ * turns and retries hardlink instead of fetching again.
+ */
+export async function materializeAttachments(
+  artifacts: ClaimArtifact[],
+  attachmentDir: string,
+  cacheDir: string,
+  fetchToFile?: (artifactId: string, destination: string) => Promise<void>,
+) {
+  mkdirSync(attachmentDir, { recursive: true, mode: 0o755 });
+  const binaries = artifacts.filter(
+    (a) => a.kind === "attachment" || a.kind === "screenshot",
+  );
+  if (!binaries.length) return;
+  mkdirSync(cacheDir, { recursive: true, mode: 0o755 });
+  for (const a of binaries) {
+    const target = resolve(attachmentDir, a.id);
+    if (existsSync(target)) continue;
+    const cached = resolve(cacheDir, a.id);
+    if (!existsSync(cached)) {
+      const temp = resolve(cacheDir, `.tmp-${a.id}-${randomUUID()}`);
+      try {
+        if (a.content)
+          writeFileSync(temp, Buffer.from(a.content, "base64"), {
+            mode: 0o644,
+          });
+        else if (a.contentLength === 0)
+          writeFileSync(temp, Buffer.alloc(0), { mode: 0o644 });
+        else {
+          ensure(fetchToFile, `Cannot fetch binary artifact ${a.id}`, 500);
+          await fetchToFile!(a.id, temp);
+        }
+        renameSync(temp, cached);
+      } catch (error) {
+        rmSync(temp, { force: true });
+        throw error;
+      }
+    }
+    try {
+      linkSync(cached, target);
+    } catch {
+      copyFileSync(cached, target);
+    }
+  }
+}
+
+/** Clears bulky claim arrays from the in-memory job once context is written. */
+export function releaseJobPayloads(job: Job, resumable?: Job) {
+  for (const target of resumable && resumable !== job
+    ? [job, resumable]
+    : [job]) {
+    target.artifacts = [];
+    target.messages = [];
+    target.summary = undefined;
+    target.plans = undefined;
+  }
+}
+
+async function prepareTurnContext(o: {
+  deps: TurnDeps;
+  job: Job;
+  resumable: Job;
+  turn: TurnRecorder;
+  ctx: string;
+  lease: string;
+  environmentError?: string;
+  fullBar: boolean;
+  hasSavedProvider: boolean;
+}) {
+  const { deps, job, resumable, turn, ctx, lease, environmentError, fullBar } =
+    o;
+  const { runtime, app } = deps;
+  const e = job.execution,
+    id = job.session.id;
+  const continuation = resumable.continuation;
+  const diagnostics = await app("context", { leaseToken: lease }, e.id);
+  const supplied = contextFor(
+    resumable,
+    diagnostics.diagnostics as TurnDiagnostics,
+    {
+      ...runtime.state(id),
+      ...(e.kind === "review" && job.delivery?.mode === "merge_main"
+        ? { baseRevision: job.delivery.mainRevision }
+        : {}),
+      error: environmentError,
+    },
+    continuation?.history,
+    diagnostics.workspace,
+    diagnostics.tree,
+  );
+  const contextJson = JSON.stringify(supplied, null, 2);
+  writeFileSync(resolve(ctx, "context.json"), contextJson, { mode: 0o644 });
+  await materializeAttachments(
+    job.artifacts,
+    resolve(ctx, "attachments"),
+    resolve(runtime.directory(id), "attachments"),
+    deps.fetchAttachment
+      ? (artifactId, destination) =>
+          deps.fetchAttachment!(e.id, lease, artifactId, destination)
+      : undefined,
+  );
+  const fallbackCommitMessage = turnCommitMessage(job);
+  const latestReview =
+    e.kind === "integration"
+      ? job.artifacts.filter((a) => a.kind === "review").at(-1)
+      : undefined;
+  let prompt: string | undefined,
+    freshStart: FreshReason | undefined,
+    context: ExecutionContext | undefined;
+  if (!o.hasSavedProvider) {
+    await turn.save({
+      context: {
+        messageIds: job.messages.map((m) => m.id),
+        artifactIds: job.artifacts.map((a) => a.id),
+      },
+    });
+    const native = continuation?.nativeId;
+    prompt =
+      promptFor(resumable, fullBar) +
+      (native && e.attempt > 1
+        ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
+        : "");
+    freshStart = !native ? resumable.freshStart?.reason : undefined;
+    context = {
+      bytes: Buffer.byteLength(contextJson),
+      promptBytes: Buffer.byteLength(prompt),
+      resumed: !!native,
+      ...(freshStart && { freshStart }),
+      messages: supplied.messages.length,
+      artifacts: supplied.artifacts.length,
+      ...contextParts(supplied),
+    };
+  }
+  releaseJobPayloads(job, resumable);
+  return {
+    prompt,
+    freshStart,
+    context,
+    fallbackCommitMessage,
+    latestReview,
+  };
 }
 
 async function runTurn(
@@ -624,36 +781,8 @@ async function runTurn(
             freshStart: { reason: "missing" as const },
           }
         : job;
-    const continuation = resumable.continuation;
     const ctx = resolve(runDir, "context");
     mkdirSync(ctx, { recursive: true, mode: 0o755 });
-    const diagnostics = await app("context", { leaseToken: lease }, e.id);
-    const supplied = contextFor(
-      resumable,
-      diagnostics.diagnostics as TurnDiagnostics,
-      {
-        ...runtime.state(id),
-        ...(e.kind === "review" && job.delivery?.mode === "merge_main"
-          ? { baseRevision: job.delivery.mainRevision }
-          : {}),
-        error: environmentError,
-      },
-      continuation?.history,
-      diagnostics.workspace,
-      diagnostics.tree,
-    );
-    const contextJson = JSON.stringify(supplied, null, 2);
-    writeFileSync(resolve(ctx, "context.json"), contextJson, { mode: 0o644 });
-    const attachmentDir = resolve(ctx, "attachments");
-    mkdirSync(attachmentDir, { recursive: true, mode: 0o755 });
-    for (const a of job.artifacts.filter(
-      (a) => a.kind === "attachment" || a.kind === "screenshot",
-    ))
-      writeFileSync(
-        resolve(attachmentDir, a.id),
-        Buffer.from(a.content, "base64"),
-        { mode: 0o644 },
-      );
     const checkout =
       e.kind === "review"
         ? await runtime.reviewSnapshot(
@@ -675,6 +804,19 @@ async function runTurn(
       !!parsed,
       "compared" in checkout ? checkout.compared : undefined,
     );
+    const preparedContext = await prepareTurnContext({
+      deps,
+      job,
+      resumable,
+      turn,
+      ctx,
+      lease,
+      environmentError,
+      fullBar,
+      hasSavedProvider: !!parsed,
+    });
+    context = preparedContext.context;
+    const { fallbackCommitMessage, latestReview } = preparedContext;
     const harness: HarnessOptions = {
       config: deps.config,
       runtime,
@@ -752,33 +894,13 @@ async function runTurn(
       return result;
     };
     if (!parsed) {
-      await turn.save({
-        context: {
-          messageIds: job.messages.map((m) => m.id),
-          artifactIds: job.artifacts.map((a) => a.id),
-        },
-      });
-      const native = continuation?.nativeId;
-      const prompt =
-        promptFor(resumable, fullBar) +
-        (native && e.attempt > 1
-          ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
-          : "");
-      const freshStart = !native ? resumable.freshStart?.reason : undefined;
-      context = {
-        bytes: Buffer.byteLength(contextJson),
-        promptBytes: Buffer.byteLength(prompt),
-        resumed: !!native,
-        ...(freshStart && { freshStart }),
-        messages: supplied.messages.length,
-        artifacts: supplied.artifacts.length,
-        ...contextParts(supplied),
-      };
+      const native = resumable.continuation?.nativeId;
+      const freshStart = preparedContext.freshStart;
       harness.measured = context;
       if (freshStart)
         record({ kind: "event", title: freshStartLine(freshStart) });
       const first = await harnessRun(
-        prompt,
+        preparedContext.prompt!,
         native,
         resolve(runDir, "provider.log"),
       );
@@ -797,6 +919,8 @@ async function runTurn(
       parsed,
       code,
       checkpointRevision: checkpoint.revision,
+      fallbackCommitMessage,
+      latestReview,
       light,
       state,
       environmentError,
@@ -1074,6 +1198,8 @@ async function checkAndFix(
     parsed: ProviderResult;
     code: number;
     checkpointRevision: string;
+    fallbackCommitMessage: string;
+    latestReview?: Artifact;
     light: boolean;
     state: RuntimeState;
     environmentError?: string;
@@ -1128,7 +1254,7 @@ async function checkAndFix(
       const after = await runtime.checkpoint(
         id,
         rounds ? "After validation fix" : "After changes",
-        turn.state.commitMessage ?? turnCommitMessage(job),
+        turn.state.commitMessage ?? s.fallbackCommitMessage,
       );
       revision = after.revision;
       // Committing a merge of main moves the session's base with it.
@@ -1306,7 +1432,7 @@ async function checkAndFix(
       ? await reusableMainReview(
           runtime,
           id,
-          job.artifacts,
+          s.latestReview ? [s.latestReview] : [],
           revision,
           job.delivery?.mainRevision,
         )

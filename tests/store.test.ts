@@ -229,3 +229,306 @@ test("lookups by delivery flag read only the flagged records", () => {
     assert.deepEqual(ids(store.all("deliveries", { flag })), [`${flag}-1`]);
   }
 });
+
+test("claimArtifacts uses artifact_metadata covering index, omits binary content, tails text, and keeps reviews intact", () => {
+  const store = new Store();
+  const longText = "HEAD-" + "x".repeat(25_000) + "-TAIL";
+  const longReview = JSON.stringify({
+    passed: true,
+    findings: [],
+    summary: "r".repeat(25_000),
+  });
+  const base64Image = "aW1hZ2UtYnl0ZXM=".repeat(500);
+  seed(store, "artifacts", [
+    {
+      id: "doc-1",
+      artifactId: "doc",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "document",
+      name: "Doc",
+      version: 1,
+      mime: "text/markdown",
+      content: "old",
+      createdAt: day(1),
+    },
+    {
+      id: "doc-2",
+      artifactId: "doc",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "document",
+      name: "Doc",
+      version: 2,
+      mime: "text/markdown",
+      content: longText,
+      createdAt: day(2),
+    },
+    {
+      id: "shot-1",
+      artifactId: "shot",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "screenshot",
+      name: "Shot",
+      version: 1,
+      mime: "image/png",
+      content: base64Image,
+      createdAt: day(3),
+    },
+    {
+      id: "review-1",
+      artifactId: "review",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "review",
+      name: "Review",
+      version: 1,
+      mime: "application/json",
+      content: longReview,
+      createdAt: day(4),
+    },
+    {
+      id: "summary-1",
+      artifactId: "summary",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "summary",
+      name: "Summary",
+      version: 1,
+      mime: "text/markdown",
+      content: "ignored",
+      createdAt: day(5),
+    },
+  ]);
+  const { result, plan } = planned(store, () =>
+    store.claimArtifacts("s1", 100, 20_000, "p1"),
+  );
+  assert.match(plan, /COVERING INDEX artifact_metadata/);
+  assert.doesNotMatch(plan, /SCAN records/);
+  assert.deepEqual(ids(result), ["doc-2", "shot-1", "review-1"]);
+  assert.equal(result[0].content.length, 20_000);
+  assert.equal(result[0].content, longText.slice(-20_000));
+  assert.equal(result[0].contentLength, longText.length);
+  assert.equal(result[1].content, "");
+  assert.equal(result[1].contentLength, base64Image.length);
+  assert.equal(result[1].projectId, "p1");
+  assert.equal(result[2].content, longReview);
+  assert.equal(result[2].contentLength, longReview.length);
+});
+
+test("diagnosticEvidence filters and tails in SQLite using partial indexes without temp B-trees", () => {
+  const store = new Store();
+  const artifacts: object[] = [];
+  for (let i = 0; i < 15; i++) {
+    artifacts.push({
+      id: `log-${i}`,
+      projectId: "p1",
+      sessionId: i < 10 ? "s1" : "s2",
+      kind: "log",
+      content: `start-${i}-${"y".repeat(4500)}-end-${i}`,
+      createdAt: day(1),
+    });
+  }
+  artifacts.push(
+    {
+      id: "plan-ignored",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "plan",
+      content: "ignored",
+      createdAt: day(1),
+    },
+    {
+      id: "shot-empty",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "screenshot",
+      content: "QUJDREVGRw==",
+      createdAt: day(1),
+    },
+    {
+      id: "other-project",
+      projectId: "p2",
+      sessionId: "s3",
+      kind: "test",
+      content: "other",
+      createdAt: day(1),
+    },
+  );
+  seed(store, "artifacts", artifacts);
+
+  const byProject = planned(store, () =>
+    store.diagnosticEvidence({ projectId: "p1" }, 12, 3000),
+  );
+  assert.match(byProject.plan, /INDEX project_evidence/);
+  assert.doesNotMatch(byProject.plan, /TEMP B-TREE/);
+  assert.doesNotMatch(byProject.plan, /SCAN records/);
+  assert.equal(byProject.result.length, 12);
+  assert.equal(byProject.result[0].id, "log-4");
+  assert.equal(byProject.result.at(-1)!.id, "shot-empty");
+  assert.equal(byProject.result.at(-1)!.content, "");
+  assert.equal(byProject.result[0].content.length, 3000);
+  assert.ok(byProject.result[0].content.endsWith("-end-4"));
+
+  const bySession = planned(store, () =>
+    store.diagnosticEvidence({ sessionId: "s1" }, 12, 3000),
+  );
+  assert.match(bySession.plan, /INDEX session_evidence/);
+  assert.doesNotMatch(bySession.plan, /TEMP B-TREE/);
+  assert.doesNotMatch(bySession.plan, /SCAN records/);
+  assert.equal(bySession.result.length, 11);
+  assert.equal(bySession.result[0].id, "log-0");
+  assert.equal(bySession.result.at(-1)!.id, "shot-empty");
+});
+
+test("claimArtifacts preserves exact UTF-16 lengths and tails with emojis and embedded NULs", () => {
+  const store = new Store();
+  const emojiDoc = "🚀".repeat(21_000);
+  const nulLongDoc = "prefix\0" + "a".repeat(21_000) + "-TAIL";
+  const nulShortDoc = "prefix\0suffix";
+  const reviewContent = JSON.stringify({
+    passed: true,
+    findings: [],
+    summary: "ok 🚀 \0 end",
+  });
+  seed(store, "artifacts", [
+    {
+      id: "emoji-1",
+      artifactId: "emoji",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "document",
+      name: "Emoji",
+      version: 1,
+      mime: "text/plain",
+      content: emojiDoc,
+      createdAt: day(1),
+    },
+    {
+      id: "nul-long-1",
+      artifactId: "nul-long",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "document",
+      name: "NulLong",
+      version: 1,
+      mime: "text/plain",
+      content: nulLongDoc,
+      createdAt: day(2),
+    },
+    {
+      id: "nul-short-1",
+      artifactId: "nul-short",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "document",
+      name: "NulShort",
+      version: 1,
+      mime: "text/plain",
+      content: nulShortDoc,
+      createdAt: day(3),
+    },
+    {
+      id: "review-unicode-1",
+      artifactId: "review-unicode",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "review",
+      name: "Review",
+      version: 1,
+      mime: "application/json",
+      content: reviewContent,
+      createdAt: day(4),
+    },
+  ]);
+
+  const { result, plan } = planned(store, () =>
+    store.claimArtifacts("s1", 100, 20_000, "p1"),
+  );
+  assert.match(plan, /COVERING INDEX artifact_metadata/);
+  assert.doesNotMatch(plan, /SCAN records/);
+  assert.deepEqual(ids(result), [
+    "emoji-1",
+    "nul-long-1",
+    "nul-short-1",
+    "review-unicode-1",
+  ]);
+  assert.equal(result[0].contentLength, 42_000);
+  assert.equal(result[0].content.length, 20_000);
+  assert.equal(result[0].content, emojiDoc.slice(-20_000));
+  assert.equal(result[1].contentLength, 21_012);
+  assert.equal(result[1].content.length, 20_000);
+  assert.equal(result[1].content, nulLongDoc.slice(-20_000));
+  assert.ok(result[1].content.endsWith("-TAIL"));
+  assert.equal(result[2].contentLength, 13);
+  assert.equal(result[2].content, nulShortDoc);
+  assert.equal(result[3].contentLength, reviewContent.length);
+  assert.equal(result[3].content, reviewContent);
+});
+
+test("diagnosticEvidence handles embedded NULs, emojis, and 4-byte boundary cuts in UTF-16", () => {
+  const store = new Store();
+  const nulLongLog = "prefix\0" + "a".repeat(5000) + "-TAIL";
+  const nulShortLog = "prefix\0suffix";
+  const emojiLog = "🚀".repeat(5000);
+  const boundaryLog = "a".repeat(100) + "🚀" + "日".repeat(3000);
+  seed(store, "artifacts", [
+    {
+      id: "nul-long",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "log",
+      content: nulLongLog,
+      createdAt: day(1),
+    },
+    {
+      id: "nul-short",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "log",
+      content: nulShortLog,
+      createdAt: day(2),
+    },
+    {
+      id: "emoji",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "log",
+      content: emojiLog,
+      createdAt: day(3),
+    },
+    {
+      id: "boundary",
+      projectId: "p1",
+      sessionId: "s1",
+      kind: "log",
+      content: boundaryLog,
+      createdAt: day(4),
+    },
+  ]);
+
+  const byProject = planned(store, () =>
+    store.diagnosticEvidence({ projectId: "p1" }, 12, 3000),
+  );
+  assert.match(byProject.plan, /INDEX project_evidence/);
+  assert.doesNotMatch(byProject.plan, /TEMP B-TREE/);
+  assert.doesNotMatch(byProject.plan, /SCAN records/);
+  const byId = new Map(byProject.result.map((r) => [r.id, r.content]));
+  assert.equal(byId.get("nul-long"), nulLongLog.slice(-3000));
+  assert.equal(byId.get("nul-long")!.length, 3000);
+  assert.ok(byId.get("nul-long")!.endsWith("-TAIL"));
+  assert.equal(byId.get("nul-short"), nulShortLog);
+  assert.equal(byId.get("emoji"), "🚀".repeat(1500));
+  assert.equal(byId.get("emoji")!.length, 3000);
+  assert.equal(byId.get("boundary"), "日".repeat(3000));
+  assert.equal(byId.get("boundary")!.length, 3000);
+
+  const bySession = planned(store, () =>
+    store.diagnosticEvidence({ sessionId: "s1" }, 12, 3000),
+  );
+  assert.match(bySession.plan, /INDEX session_evidence/);
+  assert.doesNotMatch(bySession.plan, /TEMP B-TREE/);
+  assert.doesNotMatch(bySession.plan, /SCAN records/);
+  assert.equal(bySession.result.length, 4);
+});

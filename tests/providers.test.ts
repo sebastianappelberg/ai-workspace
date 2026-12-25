@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { harnessArgs } from "../server/execution.ts";
 import { executionContextSchema } from "../shared/types.ts";
 import {
@@ -9,9 +12,20 @@ import {
   codexRolloutUsage,
   parseProvider,
   progressEvent,
+  ProviderStream,
   reviewVerdict,
+  TailBuffer,
   UsageMeter,
 } from "../server/providers.ts";
+import {
+  claudeConversationReader,
+  codexConversationReader,
+  codexRolloutUsageReader,
+} from "../server/harness/index.ts";
+import {
+  harnessLogSize,
+  streamConversationLog,
+} from "../server/turn-harness.ts";
 import { entries } from "../server/harness/common.ts";
 import { limitRetry } from "../server/turn.ts";
 import {
@@ -1161,4 +1175,202 @@ test("progressEvent, reviewVerdict, and entries narrow catch blocks to JSON pars
   assert.throws(() => {
     for (const _ of entries(line1, 0)) throw new Error("consumer failure");
   }, /consumer failure/);
+});
+
+test("TailBuffer preserves exact trailing bytes and tracks truncation", () => {
+  const buf = new TailBuffer(10);
+  buf.append("abc");
+  buf.append("defgh");
+  assert.equal(buf.truncated, false);
+  assert.equal(buf.toString(), "abcdefgh");
+  buf.append("ij");
+  assert.equal(buf.truncated, false);
+  assert.equal(buf.toString(), "abcdefghij");
+  buf.append("k");
+  assert.equal(buf.truncated, true);
+  assert.equal(buf.toString(), "bcdefghijk");
+  buf.append("0123456789XYZ");
+  assert.equal(buf.truncated, true);
+  assert.equal(buf.toString(), "3456789XYZ");
+});
+
+test("ProviderStream matches parseProvider incrementally and suppresses auth-failure detection once truncated", () => {
+  const lines = [
+    JSON.stringify({ type: "system", session_id: "s-inc", model: "opus" }),
+    JSON.stringify({
+      type: "stream_event",
+      event: {
+        type: "message_start",
+        message: {
+          id: "m1",
+          usage: { input_tokens: 10, output_tokens: 2 },
+        },
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "Hello world" }] },
+    }),
+    "null",
+    "non-json notice",
+    JSON.stringify({
+      type: "result",
+      is_error: false,
+      result: "Done.",
+      usage: { input_tokens: 10, output_tokens: 5 },
+    }),
+  ];
+  const stream = new ProviderStream("claude", 200);
+  for (const line of lines) {
+    stream.appendRaw(line + "\n");
+    stream.line(line);
+  }
+  assert.deepEqual(
+    stream.finish(""),
+    parseProvider("claude", lines.join("\n")),
+  );
+
+  const authLog = JSON.stringify({
+    type: "result",
+    is_error: true,
+    duration_api_ms: 0,
+    usage: {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+    modelUsage: {},
+    result:
+      "Failed to authenticate: OAuth session expired and could not be refreshed",
+  });
+  const small = new ProviderStream("claude", 10_000);
+  small.appendRaw(authLog);
+  small.line(authLog);
+  assert.equal(small.isPreInferenceAuthFailure(""), true);
+  const truncated = new ProviderStream("claude", 20);
+  truncated.appendRaw(authLog);
+  truncated.line(authLog);
+  assert.equal(truncated.isPreInferenceAuthFailure(""), false);
+});
+
+test("streamConversationLog and harnessLogSize match batch parsers across multi-byte UTF-8 lines", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-log-stream-"));
+  try {
+    const codexDir = resolve(root, ".codex", "sessions", "2026", "12", "25");
+    const claudeDir = resolve(root, ".claude", "projects", "p");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(codexDir, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+
+    const codexId = "11111111-1111-1111-1111-111111111111";
+    const earlierCodex = log(
+      {
+        type: "session_meta",
+        payload: { base_instructions: { text: "sys" } },
+      },
+      ...codexTurn("Earlier 🚀 " + "é".repeat(40), "ls", "out"),
+      tokenCount(1000, 1000),
+    );
+    const currentCodex = log(
+      ...codexTurn("Current 🎉 " + "日本語".repeat(20), "pwd", "ok"),
+      tokenCount(3000, 2000),
+    );
+    const codexFull = `${earlierCodex}\n${currentCodex}\n`;
+    const codexPath = resolve(codexDir, `rollout-2026-${codexId}.jsonl`);
+    writeFileSync(codexPath, codexFull);
+    const startBytes = Buffer.byteLength(earlierCodex) + 1;
+
+    assert.equal(
+      harnessLogSize(root, "codex", codexId),
+      Buffer.byteLength(codexFull),
+    );
+    const usageReader = codexRolloutUsageReader();
+    const convReader = codexConversationReader();
+    await streamConversationLog(codexPath, startBytes, (e, when) => {
+      usageReader.entry(e, when);
+      convReader.entry(e, when);
+    });
+    assert.deepEqual(
+      usageReader.finish(),
+      codexRolloutUsage(earlierCodex, currentCodex),
+    );
+    assert.deepEqual(
+      convReader.finish(),
+      codexConversation(codexFull, startBytes),
+    );
+
+    const claudePath = resolve(claudeDir, "claude-conv.jsonl");
+    const earlierClaude = log({
+      type: "user",
+      message: { role: "user", content: "earlier € " + "x".repeat(65_500) },
+    });
+    const currentClaude = log({
+      type: "assistant",
+      message: {
+        id: "m1",
+        usage: { output_tokens: 50 },
+        content: [{ type: "text", text: "done ✅" }],
+      },
+    });
+    const claudeFull = `${earlierClaude}\n${currentClaude}`;
+    writeFileSync(claudePath, claudeFull);
+    const claudeStart = Buffer.byteLength(earlierClaude) + 1;
+    const claudeReader = claudeConversationReader();
+    await streamConversationLog(claudePath, claudeStart, (e, when) =>
+      claudeReader.entry(e, when),
+    );
+    assert.deepEqual(
+      claudeReader.finish(),
+      claudeConversation(claudeFull, claudeStart),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("streamConversationLog streams multi-MiB lines without Buffer.concat and preserves split UTF-8", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-log-large-"));
+  try {
+    const path = resolve(root, "large.jsonl");
+    const chunkSize = 64 * 1024;
+    const prefix = '{"type":"large","text":"';
+    // Place a 4-byte emoji so it straddles the first 64 KiB chunk boundary.
+    const padBeforeEmoji = chunkSize - Buffer.byteLength(prefix) - 2;
+    const largeText =
+      "a".repeat(padBeforeEmoji) + "🚀" + "x".repeat(2 * 1024 * 1024);
+    const firstLine = JSON.stringify({ type: "large", text: largeText });
+    const secondLine = JSON.stringify({ type: "after", text: "ok ✅" });
+    const payload = `${firstLine}\n${secondLine}\n`;
+    writeFileSync(path, payload);
+    const start = Buffer.byteLength(firstLine) + 1;
+
+    const seen: { type: unknown; when: string; text: string }[] = [];
+    const originalConcat = Buffer.concat;
+    let concatCalls = 0;
+    Buffer.concat = ((...args: Parameters<typeof Buffer.concat>) => {
+      concatCalls++;
+      return originalConcat(...args);
+    }) as typeof Buffer.concat;
+    try {
+      await streamConversationLog(path, start, (e, when) => {
+        seen.push({ type: e.type, when, text: String(e.text) });
+      });
+    } finally {
+      Buffer.concat = originalConcat;
+    }
+
+    assert.equal(concatCalls, 0);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].type, "large");
+    assert.equal(seen[0].when, "earlier");
+    assert.equal(seen[0].text, largeText);
+    assert.deepEqual(seen[1], {
+      type: "after",
+      when: "current",
+      text: "ok ✅",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

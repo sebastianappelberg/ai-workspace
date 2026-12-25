@@ -30,6 +30,8 @@ export const harnessEnvArgs = () =>
 export type {
   ActivityEntry,
   Auth,
+  ConversationMeasure,
+  ConversationRunUsage,
   CredentialRule,
   HarnessAdapter,
   MeterState,
@@ -37,10 +39,16 @@ export type {
   RunSpec,
   StreamEvent,
   Tokens,
+  Turn,
 } from "./common.ts";
 export { asRecord, firstLine, withRequests } from "./common.ts";
 // Parsers the tests and older callers reach by name.
-export { codexConversation, codexRolloutUsage } from "./codex.ts";
+export {
+  codexConversation,
+  codexConversationReader,
+  codexRolloutUsage,
+  codexRolloutUsageReader,
+} from "./codex.ts";
 export {
   agyLogin,
   agyRelease,
@@ -50,5 +58,6 @@ export {
 export {
   claudeCatalogProbe,
   claudeConversation,
+  claudeConversationReader,
   parseClaudeModels,
 } from "./claude.ts";

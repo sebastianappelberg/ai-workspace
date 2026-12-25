@@ -2445,3 +2445,106 @@ test("queued empty-model reviews resolve from current session reviewModel withou
     review: { passed: true, findings: [], items: [] },
   });
 });
+
+test("sessionDiagnostics scopes executions, evidence, usage, environment and worker resources to the target session", (t) => {
+  const { store, domain, project, session } = setup(t);
+  const other = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Noisy sibling session",
+    requestId: "noisy-sibling",
+  });
+  domain.reportWorker({
+    id: "worker",
+    status: "ready",
+    resources: {
+      checkedAt: new Date().toISOString(),
+      host: { cpus: 4, load: [0, 0, 0] },
+      sessions: [
+        { sessionId: session.id, cpuPercent: 1 },
+        { sessionId: other.id, cpuPercent: 99 },
+      ],
+    },
+  });
+  // Give the target session one execution (with usage) and one log + screenshot.
+  const first = domain.claim()!;
+  assert.equal(first.session.id, session.id);
+  finish(domain, first, {
+    usage: {
+      input: 10,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 5,
+      reasoning: 0,
+    },
+  });
+  domain.artifact(session, {
+    kind: "log",
+    name: "Target log",
+    content: "target-evidence",
+    mime: "text/plain",
+  });
+  const shot = domain.artifact(session, {
+    kind: "screenshot",
+    name: "Target shot",
+    content: Buffer.from("secret-image-bytes").toString("base64"),
+    mime: "image/png",
+  });
+  // Flood the sibling session with >30 executions and >12 evidence artifacts.
+  for (let i = 0; i < 35; i++)
+    store.put("executions", {
+      ...entity(`other-exec-${i}`),
+      projectId: project.id,
+      sessionId: other.id,
+      messageId: `msg-${i}`,
+      harness: "codex",
+      model: "gpt",
+      status: "succeeded",
+      kind: "turn",
+      editable: false,
+      attempt: 1,
+      progress: `other-${i}`,
+      usage: {
+        input: 100,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 50,
+        reasoning: 0,
+      },
+    });
+  for (let i = 0; i < 15; i++)
+    domain.artifact(other, {
+      kind: "log",
+      name: `Noisy ${i}`,
+      content: `noisy-${i}`,
+      mime: "text/plain",
+    });
+
+  const diag = domain.sessionDiagnostics(session.id, "local-owner");
+  assert.deepEqual(
+    diag.sessions.map((s) => s.id),
+    [session.id],
+  );
+  assert.deepEqual(
+    diag.environments.map((e) => e.id),
+    [session.id],
+  );
+  assert.deepEqual(
+    diag.executions.map((e) => e.sessionId),
+    [session.id],
+  );
+  assert.deepEqual(
+    diag.usage.map((u) => u.sessionId),
+    [session.id],
+  );
+  assert.deepEqual(
+    diag.evidence.map((e) => e.sessionId),
+    [session.id, session.id],
+  );
+  assert.equal(diag.evidence.find((e) => e.id === shot.id)?.content, "");
+  assert.deepEqual(
+    (
+      diag.worker.resources as { sessions: { sessionId: string }[] }
+    ).sessions.map((r) => r.sessionId),
+    [session.id],
+  );
+});

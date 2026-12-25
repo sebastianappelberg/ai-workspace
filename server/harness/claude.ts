@@ -24,6 +24,7 @@ import {
   toolSummary,
   type ActivityEntry,
   type Auth,
+  type ConversationMeasure,
   type HarnessAdapter,
   type StreamEvent,
   type Tokens,
@@ -63,10 +64,7 @@ export const claudeTokens = (u: unknown, into?: Tokens): Tokens => {
  * reasoning is its measured output less its text and tool calls, since
  * thinking is stored without its text. Tool definitions are not recorded.
  */
-export function claudeConversation(
-  transcript: string,
-  start: number,
-): ConversationLog {
+export function claudeConversationReader(): ConversationMeasure {
   const tally = new Tally();
   const tools = new Map<string, { name: string; label: string }>();
   const messages = new Map<
@@ -83,76 +81,94 @@ export function claudeConversation(
       when,
       textTokens(text),
     );
-  for (const { e, when } of entries(transcript, start)) {
-    const m = asRecord(e.message);
-    if (e.type === "system" && e.subtype === "compact_boundary") {
-      tally.compact(when, count(asRecord(e.compactMetadata)?.preTokens));
-      messages.clear();
-    } else if (e.type === "attachment") {
-      const a = asRecord(e.attachment) ?? {};
-      if (a.type === "prompt_snapshot")
-        tally.system = textTokens(a.systemPrompt ?? "");
-      else {
-        const { type: _, ...rest } = a;
-        tally.add("Harness reminders", when, textTokens(a.text ?? rest));
-      }
-    } else if (e.type === "assistant" && m) {
-      const id = String(m.id ?? messages.size);
-      const message = messages.get(id) ?? { when, output: 0, written: 0 };
-      message.output =
-        count(asRecord(m.usage)?.output_tokens) || message.output;
-      for (const raw of Array.isArray(m.content) ? m.content : []) {
-        const b = asRecord(raw);
-        if (b?.type === "text") {
-          const tokens = textTokens(b.text);
-          message.written += tokens;
-          tally.add("Agent messages", when, tokens);
-        } else if (b?.type === "tool_use") {
-          const tokens = textTokens(b.input ?? {});
-          message.written += tokens;
-          tally.add("Agent tool calls", when, tokens);
-          tools.set(String(b.id), {
-            name: contextRead(b.input) ? "Context files" : String(b.name),
-            label: toolSummary(String(b.name), b.input),
-          });
+  return {
+    entry(e, when) {
+      const m = asRecord(e.message);
+      if (e.type === "system" && e.subtype === "compact_boundary") {
+        tally.compact(when, count(asRecord(e.compactMetadata)?.preTokens));
+        messages.clear();
+      } else if (e.type === "attachment") {
+        const a = asRecord(e.attachment) ?? {};
+        if (a.type === "prompt_snapshot")
+          tally.system = textTokens(a.systemPrompt ?? "");
+        else {
+          const { type: _, ...rest } = a;
+          tally.add("Harness reminders", when, textTokens(a.text ?? rest));
         }
-      }
-      messages.set(id, message);
-    } else if (e.type === "user" && m) {
-      if (typeof m.content === "string") userText(e, m.content, when);
-      else
+      } else if (e.type === "assistant" && m) {
+        const id = String(m.id ?? messages.size);
+        const message = messages.get(id) ?? { when, output: 0, written: 0 };
+        message.output =
+          count(asRecord(m.usage)?.output_tokens) || message.output;
         for (const raw of Array.isArray(m.content) ? m.content : []) {
           const b = asRecord(raw);
-          if (b?.type === "tool_result") {
-            const tool = tools.get(String(b.tool_use_id));
-            const content = Array.isArray(b.content) ? b.content : [b.content];
-            const tokens = content.reduce<number>((sum, c) => {
-              const part = asRecord(c);
-              return (
-                sum +
-                (part?.type === "image"
-                  ? imageTokens
-                  : textTokens(typeof c === "string" ? c : (part?.text ?? "")))
-              );
-            }, 0);
-            tally.add(
-              `${tool?.name ?? "Tool"} results`,
-              when,
-              tokens,
-              tool?.label,
-            );
-          } else if (b?.type === "text") userText(e, String(b.text), when);
-          else if (b?.type === "image") tally.add("Images", when, imageTokens);
+          if (b?.type === "text") {
+            const tokens = textTokens(b.text);
+            message.written += tokens;
+            tally.add("Agent messages", when, tokens);
+          } else if (b?.type === "tool_use") {
+            const tokens = textTokens(b.input ?? {});
+            message.written += tokens;
+            tally.add("Agent tool calls", when, tokens);
+            tools.set(String(b.id), {
+              name: contextRead(b.input) ? "Context files" : String(b.name),
+              label: toolSummary(String(b.name), b.input),
+            });
+          }
         }
-    }
-  }
-  for (const message of messages.values())
-    tally.add(
-      "Reasoning",
-      message.when,
-      Math.max(0, message.output - message.written),
-    );
-  return tally.log();
+        messages.set(id, message);
+      } else if (e.type === "user" && m) {
+        if (typeof m.content === "string") userText(e, m.content, when);
+        else
+          for (const raw of Array.isArray(m.content) ? m.content : []) {
+            const b = asRecord(raw);
+            if (b?.type === "tool_result") {
+              const tool = tools.get(String(b.tool_use_id));
+              const content = Array.isArray(b.content)
+                ? b.content
+                : [b.content];
+              const tokens = content.reduce<number>((sum, c) => {
+                const part = asRecord(c);
+                return (
+                  sum +
+                  (part?.type === "image"
+                    ? imageTokens
+                    : textTokens(
+                        typeof c === "string" ? c : (part?.text ?? ""),
+                      ))
+                );
+              }, 0);
+              tally.add(
+                `${tool?.name ?? "Tool"} results`,
+                when,
+                tokens,
+                tool?.label,
+              );
+            } else if (b?.type === "text") userText(e, String(b.text), when);
+            else if (b?.type === "image")
+              tally.add("Images", when, imageTokens);
+          }
+      }
+    },
+    finish() {
+      for (const message of messages.values())
+        tally.add(
+          "Reasoning",
+          message.when,
+          Math.max(0, message.output - message.written),
+        );
+      return tally.log();
+    },
+  };
+}
+
+export function claudeConversation(
+  transcript: string,
+  start: number,
+): ConversationLog {
+  const reader = claudeConversationReader();
+  for (const { e, when } of entries(transcript, start)) reader.entry(e, when);
+  return reader.finish();
 }
 /** Epoch milliseconds from a Claude reset time: unix seconds, milliseconds or ISO. */
 function epochMs(value: unknown): number | undefined {
@@ -630,6 +646,7 @@ export const claude: HarnessAdapter = {
     idOf: (entry) =>
       new RegExp(`^[^/]+/(${conversationUuid})(?:\\.jsonl)?$`).exec(entry)?.[1],
     measure: claudeConversation,
+    measureStream: claudeConversationReader,
   },
   async catalog(inImage) {
     return parseClaudeModels(

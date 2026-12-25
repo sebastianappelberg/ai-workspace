@@ -217,7 +217,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         environment: store.require("environments", s.id),
         messages,
         ...(olderMessages && { olderMessages }),
-        artifacts: store.latestArtifacts(s.id, 100),
+        artifacts: store.claimArtifacts(s.id, 100, 20_000, s.projectId),
         plans: store.artifactHeads(s.id, "plan", 0, 21),
         summary,
         ...(summary &&

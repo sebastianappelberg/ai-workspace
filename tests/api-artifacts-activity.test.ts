@@ -592,12 +592,100 @@ test("session views stay small with large screenshots, whose content loads on de
   assert.equal(svg.headers.get("content-disposition"), "attachment");
   assert.match(svg.headers.get("content-security-policy")!, /sandbox/);
   assert.equal((await request(`/api/artifacts/missing/content`)).status, 404);
-  // Turns still receive the images themselves, to write for the agent.
+  // Turns omit binary payloads from claim and fetch exact bytes on demand.
   const job = domain.claim()!;
-  assert.equal(
-    job.artifacts.find((a) => a.id === shots[0].id)?.content,
-    image.toString("base64"),
+  const claimedShot = job.artifacts.find((a) => a.id === shots[0].id)!;
+  assert.equal(claimedShot.content, "");
+  assert.equal(claimedShot.contentLength, image.toString("base64").length);
+  const workerHeaders = { Authorization: "Bearer worker-test-secret" };
+  const fetched = await request(
+    `/api/worker/executions/${job.execution.id}/artifact-content`,
+    "POST",
+    { leaseToken: job.execution.leaseToken, id: shots[0].id },
+    workerHeaders,
   );
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.headers.get("content-type"), "application/octet-stream");
+  assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(image));
+  assert.equal(
+    (
+      await request(
+        `/api/worker/executions/${job.execution.id}/artifact-content`,
+        "POST",
+        { leaseToken: job.execution.leaseToken, id: shots[0].id },
+        { Authorization: "Bearer wrong-token" },
+      )
+    ).status,
+    401,
+  );
+  assert.equal(
+    (
+      await request(
+        `/api/worker/executions/${job.execution.id}/artifact-content`,
+        "POST",
+        { leaseToken: "wrong-lease", id: shots[0].id },
+        workerHeaders,
+      )
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await request(
+        `/api/worker/executions/${job.execution.id}/artifact-content`,
+        "POST",
+        { leaseToken: job.execution.leaseToken, id: long.id },
+        workerHeaders,
+      )
+    ).status,
+    400,
+  );
+  const other = domain.createSession("local-owner", {
+    projectId: session.projectId,
+    prompt: "Other",
+    requestId: "other-binary",
+  });
+  const foreignShot = domain.artifact(other, {
+    kind: "screenshot",
+    name: "Foreign",
+    content: image.toString("base64"),
+    mime: "image/png",
+  });
+  assert.equal(
+    (
+      await request(
+        `/api/worker/executions/${job.execution.id}/artifact-content`,
+        "POST",
+        { leaseToken: job.execution.leaseToken, id: foreignShot.id },
+        workerHeaders,
+      )
+    ).status,
+    404,
+  );
+  // Long text artifacts are tailed to 20 KB with full contentLength preserved.
+  const claimedLong = job.artifacts.find((a) => a.id === long.id)!;
+  assert.equal(claimedLong.content.length, 20_000);
+  assert.equal(claimedLong.content, long.content.slice(-20_000));
+  assert.equal(claimedLong.contentLength, long.content.length);
+  // Diagnostics omit base64 screenshot payloads while redacting near the tail boundary.
+  const secret = "sk-proj-secretValueBoundary1234567890";
+  domain.artifact(session, {
+    kind: "log",
+    name: "Boundary log",
+    content: `prefix-${"a".repeat(2000)}-token=${secret}-${"b".repeat(2985)}`,
+    mime: "text/plain",
+  });
+  for (const path of [
+    `/api/projects/${session.projectId}/diagnostics`,
+    `/api/sessions/${session.id}/diagnostics`,
+  ]) {
+    const diag = await (await request(path)).json();
+    const diagShot = diag.evidence.find((e: any) => e.id === shots[0].id);
+    assert.equal(diagShot?.content, "");
+    const diagLog = diag.evidence.find((e: any) => e.kind === "log");
+    assert.ok(diagLog && !diagLog.content.includes(secret));
+    assert.ok(diagLog.content.length <= 3000);
+  }
 });
 
 test("an attachment uploads as its own bytes and answers without its content", async (t) => {

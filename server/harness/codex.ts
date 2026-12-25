@@ -26,6 +26,8 @@ import {
   withRequests,
   type ActivityEntry,
   type Auth,
+  type ConversationMeasure,
+  type ConversationRunUsage,
   type HarnessAdapter,
   type StreamEvent,
   type Tokens,
@@ -51,52 +53,71 @@ export function codexTokens(u: unknown): Tokens {
  * the thread's running total and the latest request's usage; the run's share is
  * its last total minus the last total before it.
  */
+export function codexRolloutUsageReader(): ConversationRunUsage {
+  let previous: Record<string, unknown> | undefined,
+    first: Record<string, unknown> | undefined,
+    last: Record<string, unknown> | undefined;
+  const requests: Tokens[] = [];
+  return {
+    entry(e, when) {
+      const payload = asRecord(e.payload);
+      const info =
+        e.type === "event_msg" && payload?.type === "token_count"
+          ? asRecord(payload.info)
+          : undefined;
+      const totalUsage = asRecord(info?.total_token_usage);
+      if (!totalUsage) return;
+      if (when === "earlier") {
+        previous = totalUsage;
+        return;
+      }
+      // Rate-limit updates repeat the latest count without a new request.
+      if (last && JSON.stringify(last) === JSON.stringify(totalUsage)) return;
+      first ??= totalUsage;
+      last = totalUsage;
+      if (info?.last_token_usage)
+        requests.push(codexTokens(info.last_token_usage));
+    },
+    finish() {
+      if (!last || !first) return;
+      const end = codexTokens(last);
+      // A thread whose total restarted on resume has nothing to subtract.
+      if (!previous || count(first.input_tokens) < count(previous.input_tokens))
+        return withRequests(end, requests);
+      const base = codexTokens(previous);
+      return withRequests(
+        Object.fromEntries(
+          Object.entries(end).map(([k, v]) => [
+            k,
+            Math.max(0, v - base[k as keyof Tokens]),
+          ]),
+        ) as Tokens,
+        requests,
+      );
+    },
+  };
+}
+
 export function codexRolloutUsage(
   before: string,
   appended: string,
 ): TokenUsage | undefined {
-  const counts = (text: string) =>
-    text.split("\n").flatMap((line) => {
+  const reader = codexRolloutUsageReader();
+  const feed = (text: string, when: Turn) => {
+    for (const line of text.split("\n")) {
+      let parsed: unknown;
       try {
-        const e = JSON.parse(line);
-        const info =
-          e?.type === "event_msg" &&
-          e.payload?.type === "token_count" &&
-          e.payload.info;
-        return info?.total_token_usage ? [info] : [];
+        parsed = JSON.parse(line);
       } catch {
-        return [];
+        continue;
       }
-    });
-  const previous = asRecord(counts(before).at(-1)?.total_token_usage);
-  let first: Record<string, unknown> | undefined,
-    last: Record<string, unknown> | undefined;
-  const requests: Tokens[] = [];
-  for (const info of counts(appended)) {
-    const totalUsage = asRecord(info.total_token_usage);
-    if (!totalUsage) continue;
-    // Rate-limit updates repeat the latest count without a new request.
-    if (last && JSON.stringify(last) === JSON.stringify(totalUsage)) continue;
-    first ??= totalUsage;
-    last = totalUsage;
-    if (info.last_token_usage)
-      requests.push(codexTokens(info.last_token_usage));
-  }
-  if (!last || !first) return;
-  const end = codexTokens(last);
-  // A thread whose total restarted on resume has nothing to subtract.
-  if (!previous || count(first.input_tokens) < count(previous.input_tokens))
-    return withRequests(end, requests);
-  const base = codexTokens(previous);
-  return withRequests(
-    Object.fromEntries(
-      Object.entries(end).map(([k, v]) => [
-        k,
-        Math.max(0, v - base[k as keyof Tokens]),
-      ]),
-    ) as Tokens,
-    requests,
-  );
+      const e = asRecord(parsed);
+      if (e) reader.entry(e, when);
+    }
+  };
+  feed(before, "earlier");
+  feed(appended, "current");
+  return reader.finish();
 }
 /**
  * What a Codex thread holds, from its rollout: the system prompt, the
@@ -104,10 +125,7 @@ export function codexRolloutUsage(
  * returned, the agent's tool calls, messages and carried reasoning. Tool
  * definitions are not recorded. Sizes are estimates.
  */
-export function codexConversation(
-  rollout: string,
-  start: number,
-): ConversationLog {
+export function codexConversationReader(): ConversationMeasure {
   const tally = new Tally();
   const calls = new Map<string, { name: string; label: string }>();
   const item = (raw: unknown, when: Turn) => {
@@ -173,25 +191,36 @@ export function codexConversation(
     else tally.add("Other", when, textTokens(raw));
   };
   let lastPrompt: number | undefined;
-  for (const { e, when } of entries(rollout, start)) {
-    const p = asRecord(e.payload);
-    if (e.type === "event_msg" && p?.type === "token_count")
-      lastPrompt =
-        count(asRecord(asRecord(p.info)?.last_token_usage)?.input_tokens) ||
-        lastPrompt;
-    else if (e.type === "session_meta") {
-      const base = p?.base_instructions;
-      const baseRec = asRecord(base);
-      if (base) tally.system = textTokens(baseRec?.text ?? base);
-    } else if (e.type === "compacted") {
-      tally.compact(when, lastPrompt);
-      if (Array.isArray(p?.replacement_history))
-        for (const x of p.replacement_history) item(x, when);
-      else if (p?.message)
-        tally.add("Compaction summary", when, textTokens(p.message));
-    } else if (e.type === "response_item") item(p, when);
-  }
-  return tally.log();
+  return {
+    entry(e, when) {
+      const p = asRecord(e.payload);
+      if (e.type === "event_msg" && p?.type === "token_count")
+        lastPrompt =
+          count(asRecord(asRecord(p.info)?.last_token_usage)?.input_tokens) ||
+          lastPrompt;
+      else if (e.type === "session_meta") {
+        const base = p?.base_instructions;
+        const baseRec = asRecord(base);
+        if (base) tally.system = textTokens(baseRec?.text ?? base);
+      } else if (e.type === "compacted") {
+        tally.compact(when, lastPrompt);
+        if (Array.isArray(p?.replacement_history))
+          for (const x of p.replacement_history) item(x, when);
+        else if (p?.message)
+          tally.add("Compaction summary", when, textTokens(p.message));
+      } else if (e.type === "response_item") item(p, when);
+    },
+    finish: () => tally.log(),
+  };
+}
+
+export function codexConversation(
+  rollout: string,
+  start: number,
+): ConversationLog {
+  const reader = codexConversationReader();
+  for (const { e, when } of entries(rollout, start)) reader.entry(e, when);
+  return reader.finish();
 }
 
 function codexRefreshFailure(log: string, stderr: string): boolean {
@@ -501,7 +530,9 @@ export const codex: HarnessAdapter = {
         `^\\d{4}/\\d{2}/\\d{2}/rollout-[^/]+-(${conversationUuid})\\.jsonl$`,
       ).exec(entry)?.[1],
     measure: codexConversation,
+    measureStream: codexConversationReader,
     runUsage: codexRolloutUsage,
+    runUsageStream: codexRolloutUsageReader,
   },
   async catalog(inImage) {
     return parseCodexModels(await inImage(["codex", "debug", "models"]));

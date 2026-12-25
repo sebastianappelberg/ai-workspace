@@ -12,6 +12,7 @@ import { ensure, redact, redactArtifact } from "../domain.ts";
 import { previewTarget } from "../preview-grants.ts";
 import {
   appCalls,
+  artifactContentCall,
   savedDataSchema,
   turnStateSchema,
   type AppCalls,
@@ -183,6 +184,25 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
         nextOffset: a.offset + a.limit,
       }),
     };
+  });
+  app.post(`/api/worker${artifactContentCall.path}`, async (c) => {
+    const text = await c.req.text();
+    const input = artifactContentCall.input.parse(
+      text.trim() ? JSON.parse(text) : {},
+    );
+    const e = domain.leased(c.req.param("id") ?? "", input.leaseToken);
+    const record = store.get("artifacts", input.id);
+    ensure(
+      record && record.sessionId === e.sessionId,
+      "Artifact not found in this session",
+      404,
+    );
+    ensure(binaryArtifact(record), "Artifact is not binary", 400);
+    const body = Buffer.from(record.content, "base64");
+    return c.body(new Uint8Array(body), 200, {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(body.length),
+    });
   });
   // The repository remembers its default branch for labels and later merges.
   function learnDefaultBranch(s: Session, branch: string, current: boolean) {

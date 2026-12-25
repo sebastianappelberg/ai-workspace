@@ -2,8 +2,15 @@
 // container: the turn itself, or a fix round continuing the same conversation.
 // This is the only place the model is invoked.
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { projectTmpfs, type Runtime } from "./runtime.ts";
 import {
   containerPidsArg,
@@ -12,13 +19,19 @@ import {
   stopSubscriptionContainer,
   type WorkerConfig,
 } from "./execution.ts";
-import { harnesses, harnessEnvArgs } from "./harness/index.ts";
+import {
+  asRecord,
+  harnesses,
+  harnessEnvArgs,
+  type StreamEvent,
+  type Turn,
+} from "./harness/index.ts";
 import {
   activityReader,
-  parseProvider,
-  preInferenceAuthFailure,
-  progressEvent,
-  UsageMeter,
+  parseJsonLine,
+  progressFromEvent,
+  ProviderStream,
+  TailBuffer,
   type ActivityEntry,
   type ProviderResult,
 } from "./providers.ts";
@@ -83,17 +96,97 @@ function conversationFile(root: string, harness: Provider, id: string) {
   );
 }
 
-/** A native conversation's log in an agent home. */
-function harnessLog(home: string, harness: Provider, id: string | undefined) {
+/** Path to a native conversation's log in an agent home, without reading it. */
+function harnessLogPath(
+  home: string,
+  harness: Provider,
+  id: string | undefined,
+): string | undefined {
   const conversation = harnesses[harness].conversation;
   const root = resolve(home, ...conversation.root);
   if (!id || !existsSync(root)) return;
   try {
     const file = conversationFile(root, harness, id);
-    return file ? readFileSync(resolve(root, file)) : undefined;
+    return file ? resolve(root, file) : undefined;
   } catch (error) {
     console.error(`Conversation log: ${redact(String(error))}`);
   }
+}
+
+/** Byte size of a native conversation's log before a run, using stat alone. */
+export function harnessLogSize(
+  home: string,
+  harness: Provider,
+  id: string | undefined,
+): number | undefined {
+  const path = harnessLogPath(home, harness, id);
+  if (!path) return;
+  try {
+    return statSync(path).size;
+  } catch (error) {
+    console.error(`Conversation log: ${redact(String(error))}`);
+  }
+}
+
+/**
+ * Streams a native conversation JSONL file line by line, tracking exact byte
+ * offsets so `when` matches `statSync(path).size` without buffering the file.
+ */
+export async function streamConversationLog(
+  path: string,
+  start: number,
+  onEntry: (e: StreamEvent, when: Turn) => void,
+): Promise<void> {
+  const stream = createReadStream(path, { highWaterMark: 64 * 1024 });
+  const decoder = new StringDecoder("utf8");
+  let parts: string[] = [];
+  let pendingBytes = 0;
+  let position = 0;
+  const emit = (text: string, byteLength: number, hasNewline: boolean) => {
+    const when: Turn = position < start ? "earlier" : "current";
+    position += byteLength + (hasNewline ? 1 : 0);
+    if (!byteLength) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const e = asRecord(parsed);
+    if (e) onEntry(e, when);
+  };
+  const flushPending = (hasNewline: boolean) => {
+    const tail = decoder.end();
+    if (tail) parts.push(tail);
+    const text = parts.length === 1 ? parts[0] : parts.join("");
+    const byteLength = pendingBytes;
+    parts = [];
+    pendingBytes = 0;
+    emit(text, byteLength, hasNewline);
+  };
+  for await (const chunk of stream) {
+    const buf = chunk as Buffer;
+    let offset = 0;
+    for (;;) {
+      const nl = buf.indexOf(0x0a, offset);
+      if (nl === -1) break;
+      const part = buf.subarray(offset, nl);
+      if (pendingBytes > 0) {
+        if (part.length) {
+          parts.push(decoder.write(part));
+          pendingBytes += part.length;
+        }
+        flushPending(true);
+      } else emit(part.length ? part.toString("utf8") : "", part.length, true);
+      offset = nl + 1;
+    }
+    if (offset < buf.length) {
+      const tail = buf.subarray(offset);
+      parts.push(decoder.write(tail));
+      pendingBytes += tail.length;
+    }
+  }
+  if (pendingBytes > 0) flushPending(false);
 }
 
 /**
@@ -132,14 +225,11 @@ export async function runHarness(
       resolve(o.context, "repository-instructions.md"),
       repositoryInstructions(o.checkout.repo),
     );
-  // The conversation's log before the run separates it from earlier turns,
+  // The conversation's log size before the run separates it from earlier turns,
   // and for Codex is the baseline of the run's usage.
-  const logBefore = native
-    ? harnessLog(o.home, e.harness, native)
-    : Buffer.alloc(0);
+  const logBeforeSize = native ? harnessLogSize(o.home, e.harness, native) : 0;
   let latestReply = "",
-    nativeId: string | undefined,
-    stderr = "";
+    nativeId: string | undefined;
   const providerRun = await runWithCredentials(
     o.config,
     e.harness,
@@ -148,7 +238,6 @@ export async function runHarness(
       if (credentialAttempt) {
         latestReply = "";
         nativeId = undefined;
-        stderr = "";
         o.record({
           kind: "event",
           title: "Retrying authentication with the updated shared login",
@@ -218,10 +307,51 @@ export async function runHarness(
       ];
       const harnessStarted = Date.now();
       let firstActivity = false;
-      let log = "",
-        lineBuffer = "";
-      const meter = new UsageMeter(e.harness);
+      let lineBuffer = "";
+      const stream = new ProviderStream(e.harness);
+      const stderrTail = new TailBuffer(50_000);
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
       const activityEvents = activityReader(e.harness);
+      const handleLine = (line: string) => {
+        const parsed = parseJsonLine(line);
+        stream.line(line, parsed);
+        for (const entry of activityEvents(line, parsed)) {
+          if (
+            !firstActivity &&
+            ["thinking", "tool", "message"].includes(entry.kind)
+          ) {
+            firstActivity = true;
+            o.record({
+              kind: "event",
+              title: `First agent activity after ${Date.now() - harnessStarted} ms`,
+              detail: JSON.stringify({
+                launchMs: harnessStarted - o.turnStarted,
+                firstActivityMs: Date.now() - harnessStarted,
+              }),
+            });
+          }
+          o.record(entry);
+        }
+        if (parsed.ok && parsed.event) {
+          const p = progressFromEvent(e.harness, parsed.event);
+          if (p.nativeId && p.nativeId !== nativeId) {
+            nativeId = p.nativeId;
+            o.onNative(nativeId);
+          }
+          if (p.reply !== undefined) {
+            latestReply = (
+              adapter.stream.reply === "replace"
+                ? p.reply
+                : latestReply
+                  ? latestReply + p.reply
+                  : p.reply.trimStart()
+            ).slice(-200_000);
+            o.onReply(latestReply);
+          }
+          if (p.progress) o.onProgress(p.progress);
+        }
+      };
       o.record({
         kind: "event",
         title: `Started ${e.harness} ${e.model} · attempt ${e.attempt}${native ? " · continuing native session" : ""}`,
@@ -235,51 +365,17 @@ export async function runHarness(
           stdio: ["ignore", "pipe", "pipe"],
         });
         child.on("error", reject);
-        child.stdout.on("data", (b) => {
-          log = (log + b).slice(-2_000_000);
-          lineBuffer += b.toString();
+        child.stdout.on("data", (b: Buffer) => {
+          const text = stdoutDecoder.write(b);
+          stream.appendRaw(text);
+          lineBuffer += text;
           const lines = lineBuffer.split("\n");
           lineBuffer = lines.pop() || "";
-          for (const line of lines) {
-            meter.line(line);
-            for (const entry of activityEvents(line)) {
-              if (
-                !firstActivity &&
-                ["thinking", "tool", "message"].includes(entry.kind)
-              ) {
-                firstActivity = true;
-                o.record({
-                  kind: "event",
-                  title: `First agent activity after ${Date.now() - harnessStarted} ms`,
-                  detail: JSON.stringify({
-                    launchMs: harnessStarted - o.turnStarted,
-                    firstActivityMs: Date.now() - harnessStarted,
-                  }),
-                });
-              }
-              o.record(entry);
-            }
-            const p = progressEvent(e.harness, line);
-            if (p.nativeId && p.nativeId !== nativeId) {
-              nativeId = p.nativeId;
-              o.onNative(nativeId);
-            }
-            if (p.reply !== undefined) {
-              latestReply = (
-                adapter.stream.reply === "replace"
-                  ? p.reply
-                  : latestReply
-                    ? latestReply + p.reply
-                    : p.reply.trimStart()
-              ).slice(-200_000);
-              o.onReply(latestReply);
-            }
-            if (p.progress) o.onProgress(p.progress);
-          }
+          for (const line of lines) handleLine(line);
         });
-        child.stderr.on("data", (b) => {
-          stderr = (stderr + b).slice(-50_000);
-          const text = b.toString();
+        child.stderr.on("data", (b: Buffer) => {
+          const text = stderrDecoder.write(b);
+          stderrTail.append(text);
           if (text.trim())
             o.record({
               kind: "event",
@@ -288,8 +384,18 @@ export async function runHarness(
             });
         });
         child.on("close", (code) => {
-          meter.line(lineBuffer);
-          for (const entry of activityEvents(lineBuffer)) o.record(entry);
+          const flushStdout = stdoutDecoder.end();
+          if (flushStdout) {
+            stream.appendRaw(flushStdout);
+            lineBuffer += flushStdout;
+          }
+          if (lineBuffer) {
+            const remaining = lineBuffer.split("\n");
+            lineBuffer = "";
+            for (const line of remaining) handleLine(line);
+          }
+          const flushStderr = stderrDecoder.end();
+          if (flushStderr) stderrTail.append(flushStderr);
           o.record({
             kind: "event",
             title: `Harness exited with code ${code}`,
@@ -297,7 +403,7 @@ export async function runHarness(
           done(code ?? 1);
         });
       });
-      return { code, log, meter };
+      return { code, stream, stderr: stderrTail.toString() };
     },
     {
       container: agentContainer(o.job),
@@ -312,61 +418,86 @@ export async function runHarness(
           title: `Subscription credentials · ${outcome.replaceAll("_", " ")}`,
           detail: JSON.stringify({ outcome, at: new Date().toISOString() }),
         }),
-      retry: (run) => preInferenceAuthFailure(e.harness, run.log, stderr),
+      retry: (run) => run.stream.isPreInferenceAuthFailure(run.stderr),
       interrupted: o.interrupted,
     },
   );
-  const result = parseProvider(e.harness, providerRun.log, stderr);
+  const stderr = providerRun.stderr;
+  const result = providerRun.stream.finish(stderr);
   result.nativeId ||= nativeId;
   result.output ||= latestReply;
-  let usage: TokenUsage | undefined = providerRun.meter.usage();
-  const logAfter = harnessLog(o.home, e.harness, result.nativeId);
+  let usage: TokenUsage | undefined =
+    result.usage ?? providerRun.stream.usage();
+  const logAfterPath = harnessLogPath(o.home, e.harness, result.nativeId);
   // A different conversation than the one resumed has no earlier part here.
-  const start = !native || result.nativeId === native ? logBefore?.length : 0;
+  const start = !native || result.nativeId === native ? logBeforeSize : 0;
   // Codex reports the thread's running total; its rollout separates this run.
-  const runUsage = adapter.conversation.runUsage;
-  if (runUsage)
-    usage =
-      (logAfter &&
-        start !== undefined &&
-        runUsage(
-          logAfter.subarray(0, start).toString("utf8"),
-          logAfter.subarray(start).toString("utf8"),
-        )) ||
-      (native ? undefined : usage);
-  const measure = adapter.conversation.measure;
-  if (logAfter && o.measured && measure)
+  const runUsageStream = adapter.conversation.runUsageStream;
+  const measureStream = adapter.conversation.measureStream;
+  const usageReader =
+    runUsageStream && logAfterPath && start !== undefined
+      ? runUsageStream()
+      : undefined;
+  const measureReader =
+    measureStream && logAfterPath && o.measured ? measureStream() : undefined;
+  if (logAfterPath && (usageReader || measureReader)) {
+    let readFailed = false;
+    let measureFailed = false;
     try {
-      const conversation = measure(logAfter.toString("utf8"), start ?? 0);
-      const now = conversation.compaction;
-      if (now)
-        o.record({
-          kind: "event",
-          title: `Harness compacted the conversation${now.preTokens ? ` at ${formatTokens(now.preTokens)}` : ""}`,
-        });
-      // A fix round's log starts after the first run, whose compactions count too.
-      const before = o.measured.conversation?.compaction;
-      o.measured.conversation = {
-        ...conversation,
-        ...((before || now) && {
-          compaction: {
-            count: (before?.count ?? 0) + (now?.count ?? 0),
-            ...((now?.preTokens ?? before?.preTokens)
-              ? { preTokens: now?.preTokens ?? before?.preTokens }
-              : {}),
-          },
-        }),
-      };
+      await streamConversationLog(logAfterPath, start ?? 0, (entry, when) => {
+        usageReader?.entry(entry, when);
+        if (measureReader && !measureFailed) {
+          try {
+            measureReader.entry(entry, when);
+          } catch (error) {
+            measureFailed = true;
+            console.error(`Conversation log: ${redact(String(error))}`);
+          }
+        }
+      });
     } catch (error) {
+      readFailed = true;
+      measureFailed = true;
       console.error(`Conversation log: ${redact(String(error))}`);
     }
+    if (runUsageStream)
+      usage =
+        (!readFailed && usageReader?.finish()) || (native ? undefined : usage);
+    if (measureReader && o.measured && !measureFailed)
+      try {
+        const conversation = measureReader.finish();
+        const now = conversation.compaction;
+        if (now)
+          o.record({
+            kind: "event",
+            title: `Harness compacted the conversation${now.preTokens ? ` at ${formatTokens(now.preTokens)}` : ""}`,
+          });
+        // A fix round's log starts after the first run, whose compactions count too.
+        const before = o.measured.conversation?.compaction;
+        o.measured.conversation = {
+          ...conversation,
+          ...((before || now) && {
+            compaction: {
+              count: (before?.count ?? 0) + (now?.count ?? 0),
+              ...((now?.preTokens ?? before?.preTokens)
+                ? { preTokens: now?.preTokens ?? before?.preTokens }
+                : {}),
+            },
+          }),
+        };
+      } catch (error) {
+        console.error(`Conversation log: ${redact(String(error))}`);
+      }
+  } else if (runUsageStream) {
+    usage = native ? undefined : usage;
+  }
   if (usage)
     o.record({
       kind: "event",
       title: `Used ${usageLine(usage)}`,
       detail: JSON.stringify({ usage, context: o.measured }, null, 2),
     });
-  writeFileSync(o.log, redact(providerRun.log + "\n" + stderr), {
+  writeFileSync(o.log, redact(providerRun.stream.tailText() + "\n" + stderr), {
     mode: 0o600,
   });
   return { code: providerRun.code, parsed: result, usage, stderr };

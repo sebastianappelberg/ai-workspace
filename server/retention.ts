@@ -118,6 +118,8 @@ export async function releaseSessionFiles(o: SessionFiles) {
       .filter((e) => !unfinished.has(e.status))
       .map((e) => [e.id, e]),
   );
+  if (o.archived && existsSync(resolve(o.directory, "attachments")))
+    await remove("attachments");
   for (const e of entries(resolve(o.directory, "executions"))) {
     const execution = finished.get(e.name);
     if (!e.isDirectory() || !execution) continue;

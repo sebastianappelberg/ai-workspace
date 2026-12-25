@@ -1219,13 +1219,15 @@ export interface SessionLive {
   };
   cursor: number;
 }
+/** An artifact as a claimed turn carries it: binary content omitted and long text tailed. */
+export type ClaimArtifact = Artifact & { contentLength?: number };
 export interface Job {
   execution: Execution;
   session: Session;
   project: Project;
   environment: Environment;
   messages: Message[];
-  artifacts: Artifact[];
+  artifacts: ClaimArtifact[];
   /** Latest plan heads, including those outside the recent content window. */
   plans?: ArtifactVersion[];
   summary?: Artifact;

@@ -24,6 +24,7 @@ import {
   withRequests,
   type ActivityEntry,
   type MeterState,
+  type StreamEvent,
   type Tokens,
 } from "./harness/index.ts";
 export {
@@ -53,6 +54,69 @@ export interface ProviderResult {
  * thread's running total, so it is this run's usage only for a new thread;
  * codexRolloutUsage measures resumed threads. Each adapter reads its events.
  */
+export type ParsedJsonLine =
+  { ok: true; event?: Record<string, unknown> } | { ok: false };
+
+/** Parses one JSONL stdout line, distinguishing non-JSON text from valid non-object JSON. */
+export function parseJsonLine(line: string): ParsedJsonLine {
+  try {
+    return { ok: true, event: asRecord(JSON.parse(line)) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Keeps the trailing `maxChars` characters of a stream with O(1) amortized appends. */
+export class TailBuffer {
+  private chunks: string[] = [];
+  private _length = 0;
+  private _truncated = false;
+  readonly maxChars: number;
+  constructor(maxChars: number) {
+    this.maxChars = maxChars;
+  }
+  append(text: string) {
+    if (!text) return;
+    if (this.maxChars <= 0) {
+      this._truncated = true;
+      return;
+    }
+    if (text.length >= this.maxChars) {
+      this.chunks = [text.slice(-this.maxChars)];
+      this._length = this.maxChars;
+      this._truncated = true;
+      return;
+    }
+    this.chunks.push(text);
+    this._length += text.length;
+    while (
+      this.chunks.length > 1 &&
+      this._length - this.chunks[0].length >= this.maxChars
+    ) {
+      this._length -= this.chunks[0].length;
+      this.chunks.shift();
+      this._truncated = true;
+    }
+    if (this._length > this.maxChars + (this.maxChars >> 2)) {
+      const joined = this.chunks.join("");
+      this.chunks = [joined.slice(-this.maxChars)];
+      this._length = this.maxChars;
+      this._truncated = true;
+    }
+  }
+  get truncated() {
+    return this._truncated || this._length > this.maxChars;
+  }
+  toString() {
+    if (!this.chunks.length) return "";
+    const joined =
+      this.chunks.length === 1 ? this.chunks[0] : this.chunks.join("");
+    return joined.length > this.maxChars
+      ? joined.slice(-this.maxChars)
+      : joined;
+  }
+}
+
 export class UsageMeter implements MeterState {
   requests = new Map<string, Tokens>();
   current?: Tokens;
@@ -62,16 +126,12 @@ export class UsageMeter implements MeterState {
   constructor(harness: Provider) {
     this.harness = harness;
   }
-  line(line: string) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return;
-    }
-    const e = asRecord(parsed);
-    if (!e) return;
+  event(e: StreamEvent) {
     harnesses[this.harness].stream.usage(e, this);
+  }
+  line(line: string) {
+    const parsed = parseJsonLine(line);
+    if (parsed.ok && parsed.event) this.event(parsed.event);
   }
   usage(): TokenUsage | undefined {
     const requests = [...this.requests.values()];
@@ -84,56 +144,103 @@ export class UsageMeter implements MeterState {
     return total && withRequests(total, requests, this.turns);
   }
 }
+/**
+ * Incrementally parses one harness stdout stream as lines arrive, keeping only
+ * bounded diagnostic tails for auth-failure retries, limits and provider.log.
+ */
+export class ProviderStream {
+  private parser;
+  private meter;
+  private stray: string[] = [];
+  private strayChars = 0;
+  private readonly maxStrayChars = 32_768;
+  private tail;
+  private harness: Provider;
+  constructor(harness: Provider, tailChars = 256_000) {
+    this.harness = harness;
+    this.parser = harnesses[harness].stream.parser();
+    this.meter = new UsageMeter(harness);
+    this.tail = new TailBuffer(tailChars);
+  }
+  appendRaw(text: string) {
+    this.tail.append(text);
+  }
+  line(line: string, parsed: ParsedJsonLine = parseJsonLine(line)) {
+    if (parsed.ok) {
+      if (parsed.event) {
+        this.meter.event(parsed.event);
+        this.parser.event(parsed.event);
+      }
+      return;
+    }
+    // Non-JSON output, such as a CLI usage-limit notice, is failure evidence.
+    if (!line.trim()) return;
+    const clipped =
+      line.length > this.maxStrayChars ? line.slice(-this.maxStrayChars) : line;
+    this.stray.push(clipped);
+    this.strayChars += clipped.length + 1;
+    while (this.stray.length > 1 && this.strayChars > this.maxStrayChars) {
+      const dropped = this.stray.shift()!;
+      this.strayChars -= dropped.length + 1;
+    }
+  }
+  usage(): TokenUsage | undefined {
+    return this.meter.usage();
+  }
+  tailText(): string {
+    return this.tail.toString();
+  }
+  isPreInferenceAuthFailure(stderr = ""): boolean {
+    return (
+      !this.tail.truncated &&
+      preInferenceAuthFailure(this.harness, this.tail.toString(), stderr)
+    );
+  }
+  finish(stderr = ""): ProviderResult {
+    let { output, nativeId, actualModel, failed, error, rejected, limitError } =
+      this.parser.finish();
+    if (!output) {
+      failed = true;
+      error ||= "Provider returned no response";
+    }
+    // The worker already waited for any concurrent refresh before returning this.
+    if (failed && this.isPreInferenceAuthFailure(stderr))
+      error = `${authRenewal(this.harness)}\n${error}`;
+    const usage = this.meter.usage();
+    // Placeholder errors carry no provider text, so limits are also read from raw output.
+    const evidence = failed
+      ? [error, ...(output ? this.stray : [this.tail.toString()])].join("\n")
+      : "";
+    // A rejected rate_limit_event counts only when the run then fails: Claude
+    // may continue on overage or a later window and still succeed.
+    const limited =
+      failed && (!!rejected || !!limitError || limitNotice.test(evidence));
+    const resetAt =
+      limited && rejected?.resetAt
+        ? new Date(rejected.resetAt).toISOString()
+        : undefined;
+    return {
+      output,
+      nativeId,
+      failed,
+      ...(error ? { error } : {}),
+      limited,
+      ...(resetAt ? { resetAt } : {}),
+      actualModel,
+      ...(usage ? { usage } : {}),
+    };
+  }
+}
 /** `stderr` identifies a Codex sign-in that could not be refreshed. */
 export function parseProvider(
   harness: Provider,
   log: string,
   stderr = "",
 ): ProviderResult {
-  const parser = harnesses[harness].stream.parser();
-  const stray: string[] = [];
-  const meter = new UsageMeter(harness);
-  for (const line of log.split("\n"))
-    try {
-      meter.line(line);
-      const parsed = asRecord(JSON.parse(line));
-      if (parsed) parser.event(parsed);
-    } catch {
-      // Non-JSON output, such as a CLI usage-limit notice, is failure evidence.
-      if (line.trim()) stray.push(line);
-    }
-  let { output, nativeId, actualModel, failed, error, rejected, limitError } =
-    parser.finish();
-  if (!output) {
-    failed = true;
-    error ||= "Provider returned no response";
-  }
-  // The worker already waited for any concurrent refresh before returning this.
-  if (failed && preInferenceAuthFailure(harness, log, stderr))
-    error = `${authRenewal(harness)}\n${error}`;
-  const usage = meter.usage();
-  // Placeholder errors carry no provider text, so limits are also read from raw output.
-  const evidence = failed
-    ? [error, ...(output ? stray : [log])].join("\n")
-    : "";
-  // A rejected rate_limit_event counts only when the run then fails: Claude
-  // may continue on overage or a later window and still succeed.
-  const limited =
-    failed && (!!rejected || !!limitError || limitNotice.test(evidence));
-  const resetAt =
-    limited && rejected?.resetAt
-      ? new Date(rejected.resetAt).toISOString()
-      : undefined;
-  return {
-    output,
-    nativeId,
-    failed,
-    ...(error ? { error } : {}),
-    limited,
-    ...(resetAt ? { resetAt } : {}),
-    actualModel,
-    ...(usage ? { usage } : {}),
-  };
+  const stream = new ProviderStream(harness, Math.max(256_000, log.length));
+  stream.appendRaw(log);
+  for (const line of log.split("\n")) stream.line(line);
+  return stream.finish(stderr);
 }
 /** Provider limit wording, such as "You've hit your 5-hour limit · resets
  * 11pm (UTC)" or "Usage limit reached; resets at 3pm". Read only from failure
@@ -155,22 +262,22 @@ export function preInferenceAuthFailure(
 const authRenewal = (harness: Provider) =>
   `The ${harnessInfo[harness].name} sign-in could not be refreshed. Sign in again in Settings → Subscriptions.`;
 
-export function progressEvent(
+export function progressFromEvent(
   harness: Provider,
-  line: string,
+  e: StreamEvent,
 ): { reply?: string; progress?: string; nativeId?: string } {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return {};
-  }
-  const e = asRecord(parsed);
-  if (!e) return {};
   const stream = harnesses[harness].stream;
   const nativeId = stream.nativeId(e);
   const native = typeof nativeId === "string" && nativeId ? { nativeId } : {};
   return { ...native, ...stream.progress(e) };
+}
+export function progressEvent(
+  harness: Provider,
+  line: string,
+): { reply?: string; progress?: string; nativeId?: string } {
+  const parsed = parseJsonLine(line);
+  if (!parsed.ok || !parsed.event) return {};
+  return progressFromEvent(harness, parsed.event);
 }
 /**
  * Everything the harness reports while working, one entry per stream event.
@@ -187,18 +294,16 @@ export function activityEvents(
 export function activityReader(harness: Provider) {
   const stream = harnesses[harness].stream;
   const read = stream.activityReader?.() ?? stream.activity;
-  return (line: string): ActivityEntry[] => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
+  return (
+    line: string,
+    parsed: ParsedJsonLine = parseJsonLine(line),
+  ): ActivityEntry[] => {
+    if (!parsed.ok)
       return line.trim()
         ? [{ kind: "event", title: firstLine(line), detail: line }]
         : [];
-    }
-    const e = asRecord(parsed);
-    if (!e) return [];
-    return read(e);
+    if (!parsed.event) return [];
+    return read(parsed.event);
   };
 }
 // Long texts are cut to fit the protocol rather than losing the verdict.

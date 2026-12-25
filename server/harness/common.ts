@@ -87,6 +87,16 @@ export interface Release {
   args?: Record<string, string>;
 }
 
+export interface ConversationMeasure {
+  entry(e: StreamEvent, when: Turn): void;
+  finish(): ConversationLog;
+}
+
+export interface ConversationRunUsage {
+  entry(e: StreamEvent, when: Turn): void;
+  finish(): TokenUsage | undefined;
+}
+
 export interface HarnessAdapter {
   id: Provider;
   image: {
@@ -159,8 +169,12 @@ export interface HarnessAdapter {
     idOf?(entry: string): string | undefined;
     /** What the conversation holds, for harnesses whose log tells. */
     measure?(log: string, start: number): ConversationLog;
+    /** Streaming version of `measure`. */
+    measureStream?(): ConversationMeasure;
     /** One run's usage from its log, for harnesses whose stream reports totals. */
     runUsage?(before: string, appended: string): TokenUsage | undefined;
+    /** Streaming version of `runUsage`. */
+    runUsageStream?(): ConversationRunUsage;
   };
   /** The models the installed harness offers, probed with `inImage`. */
   catalog(
