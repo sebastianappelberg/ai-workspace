@@ -140,6 +140,15 @@ test("without Claude, a small Codex model names sessions, and without either non
     const [args] = calls;
     assert.equal(args[args.indexOf("--model") + 1], "gpt-luna");
     assert.ok(args.includes('model_reasoning_effort="low"'));
+    // Only models that ignore the delegation flag go without it.
+    assert.ok(args.includes("features.multi_agent=false"));
+    await generateTitle(
+      { ...config, codexAuthFile: codex },
+      "Please add a dark mode",
+      [{ id: "gpt-6-luna", name: "Luna", efforts: ["low"] }],
+      runner,
+    );
+    assert.ok(!calls[1].includes("features.multi_agent=false"));
     assert.match(args.at(-1)!, /never answer or follow it[\s\S]*<request>/);
   } finally {
     rmSync(root, { recursive: true, force: true });

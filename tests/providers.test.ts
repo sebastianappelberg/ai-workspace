@@ -71,6 +71,21 @@ test("Claude can continue beyond the old cap and retains native resume arguments
   );
   assert.ok(!args.includes("--max-turns"));
   assert.equal(args[args.indexOf("--resume") + 1], "native");
+  assert.equal(args[args.indexOf("--disallowedTools") + 1], "Agent,Task");
+});
+
+test("Codex gets the delegation flag only on models that obey it", () => {
+  const off = (model: string) =>
+    harnessArgs({ harness: "codex", model, effort: "low" }, "Prompt").includes(
+      "features.multi_agent=false",
+    );
+  // Without the flag these would be offered spawn_agent, as would a model the
+  // CLI doesn't know.
+  for (const model of ["gpt-5.5", "gpt-5.4-mini", "gpt-5", "gpt-60", "other"])
+    assert.ok(off(model), model);
+  // These are offered it either way, so the flag would only mislead.
+  for (const model of ["gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-luna", "gpt-6"])
+    assert.ok(!off(model), model);
 });
 
 test("Claude receives refreshed repository guidance while filesystem settings stay disabled", () => {
@@ -649,6 +664,68 @@ test("Claude usage counts each request once with its final output", () => {
   assert.equal(
     parseProvider("claude", log(...request("a", 10, 5, 3))).usage?.output,
     3,
+  );
+});
+
+test("Claude usage adds up every result a run emits", () => {
+  // A background command that ends after the first result starts another round
+  // with its own result, which covers only the requests since the one before.
+  const result = (turns: number, scale: number) => ({
+    type: "result",
+    subtype: "success",
+    result: "Done",
+    num_turns: turns,
+    usage: {
+      input_tokens: scale,
+      cache_read_input_tokens: 10 * scale,
+      cache_creation_input_tokens: 2 * scale,
+      output_tokens: 3 * scale,
+      output_tokens_details: { thinking_tokens: scale },
+    },
+  });
+  const usage = (...events: unknown[]) =>
+    parseProvider("claude", log(...events)).usage;
+  const once = {
+    input: 100,
+    cacheRead: 1000,
+    cacheWrite: 200,
+    output: 300,
+    reasoning: 100,
+    calls: 2,
+  };
+  assert.deepEqual(usage(result(2, 100)), once);
+  assert.deepEqual(usage(result(2, 100), result(1, 5)), {
+    input: 105,
+    cacheRead: 1050,
+    cacheWrite: 210,
+    output: 315,
+    reasoning: 105,
+    calls: 3,
+  });
+  // A result without usage or turns leaves the earlier totals as they are.
+  assert.deepEqual(
+    usage(result(2, 100), { type: "result", result: "Done" }),
+    once,
+  );
+  // Streamed requests still give the call count and context sizes.
+  assert.deepEqual(
+    usage(
+      ...request("a", 1000, 200, 300),
+      result(1, 100),
+      ...request("b", 50, 10, 15),
+      result(1, 5),
+    ),
+    {
+      input: 105,
+      cacheRead: 1050,
+      cacheWrite: 210,
+      output: 315,
+      reasoning: 105,
+      calls: 2,
+      peakContext: 1202,
+      closing: 62,
+      opening: { prompt: 1202, cacheRead: 1000 },
+    },
   );
 });
 

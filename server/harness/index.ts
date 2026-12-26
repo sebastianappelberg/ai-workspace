@@ -46,6 +46,7 @@ export { asRecord, firstLine, withRequests } from "./common.ts";
 export {
   codexConversation,
   codexConversationReader,
+  codexDelegationArgs,
   codexRolloutUsage,
   codexRolloutUsageReader,
 } from "./codex.ts";

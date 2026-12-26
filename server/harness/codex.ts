@@ -374,6 +374,16 @@ function activity(e: StreamEvent): ActivityEntry[] {
   ];
 }
 
+/**
+ * Turns off Codex's subagents on the models where the flag still does. The
+ * GPT-5.6 and GPT-6 families fix their multi-agent version in Codex's catalog
+ * and offer spawn_agent whatever the flag says, so it is not passed to them.
+ */
+export const codexDelegationArgs = (model: string) =>
+  /^gpt-(5\.6|6(\.\d+)?)(-|$)/.test(model)
+    ? []
+    : ["-c", "features.multi_agent=false"];
+
 export const codex: HarnessAdapter = {
   id: "codex",
   image: {
@@ -395,8 +405,7 @@ export const codex: HarnessAdapter = {
     ...(run.effort
       ? ["-c", `model_reasoning_effort=${JSON.stringify(run.effort)}`]
       : []),
-    "-c",
-    "features.multi_agent=false",
+    ...codexDelegationArgs(run.model),
     ...(run.outputSchema ? ["--output-schema", run.outputSchema.file] : []),
     prompt,
   ],

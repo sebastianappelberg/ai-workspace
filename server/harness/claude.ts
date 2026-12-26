@@ -6,6 +6,7 @@ import type {
   HarnessModel,
 } from "../../shared/types.ts";
 import { modelDisplayName, efforts } from "../../shared/models.ts";
+import { addUsage } from "../../shared/usage.ts";
 import {
   Tally,
   asRecord,
@@ -544,8 +545,11 @@ export const claude: HarnessAdapter = {
         // Delta usage is cumulative for the message, so it replaces earlier counts.
         Object.assign(meter.current, claudeTokens(event.usage, meter.current));
       else if (e.type === "result" && e.usage) {
-        meter.total = claudeTokens(e.usage);
-        if (typeof e.num_turns === "number") meter.turns = e.num_turns;
+        // A run can emit several results, such as when a background command ends
+        // after the first one. Each covers only the requests since the last.
+        meter.total = addUsage(meter.total, claudeTokens(e.usage)) as Tokens;
+        if (typeof e.num_turns === "number")
+          meter.turns = (meter.turns ?? 0) + e.num_turns;
       }
     },
     parser() {

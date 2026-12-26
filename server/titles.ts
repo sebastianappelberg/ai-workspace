@@ -13,6 +13,7 @@ import {
   isolationArgs,
   type WorkerConfig,
 } from "./execution.ts";
+import { codexDelegationArgs } from "./harness/index.ts";
 import { parseProvider, preInferenceAuthFailure } from "./providers.ts";
 
 const instructions =
@@ -106,8 +107,7 @@ function titleRuns(
       model.id,
       "-c",
       `model_reasoning_effort=${JSON.stringify(model.efforts.includes("low") ? "low" : model.efforts[0])}`,
-      "-c",
-      "features.multi_agent=false",
+      ...codexDelegationArgs(model.id),
     ],
   });
   return runs;
