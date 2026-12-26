@@ -169,7 +169,18 @@ test("the running change summary is always in context and only writable turns ar
       false,
     );
   }
-  assert.match(promptFor(j), /operation summary/);
+  // Only a turn that changed code owes one, written as a commit body.
+  assert.match(
+    promptFor(j),
+    /If this turn changed code, also call operation summary/,
+  );
+  assert.match(promptFor(j), /Changes panel shows it.*body of the commit/);
+  assert.match(promptFor(j), /under about 2,500 characters/);
+  assert.match(promptFor(j), /rather than logging turns or repair rounds/);
+  assert.doesNotMatch(promptFor(j), /context\.summary\.merged/);
+  j.summaryMerged = true;
+  assert.match(promptFor(j), /context\.summary\.merged means/);
+  delete j.summaryMerged;
   assert.doesNotMatch(promptFor(j), /remaining/);
   // A project session's turns hear of sub-sessions; reviews don't.
   assert.match(promptFor(j), /operation sessions/);
@@ -284,6 +295,48 @@ test("context.json leaves out execution token figures, which only the owner read
   }
 });
 
+test("a locked session is told it can only list and read its sub-sessions", () => {
+  const j = job();
+  j.session.readOnly = true;
+  j.execution.editable = false;
+  const prompt = promptFor(j);
+  assert.match(
+    prompt,
+    /read-only lock is enabled you can only look at them, with operation sessions \{action,input\}: list \{archived\?\} and read \{sessionId,offset\?\};/,
+  );
+  // server/sub-sessions.ts refuses every write under the lock, plan mode included.
+  assert.doesNotMatch(
+    prompt,
+    /start \{prompt|message \{sessionId|await \{sessionIds|In this Plan turn|Mode defaults to build/,
+  );
+  assert.doesNotMatch(prompt, /itself a sub-session/);
+  j.session.parentId = "parent";
+  assert.match(promptFor(j), /itself a sub-session/);
+  j.execution.kind = "review";
+  assert.doesNotMatch(promptFor(j), /operation sessions/);
+});
+test("only writable turns are told of the operations only they may call", () => {
+  const writableOnly =
+    /Writable turns can also use|operation command|WORKBENCH_TOOLCHAINS|Operation validate|commit_message|flag:\{reason\}/;
+  const j = job();
+  for (const kind of ["turn", "repair", "integration"] as const) {
+    j.execution.kind = kind;
+    j.execution.editable = true;
+    assert.match(promptFor(j), /operation command/);
+    assert.match(promptFor(j), /operation commit_message/);
+  }
+  j.execution.kind = "turn";
+  j.execution.editable = false;
+  assert.doesNotMatch(promptFor(j), writableOnly);
+  // What any turn may use stays, and so does what to do about a failed environment.
+  assert.match(promptFor(j), /operation wait_preview/);
+  assert.match(promptFor(j), /in a read-only turn, report the cause/);
+  j.session.readOnly = true;
+  assert.doesNotMatch(promptFor(j), writableOnly);
+  j.session.readOnly = false;
+  j.execution.kind = "review";
+  assert.doesNotMatch(promptFor(j), writableOnly);
+});
 test("a project's Build turns tune its untuned environment, and read-only turns start no runtime", () => {
   const j = job();
   assert.equal(tunesEnvironment(j), true);

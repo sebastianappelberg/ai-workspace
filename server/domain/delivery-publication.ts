@@ -15,7 +15,7 @@ import type { Operations } from "../operations.ts";
 import type { DeliveryTarget } from "../protocol.ts";
 import { now, type Store } from "../store.ts";
 import type { Deliveries } from "./deliveries.ts";
-import { publicDelivery, turnOf } from "./helpers.ts";
+import { lastMerge, publicDelivery, summaryMerged, turnOf } from "./helpers.ts";
 import type { Sessions } from "./sessions.ts";
 import type { DeliveryUpdateInput } from "./types.ts";
 
@@ -63,7 +63,9 @@ export function createDeliveryPublication(
   /**
    * A main merge lands as one commit: its subject is the latest commit
    * subject the session's agent chose for its own work, and its body the
-   * running summary of everything the session changed.
+   * running summary of everything the session changed. A summary the session's
+   * last merge already published says nothing about this one, so the review's
+   * summary stands in when no newer one was written.
    */
   function squashMessage(s: Session, d: Delivery) {
     const subject =
@@ -72,7 +74,11 @@ export function createDeliveryPublication(
         .filter((e) => e.kind === "turn" && e.status === "succeeded")
         .map((e) => turnOf(e).commitMessage)
         .find(Boolean) ?? s.title;
-    const summary = store.latestArtifact(s.id, "summary")?.content;
+    const latest = store.latestArtifact(s.id, "summary");
+    const summary =
+      latest && !summaryMerged(latest, lastMerge(store, s.id))
+        ? latest.content
+        : undefined;
     return {
       subject: subject.replace(/\s+/g, " ").trim().slice(0, 100),
       body: appendFollowUps(

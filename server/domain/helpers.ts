@@ -1,6 +1,11 @@
 import { ensure } from "../../contract/errors.ts";
 import { redact, redactJson } from "../../contract/redact.ts";
-import type { Delivery, Execution, Message } from "../../shared/types.ts";
+import type {
+  Artifact,
+  Delivery,
+  Execution,
+  Message,
+} from "../../shared/types.ts";
 import type { Retry } from "../delivery-machine.ts";
 import { leaseHeld } from "../leases.ts";
 import { turnStateSchema, type TurnState } from "../protocol.ts";
@@ -243,6 +248,21 @@ export function lastMerge(store: Store, sessionId: string) {
     .all("deliveries", { sessionId })
     .filter((d) => d.mergedAt)
     .sort((a, b) => b.mergedAt!.localeCompare(a.mergedAt!))[0];
+}
+
+/**
+ * Whether a running summary describes only work the session already merged:
+ * nothing newer was recorded since that merge, or only at its very revision.
+ */
+export function summaryMerged(
+  summary: Pick<Artifact, "createdAt" | "revision">,
+  merge: Delivery | undefined,
+) {
+  return (
+    !!merge?.mergedAt &&
+    (summary.createdAt <= merge.mergedAt ||
+      (!!summary.revision && summary.revision === merge.revision))
+  );
 }
 
 /** The latest CI result on work this session delivered, for its agent. */

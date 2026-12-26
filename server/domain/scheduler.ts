@@ -13,6 +13,7 @@ import type { EnvironmentDomain } from "./environment.ts";
 import {
   lastFinished,
   lastMerge,
+  summaryMerged,
   latestCi,
   openDelivery,
   openDeliveryStatuses,
@@ -203,7 +204,6 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         ? store.messagesBefore(s.id, messages[0].id)
         : 0;
       const summary = store.latestArtifact(s.id, "summary");
-      const mergedAt = lastMerge(store, s.id)?.mergedAt;
       const ci = latestCi(store, s.id);
       return {
         // The agent is told what it may do as that stands now.
@@ -221,8 +221,9 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         plans: store.artifactHeads(s.id, "plan", 0, 21),
         summary,
         ...(summary &&
-          mergedAt &&
-          summary.createdAt < mergedAt && { summaryMerged: true }),
+          summaryMerged(summary, lastMerge(store, s.id)) && {
+            summaryMerged: true,
+          }),
         delivery: e.deliveryId
           ? store.require("deliveries", e.deliveryId)
           : undefined,

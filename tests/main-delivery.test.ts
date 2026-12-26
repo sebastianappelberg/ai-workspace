@@ -1571,6 +1571,94 @@ test("a main merge reusing a closed draft's passing review keeps that draft's fo
   }
 });
 
+test("a continuing session's next merge never publishes the summary its last merge already did", () => {
+  const f = domainFixture();
+  const { domain, store, session } = f;
+  store.put("projects", {
+    ...store.require("projects", f.project.id),
+    archiveOnMerge: false,
+  });
+  const summarize = (content: string, revision: string) =>
+    domain.systemArtifact(store.require("sessions", session.id), "summary", {
+      kind: "summary",
+      name: "Session summary",
+      mime: "text/markdown",
+      content,
+      revision,
+    });
+  /** Takes a reviewed merge up to publication, as its worker sees it. */
+  const claimMerge = (revision: string, summary?: string) => {
+    const d = domain.requestMerge(session.id, "owner", `merge ${revision}`);
+    f.finish(domain.claim()!, {
+      revision,
+      mainRevision: "c".repeat(40),
+      conflictPaths: [],
+    });
+    f.finish(domain.claim()!, {
+      revision,
+      review: { passed: true, findings: [], items: [], summary },
+    });
+    return domain.claimDelivery(d.id);
+  };
+  const body = (id: string) =>
+    domain.deliveryTargets().find((t) => t.delivery.id === id)!.commit!.body;
+  try {
+    const squash = "e".repeat(40);
+    summarize("Adds the filter", "a".repeat(40));
+    const first = claimMerge("a".repeat(40), "Review of the filter");
+    assert.equal(first.commit!.body, "Adds the filter");
+    domain.recordSquash(first.delivery.id, first.leaseToken!, {
+      revision: squash,
+      mainRevision: "c".repeat(40),
+      reviewedRevision: "a".repeat(40),
+      date: "2026-11-10T18:00:00Z",
+      message: "Add the filter",
+    });
+    domain.updateDelivery(first.delivery.id, {
+      status: "merged",
+      leaseToken: first.leaseToken,
+      revision: squash,
+    });
+    const { mergedAt } = store.require("deliveries", first.delivery.id);
+
+    // The next turn changes code and omits its summary, so the merge's review
+    // describes it instead. The agent is told the old summary is merged.
+    domain.message(session.id, "owner", {
+      content: "Add a sort order",
+      attachments: [],
+      requestId: "sort",
+      intent: "edit",
+      mode: "build",
+    });
+    const turn = domain.claim()!;
+    assert.equal(turn.summaryMerged, true);
+    f.finish(turn, { revision: "b".repeat(40) });
+    const second = claimMerge("b".repeat(40), "Review of the sort order");
+    const id = second.delivery.id;
+    assert.equal(second.commit!.body, "Review of the sort order");
+    store.put("deliveries", {
+      ...store.require("deliveries", id),
+      summary: undefined,
+    });
+    assert.equal(body(id), "");
+
+    // One recorded in the merge's own instant is that merge's too.
+    const same = summarize("Same instant", "a".repeat(40));
+    store.put("artifacts", { ...same, createdAt: mergedAt! });
+    assert.equal(body(id), "");
+    // So is a later one of the merged revision itself, but not of new work.
+    const later = new Date(Date.parse(mergedAt!) + 1000).toISOString();
+    const merged = summarize("Still the filter", squash);
+    store.put("artifacts", { ...merged, createdAt: later });
+    assert.equal(body(id), "");
+    const fresh = summarize("Adds the sort order", "b".repeat(40));
+    store.put("artifacts", { ...fresh, createdAt: later });
+    assert.equal(body(id), "Adds the sort order");
+  } finally {
+    store.close();
+  }
+});
+
 test("a pass stored before today's rules is reviewed again, never reused", () => {
   const f = domainFixture();
   try {
