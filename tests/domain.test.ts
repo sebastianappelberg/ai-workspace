@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { Domain, inferIntent, DomainError, redact } from "../server/domain.ts";
 import type { PriorFinding } from "../shared/types.ts";
-import { configured, model, closeAfterTest } from "./fixtures.ts";
+import { configured, model, closeAfterTest, rated } from "./fixtures.ts";
 function setup(t: TestContext) {
   const store = closeAfterTest(t, new Store()),
     domain = new Domain(store),
@@ -450,7 +450,7 @@ test("review alone produces findings and never requests publication", (t) => {
   });
   const review = domain.claim()!;
   assert.equal(review.execution.editable, false);
-  finish(domain, review, { review: { passed: true, findings: [] } });
+  finish(domain, review, { review: { passed: true, findings: [], items: [] } });
   assert.equal(store.list("deliveries").length, 0);
   assert.equal(
     store.list("artifacts", { sessionId: session.id }).at(-1)?.kind,
@@ -469,6 +469,7 @@ test("requested delivery requires independent structured verdict on exact revisi
     review: {
       passed: true,
       findings: [],
+      items: [],
       notes: ["Tests passed; optional venue decision remains."],
     },
     revision: "b".repeat(40),
@@ -497,7 +498,7 @@ test("missing or inconsistent verdict stops delivery without spending a repair",
   );
   domain.retryDeliveryReview(session.id, "local-owner", "retry-invalid");
   finish(domain, domain.claim()!, {
-    review: { passed: true, findings: ["Contradictory verdict"] },
+    review: { passed: true, findings: [] },
   });
   assert.equal(store.require("deliveries", d.id).status, "blocked");
   assert.equal(store.require("deliveries", d.id).repairs, 0);
@@ -509,9 +510,7 @@ test("delivery allows one repair and verification, with an explicit repeatable c
   const d = domain.requestDelivery(session.id, "local-owner");
   spendAutomaticRetry(store, d.id);
   const review = domain.claim()!;
-  finish(domain, review, {
-    review: { passed: false, findings: ["file:1: broken filter"] },
-  });
+  finish(domain, review, rated({ L1: "file:1: broken filter" }));
   const repair = domain.claim()!;
   assert.equal(repair.execution.kind, "repair");
   assert.equal(repair.execution.editable, true);
@@ -610,8 +609,7 @@ test("on-demand review and fix is repeatable, bounded, and never requests public
   assert.equal(review.execution.editable, false);
   finish(domain, review, {
     review: {
-      passed: false,
-      findings: ["file:1: bug"],
+      ...rated({ L1: "file:1: bug" }).review,
       notes: ["Optional idea; leave unchanged"],
     },
   });
@@ -632,14 +630,17 @@ test("on-demand review and fix is repeatable, bounded, and never requests public
   const verification = domain.claim()!;
   assert.equal(verification.execution.kind, "review");
   assert.equal(verification.execution.parentExecutionId, repair.execution.id);
-  finish(domain, verification, {
-    review: { passed: false, findings: ["file:1: still a bug"] },
-  });
+  finish(domain, verification, rated({ L1: "file:1: still a bug" }));
   assert.equal(domain.claim(), null);
   assert.equal(store.list("deliveries").length, 0);
   domain.requestReviewFix(session.id, "local-owner", "cycle-two");
   finish(domain, domain.claim()!, {
-    review: { passed: true, findings: [], notes: ["Nothing blocking"] },
+    review: {
+      passed: true,
+      findings: [],
+      items: [],
+      notes: ["Nothing blocking"],
+    },
   });
   assert.equal(domain.claim(), null);
   assert.equal(store.list("deliveries").length, 0);
@@ -903,7 +904,9 @@ test("edits after a merged delivery leave it merged and allow a new delivery", (
   const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const merged = domain.requestDelivery(session.id, "local-owner");
-  finish(domain, domain.claim()!, { review: { passed: true, findings: [] } });
+  finish(domain, domain.claim()!, {
+    review: { passed: true, findings: [], items: [] },
+  });
   store.put("deliveries", {
     ...store.require("deliveries", merged.id),
     status: "merged",
@@ -1015,7 +1018,7 @@ test("a draft PR repairs while its reviews converge, then stops for the owner", 
   assert.equal(stopped.autoRetry, undefined);
   assert.equal(domain.claim(), null, "a stopped cycle waits for the owner");
 });
-test("a delivery stored under the old one-repair budget runs its queued step, then stops for the owner's Retry", (t) => {
+test("a delivery keeps the smaller repair budget it was stored with until the owner's Retry", (t) => {
   const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
   const d = domain.requestDelivery(session.id, "local-owner");
@@ -1039,7 +1042,10 @@ test("a delivery stored under the old one-repair budget runs its queued step, th
   finish(domain, domain.claim()!, failing("F2", ["F1"]));
   const stopped = store.require("deliveries", d.id);
   assert.equal(stopped.status, "blocked");
-  assert.match(stopped.error!, /Started before the repair budget changed/);
+  assert.match(
+    stopped.error!,
+    /Blocking findings remain after 1 automatic repair\./,
+  );
   assert.equal(domain.claim(), null);
   domain.retryDeliveryReview(session.id, "local-owner", "retry");
   const retried = store.require("deliveries", d.id);
@@ -1068,10 +1074,9 @@ test("a stored old-budget delivery keeps its budget through a failed step's auto
       ],
     },
   });
-  const stopped = store.require("deliveries", d.id);
-  assert.equal(stopped.status, "blocked");
-  assert.match(stopped.error!, /Started before the repair budget changed/);
-  assert.equal(domain.claim(), null, "no repair without the owner's Retry");
+  // The one repair it was given still runs, and spends its budget.
+  assert.equal(store.require("deliveries", d.id).repairs, 1);
+  assert.equal(domain.claim()!.execution.kind, "repair");
 });
 test("a failed delivery step retries by itself and leaves the session queued", (t) => {
   const { domain, store, session } = setup(t);
@@ -1086,9 +1091,7 @@ test("a failed delivery step retries by itself and leaves the session queued", (
   assert.equal(again.repairs, 0);
   const review = domain.claim()!;
   assert.equal(review.execution.kind, "review");
-  finish(domain, review, {
-    review: { passed: false, findings: ["file:1: bug"] },
-  });
+  finish(domain, review, rated({ L1: "file:1: bug" }));
   assert.equal(domain.claim()!.execution.kind, "repair");
 });
 test("a delivery does not retry by itself past the owner's stop, lock or queued work", (t) => {
@@ -1447,7 +1450,7 @@ test("a run paused by a provider limit resumes on the model configured since", (
   );
 
   // Turns follow the session's model; an unchanged model retries as before.
-  finish(domain, resumed, { review: { passed: false, findings: ["Bug"] } });
+  finish(domain, resumed, rated({ L1: "Bug" }));
   const repair = domain.claim()!;
   finish(domain, repair, limited);
   domain.resume(session.id, "local-owner");
@@ -1794,7 +1797,7 @@ test("a delivery's reviews are rounds, and its re-review must account for their 
 test("every review meets the full bar, and stored verdicts stay valid, identifier-keyed JSON", (t) => {
   const { domain, store, session } = setup(t);
   finish(domain, domain.claim()!);
-  // A review-and-fix has no earlier round, so nothing in it is late.
+  // The application derives the result: the P1 blocks, whatever was claimed.
   domain.requestReviewFix(session.id, "local-owner", "cycle");
   finish(domain, domain.claim()!, {
     review: {
@@ -1805,7 +1808,6 @@ test("every review meets the full bar, and stored verdicts stay valid, identifie
           id: "F1",
           severity: "P1",
           introduced: true,
-          late: true,
           text: "x.ts:1 bug",
         },
       ],

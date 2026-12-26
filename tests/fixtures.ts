@@ -43,7 +43,6 @@ export function configured(store: Store) {
 /**
  * A rated review result: each finding an introduced P1 under its id, with an
  * account of the round before's blockers `open` (rated again: not fixed).
- * An older-format verdict's findings get the ids L1, L2, ….
  */
 export const rated = (
   findings: Record<string, string>,

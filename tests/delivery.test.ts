@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { observe, publish } from "../server/delivery.ts";
 import { Domain } from "../server/domain.ts";
 import { Store } from "../server/store.ts";
-import { configured } from "./fixtures.ts";
+import { configured, rated } from "./fixtures.ts";
 function target() {
   const domain = new Domain(new Store()),
     store = configured(domain.store),
@@ -34,7 +34,7 @@ function target() {
     status: "succeeded",
     output: "Reviewed",
     revision: "a".repeat(40),
-    review: { passed: true, findings: [] },
+    review: { passed: true, findings: [], items: [] },
   });
   const delivery = {
     ...store.require("deliveries", d.id),
@@ -324,7 +324,7 @@ test("delivery feedback triggers bounded repair and requires a new exact revisio
     status: "succeeded",
     output: "Reviewed",
     revision: "b".repeat(40),
-    review: { passed: true, findings: [] },
+    review: { passed: true, findings: [], items: [] },
   });
   const ready = store.require("deliveries", d.id);
   assert.equal(ready.status, "ready");
@@ -369,7 +369,7 @@ test("a published PR's feedback cycle waits for the owner instead of retrying by
           status: "succeeded",
           output: "Reviewed",
           revision: "b".repeat(40),
-          review: { passed: false, findings: ["file:1: still broken"] },
+          ...rated({ L1: "file:1: still broken" }),
         });
       },
     },
@@ -499,7 +499,10 @@ test("pull request feedback gets one automatic repair per request, however its c
     "repairing",
   );
   // The repair changes nothing and its review passes the same head.
-  for (const result of [{}, { review: { passed: true, findings: [] } }]) {
+  for (const result of [
+    {},
+    { review: { passed: true, findings: [], items: [] } },
+  ]) {
     const job = domain.claim()!;
     domain.complete(job.execution.id, job.execution.leaseToken!, {
       status: "succeeded",
@@ -662,7 +665,7 @@ test("a feedback repair the old rules queued beside an owner Retry still runs be
       status: "succeeded",
       output: "Done",
       revision: "a".repeat(40),
-      review: { passed: true, findings: [] },
+      review: { passed: true, findings: [], items: [] },
     });
   }
   assert.deepEqual(kinds, ["review", "repair", "review"]);

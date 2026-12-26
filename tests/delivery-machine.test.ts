@@ -33,6 +33,18 @@ const delivery = (fields: Partial<Delivery> = {}): Delivery => ({
   maxRepairs: repairBudget,
   ...fields,
 });
+/** A settled verdict whose introduced P1s are F1, F2, …. */
+const failingWith = (...texts: string[]) =>
+  settleVerdict({
+    passed: false,
+    findings: [],
+    items: texts.map((text, i) => ({
+      id: `F${i + 1}`,
+      severity: "P1",
+      introduced: true,
+      text,
+    })),
+  }) as ReviewVerdict;
 const step = (fields: Partial<StepOutcome>): StepOutcome => ({
   executionId: "e",
   kind: "review",
@@ -41,8 +53,13 @@ const step = (fields: Partial<StepOutcome>): StepOutcome => ({
 });
 
 test("every step outcome moves a delivery to exactly one next state", () => {
-  const passing = { passed: true, findings: [], summary: "Adds X" };
-  const failing = { passed: false, findings: ["file:1: bug"] };
+  const passing = {
+    passed: true,
+    findings: [],
+    items: [],
+    summary: "Adds X",
+  };
+  const failing = failingWith("file:1: bug");
   const merge = delivery({ mode: "merge_main", status: "integrating" });
   const cases: [
     string,
@@ -83,13 +100,16 @@ test("every step outcome moves a delivery to exactly one next state", () => {
     [
       "contradictory verdict",
       delivery(),
-      step({ review: { passed: true, findings: ["x"] }, revision: a }),
+      step({
+        review: { passed: true, findings: ["x"], items: [] },
+        revision: a,
+      }),
       "blocked",
     ],
     [
       "failing verdict without findings",
       delivery(),
-      step({ review: { passed: false, findings: [] }, revision: a }),
+      step({ review: { passed: false, findings: [], items: [] }, revision: a }),
       "blocked",
     ],
     [
@@ -195,6 +215,7 @@ test("a passing review authorizes exactly the reviewed revision, and a reused on
       review: {
         passed: true,
         findings: [],
+        items: [],
         notes: ["Checks: npm test passed"],
       },
       revision: a,
@@ -213,7 +234,7 @@ test("a passing review authorizes exactly the reviewed revision, and a reused on
       revision: a,
       reusableReview: {
         executionId: "earlier",
-        verdict: { passed: true, findings: [] },
+        verdict: { passed: true, findings: [], items: [] },
       },
     }),
     "Title",
@@ -239,7 +260,7 @@ test("a passing review authorizes exactly the reviewed revision, and a reused on
 
 test("a retry repairs findings the last review left open before reviewing again", () => {
   const open = ["file:1: bug", "file:2: missing test"];
-  const passing = { passed: true, findings: [] };
+  const passing = { passed: true, findings: [], items: [] };
   // A stopped main merge with open findings still integrates first.
   const blocked = delivery({
     mode: "merge_main",
@@ -312,12 +333,12 @@ test("a retry repairs findings the last review left open before reviewing again"
   assert.equal(repaired.next?.kind, "review");
   const again = afterStep(
     repaired.delivery,
-    step({ review: { passed: false, findings: ["file:3: new"] }, revision: a }),
+    step({ review: failingWith("file:3: new"), revision: a }),
     "Title",
   );
   assert.equal(again.delivery.status, "repairing");
   assert.equal(again.delivery.repairs, 1);
-  assert.deepEqual(again.next, repairFindings(["file:3: new"]));
+  assert.deepEqual(again.next, repairFindings(["F1 (P1): file:3: new"]));
   // An unfinished repair keeps them for the next retry.
   const paused = afterStep(
     { ...merge.delivery, status: "repairing" },
@@ -360,7 +381,7 @@ test("a retry without open findings integrates or reviews as before", () => {
         revision: a,
         reusableReview: {
           executionId: "r",
-          verdict: { passed: true, findings: [] },
+          verdict: { passed: true, findings: [], items: [] },
         },
       }),
       "Title",
@@ -377,15 +398,15 @@ test("a retry without open findings integrates or reviews as before", () => {
 });
 
 test("a review-and-fix cycle repairs once and verifies once", () => {
-  const findings = { passed: false, findings: ["file:1: bug"] };
+  const findings = failingWith("file:1: bug");
   const fix = afterReviewFixStep(step({ review: findings, revision: a }));
   assert.equal(fix?.kind, "repair");
-  assert.ok(fix!.content.endsWith("\nfile:1: bug"));
+  assert.ok(fix!.content.endsWith("\nF1 (P1): file:1: bug"));
   assert.doesNotMatch(fix!.content, /operation artifact|undefined/);
   assert.equal(afterReviewFixStep(step({ kind: "repair" }))?.kind, "review");
   assert.equal(
     afterReviewFixStep(
-      step({ review: { passed: true, findings: [] }, revision: a }),
+      step({ review: { passed: true, findings: [], items: [] }, revision: a }),
     ),
     undefined,
   );
@@ -597,35 +618,15 @@ test("automatic repairs stop on a spent budget, a blocker not fixed, or no fewer
   );
   assert.deepEqual(d.findings, ["F1 (P1): F1: bug"]);
   assert.equal(automaticRetry(d, step({ revision: a }), "main"), undefined);
-  // A request started under the older one-repair budget repairs nothing
-  // more; the owner's Retry starts it afresh under the current budget.
-  const legacy = review(delivery({ maxRepairs: 1 }), ["F1"]);
-  assert.equal(legacy.next, undefined);
-  assert.equal(
-    legacy.delivery.error,
-    "Started before the repair budget changed, so it has no automatic repairs. Review and retry when ready.",
-  );
-  assert.equal(
-    automaticRetry(legacy.delivery, step({ revision: a }), "main"),
-    undefined,
-  );
-  assert.equal(
-    repairStop(retryDelivery(legacy.delivery, "main").delivery),
-    undefined,
-  );
-  // A failed step's automatic retry keeps the request's older budget, so
-  // the review after it still stops instead of repairing.
-  const failed = afterStep(
-    delivery({ maxRepairs: 1 }),
-    step({ status: "failed" }),
-    "s",
-  ).delivery;
+  // A request keeps the budget it was stored with, through a failed step's
+  // automatic retry too; the owner's Retry starts one under today's.
+  const one = delivery({ maxRepairs: 1 });
+  assert.equal(repairStop(one), undefined);
+  assert.equal(repairStop({ ...one, repairs: 1 }), "budget");
+  const failed = afterStep(one, step({ status: "failed" }), "s").delivery;
   const auto = automaticRetry(failed, step({ status: "failed" }), "main")!;
   assert.equal(auto.delivery.maxRepairs, 1);
-  const after = review(auto.delivery, ["F1"]);
-  assert.equal(after.next, undefined);
-  assert.equal(after.delivery.status, "blocked");
-  assert.match(after.delivery.error!, /^Started before the repair budget/);
+  assert.equal(retryDelivery(failed, "main").delivery.maxRepairs, repairBudget);
   // A first review's stray account names no blocker of a round before.
   const stray = review(fresh, ["F1"], [{ id: "F9", status: "not-fixed" }]);
   assert.equal(stray.next?.kind, "repair");
@@ -674,8 +675,7 @@ test("automatic repairs stop on a spent budget, a blocker not fixed, or no fewer
 
 test("repairs share the full review for context and keep only blockers in scope", () => {
   const review = {
-    passed: false,
-    findings: ["F1 (P1): bug", "F2 (P1): related bug"],
+    ...failingWith("bug", "related bug"),
     notes: ["Optional idea"],
   };
   const failed = step({ review, revision: a, artifactVersion: "v2" });
@@ -701,7 +701,10 @@ test("repairs share the full review for context and keep only blockers in scope"
 
 test("without pre-merge tests a ready delivery publishes as before; with them it first needs their pass on its code", () => {
   const tests = { command: "slow", definition: "one" };
-  const passing = step({ review: { passed: true, findings: [] }, revision: a });
+  const passing = step({
+    review: { passed: true, findings: [], items: [] },
+    revision: a,
+  });
   for (const none of [undefined, { command: "  ", definition: "one" }])
     assert.equal(
       afterStep(delivery(), passing, "Title", none).delivery.status,

@@ -12,7 +12,7 @@ import type {
 } from "../shared/types.ts";
 import {
   followUps,
-  requiredPrior,
+  roundBlockers,
   withFollowUps,
   withRound,
 } from "../shared/review.ts";
@@ -35,7 +35,7 @@ export interface StepOutcome {
   reusableReview?: { executionId: string; verdict: ReviewVerdict };
   /** An update to main still waits on these conflicts after the step. */
   updateConflicts?: string[];
-  /** Why a re-review's account of the last round is incomplete (`settleVerdict`). */
+  /** Why the review's verdict is incomplete (`settleVerdict`). */
   incomplete?: string;
   /** The exact version of the review artifact this review wrote. */
   artifactVersion?: string;
@@ -157,20 +157,18 @@ export const updateConflictsRemain =
   "Conflicts from updating to main remain. Reply in Build mode to resolve them, then retry the draft PR.";
 
 /**
- * Automatic repairs an owner's request (a delivery or a retry) allows. A
- * request stored under an older, smaller budget gets none: it stops for the
- * owner (`legacy`), whose Retry starts a new request under this one.
+ * Automatic repairs an owner's request (a delivery or a retry) allows, stored
+ * on it as `maxRepairs`: one started under a smaller budget keeps that.
  */
 export const repairBudget = 3;
 /**
  * Why an automatic repair cycle stops after a failing review, by name:
- * `legacy` for a request started under an older budget, `budget` once the
- * request's repairs are spent, `not-fixed` when the review reported an
- * earlier blocker not fixed, `not-converging` when it found no fewer
- * blockers than the round before. Undefined means repair again.
+ * `budget` once the request's repairs are spent, `not-fixed` when the review
+ * reported an earlier blocker not fixed, `not-converging` when it found no
+ * fewer blockers than the round before. Undefined means repair again.
  */
-export type RepairStop = "legacy" | "budget" | "not-fixed" | "not-converging";
-const open = (r?: ReviewRound) => requiredPrior(r ? [r] : []);
+export type RepairStop = "budget" | "not-fixed" | "not-converging";
+const open = (r?: ReviewRound) => roundBlockers(r).map((f) => f.id);
 /** Blockers of the round before that the last review reported not fixed. */
 const notFixed = (d: Pick<Delivery, "rounds">) =>
   (d.rounds?.at(-1)?.prior ?? [])
@@ -181,8 +179,7 @@ const notFixed = (d: Pick<Delivery, "rounds">) =>
 export function repairStop(
   d: Pick<Delivery, "repairs" | "maxRepairs" | "rounds">,
 ): RepairStop | undefined {
-  if (d.maxRepairs < repairBudget) return "legacy";
-  if (d.repairs >= repairBudget) return "budget";
+  if (d.repairs >= d.maxRepairs) return "budget";
   const [before, last] = [d.rounds?.at(-2), d.rounds?.at(-1)];
   if (notFixed(d).length) return "not-fixed";
   // Only a re-review of blockers converges or not; after a passing round
@@ -192,8 +189,6 @@ export function repairStop(
 }
 const stopMessages: Record<RepairStop, (d: Delivery, found: number) => string> =
   {
-    legacy: () =>
-      "Started before the repair budget changed, so it has no automatic repairs.",
     budget: (d) =>
       `Blocking findings remain after ${d.repairs} automatic ${d.repairs === 1 ? "repair" : "repairs"}.`,
     "not-fixed": (d) =>
@@ -315,7 +310,7 @@ export function automaticRetry(
       ...retry.delivery,
       autoRetry: "running",
       repairs: d.repairs,
-      // The request's own budget: an older one stays legacy until the owner's Retry.
+      // The request's own budget, not a new one.
       maxRepairs: d.maxRepairs,
     },
   };
@@ -554,7 +549,7 @@ function afterIntegration(d: Delivery, step: StepOutcome): Transition {
         findings: [],
         notes: withFollowUps(integrated.notes, [
           ...(reused.verdict.notes ?? []),
-          ...followUps(reused.verdict.items ?? []),
+          ...followUps(reused.verdict.items),
         ]),
         summary: reused.verdict.summary,
         validation: reused.verdict.validation,
@@ -580,7 +575,7 @@ function afterReview(
     // including those earlier rounds of this delivery recorded.
     notes: withFollowUps(delivery.notes, [
       ...(step.review.notes ?? []),
-      ...followUps(step.review.items ?? []),
+      ...followUps(step.review.items),
     ]),
   };
   // Every settled review is a round; retries and repairs keep them.
@@ -609,7 +604,7 @@ function afterReview(
         ...d,
         status: "blocked",
         reviewedRevision: undefined,
-        error: `Re-review didn't account for the last review's blockers (${step.incomplete}). Retry review; no code repair was attempted.`,
+        error: `The review's verdict is incomplete (${step.incomplete}). Retry review; no code repair was attempted.`,
         findings: [],
       },
     };

@@ -168,7 +168,10 @@ try {
     for (const turn of ["fresh", "resumed"]) {
       const args = [...commands[harness][turn]];
       if (native) args[args.indexOf("fixture-native-session")] = native;
-      if (harness === "codex")
+      if (harness === "codex") {
+        const schema = resolve(root, "schema.json");
+        writeFileSync(schema, JSON.stringify(outputSchema));
+        args[args.indexOf("fixture-schema.json")] = schema;
         args.splice(
           args.length - 1,
           0,
@@ -183,6 +186,7 @@ try {
           "-c",
           "model_providers.fixture.requires_openai_auth=false",
         );
+      }
       if (harness === "claude") {
         const guidance = resolve(root, "repository-instructions.md");
         if (turn === "resumed")
@@ -221,6 +225,14 @@ try {
         .sort((a, b) => JSON.stringify(b).length - JSON.stringify(a).length)[0];
       assert.ok(context, `${harness} ${turn}: model request captured`);
       const text = JSON.stringify(context);
+      assert.deepEqual(
+        harness === "codex"
+          ? context.text?.format?.strict && context.text.format.schema
+          : context.tools?.find((t) => t.name === "StructuredOutput")
+              ?.input_schema,
+        outputSchema,
+        `${harness} ${turn}: the reply is held to the schema`,
+      );
       if (harness === "claude" && turn === "resumed")
         assert.ok(
           text.includes("UPDATED_GUIDANCE_7cf2"),

@@ -307,11 +307,10 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         };
       // Every text in the verdict is redacted; its shape stays as it was.
       if (result.review) result.review = redactReview(result.review);
-      // Every review is judged at the full bar, a delivery's against its
-      // earlier rounds: a re-review that doesn't account for the last
-      // round's blockers is incomplete, records no round and stops without
-      // a repair. A review without earlier rounds (a first one, or an
-      // owner's review-and-fix) never counts items as late.
+      // Only a review has a verdict, and the application derives its result
+      // again, a delivery's against its earlier rounds: one without rated
+      // items, or a re-review that doesn't account for the last round's
+      // blockers, is incomplete, records no round and stops without a repair.
       const settled =
         result.review && e.kind === "review"
           ? settleVerdict(
@@ -320,10 +319,11 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
                 ? store.require("deliveries", e.deliveryId).rounds
                 : [],
             )
-          : result.review;
+          : undefined;
       const incomplete =
         settled && "incomplete" in settled ? settled.incomplete : undefined;
-      if (settled && !("incomplete" in settled)) result.review = settled;
+      const verdict =
+        settled && !("incomplete" in settled) ? settled : undefined;
       // The base a review judged: a main merge's is the main it integrated.
       const delivery = e.deliveryId
         ? store.get("deliveries", e.deliveryId)
@@ -421,17 +421,17 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
           ? deps.artifacts.systemArtifact(s, "review", {
               kind: "review",
               name: "Independent review",
-              // The verdict the host accepted: an incomplete re-review is
+              // The verdict the host accepted: an incomplete one is
               // kept for the owner but never reads back as passing, so it
               // can't be reused (`reusableReview`).
               content: JSON.stringify(
                 incomplete
                   ? {
                       passed: false,
-                      findings: [`Incomplete re-review: ${incomplete}`],
+                      findings: [`Incomplete review: ${incomplete}`],
                       rejected: result.review,
                     }
-                  : (result.review ?? {
+                  : (verdict ?? {
                       passed: false,
                       findings: [
                         "Reviewer did not return a structured verdict",
@@ -453,7 +453,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         error: result.error,
         question: result.question,
         revision: result.revision,
-        review: incomplete ? undefined : result.review,
+        review: verdict,
         ...(incomplete && { incomplete }),
         ...(reviewArtifact && { artifactVersion: reviewArtifact.id }),
         baseRevision: judgedBase,

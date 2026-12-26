@@ -403,6 +403,7 @@ export const agy: HarnessAdapter = {
   },
   // agy reads AGENTS.md by itself.
   instructionsFile: false,
+  outputSchema: false,
   stream: {
     reply: "append",
     nativeId: (e) =>

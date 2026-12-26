@@ -746,10 +746,7 @@ export interface ReviewFinding {
   introduced: boolean;
   /** Location, scenario, impact and the necessary fix. */
   text: string;
-  /** New in code earlier rounds reviewed and the repair didn't touch. */
-  late?: boolean;
-  /** A late item's evidence: a check run that failed, or exact steps not run here. */
-  reproduction?: "failed" | "steps";
+  /** What shows it: a check that failed, or exact steps. */
   evidence?: string;
 }
 /** A re-review's account of an item that blocked in the round before. */
@@ -770,7 +767,10 @@ export interface ReviewRound {
   /** The base it judged against; a main merge's is the integrated main. */
   baseRevision?: string;
   artifactVersion?: string;
-  items: Pick<ReviewFinding, "id" | "severity" | "introduced" | "late">[];
+  /** `late` is only on rounds stored by an earlier protocol: an item that didn't block. */
+  items: (Pick<ReviewFinding, "id" | "severity" | "introduced"> & {
+    late?: boolean;
+  })[];
   prior?: Pick<PriorFinding, "id" | "status">[];
 }
 export interface ReviewVerdict {
@@ -778,7 +778,7 @@ export interface ReviewVerdict {
   /** Blocking, actionable defects only. Empty for a passing review. */
   findings: string[];
   /** Everything the review rated; `findings` and `passed` are derived from them. */
-  items?: ReviewFinding[];
+  items: ReviewFinding[];
   /** A re-review's account of the last round's blockers. */
   prior?: PriorFinding[];
   notes?: string[];
@@ -841,7 +841,7 @@ export interface Delivery extends Entity {
   descriptionError?: string;
   /** Automatic repairs counted in the current owner request. */
   repairs: number;
-  /** The budget the request started under; an older one allows no automatic repairs. */
+  /** The automatic repairs the request allows, as stored when it started. */
   maxRepairs: number;
   prUrl?: string;
   prNumber?: number;

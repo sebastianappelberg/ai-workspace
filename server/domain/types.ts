@@ -8,10 +8,10 @@ import type {
   Message,
   Model,
   Origin,
-  ReviewVerdict,
   TokenUsage,
   TurnMode,
 } from "../../shared/types.ts";
+import type { settleVerdict } from "../../shared/review.ts";
 import type { PublicationUpdate } from "../delivery-machine.ts";
 import type { Completion } from "../protocol.ts";
 import type { entity } from "../store.ts";
@@ -107,7 +107,8 @@ export interface CompleteResult {
   resetAt?: string;
   revision?: string;
   differs?: boolean;
-  review?: ReviewVerdict;
+  /** As the worker sent it, before `settleVerdict`; items may be missing. */
+  review?: Parameters<typeof settleVerdict>[0];
   question?: boolean;
   mainRevision?: string;
   conflictPaths?: string[];

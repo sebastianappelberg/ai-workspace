@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { entity } from "../server/store.ts";
 import { createApp } from "../server/app.ts";
-import { config } from "./fixtures.ts";
+import { config, rated } from "./fixtures.ts";
 import { setup, owner } from "./workspace-fixture.ts";
 
 test("follow-ups report back once, share one turn, can't chain, and stop when the workspace session is interrupted", async (testContext) => {
@@ -598,7 +598,7 @@ test("Workspace review/fix propagates approval provenance through repairs, while
     status: "succeeded",
     output: "Repair needed",
     revision: "a".repeat(40),
-    review: { passed: false, findings: ["Repair this"] },
+    ...rated({ L1: "Repair this" }),
   });
   const repair = claimed(target.id);
   assert.equal(repair.job.execution.kind, "repair");

@@ -785,13 +785,8 @@ export class Runtime {
   async refreshPreview(id: string, force = false) {
     return refreshPreview(this.host, this.previewChecks, id, force);
   }
-  async reviewSnapshot(
-    id: string,
-    directory: string,
-    rev: string,
-    earlier: readonly string[] = [],
-  ) {
-    return reviewSnapshot(this.host, id, directory, rev, earlier);
+  async reviewSnapshot(id: string, directory: string, rev: string) {
+    return reviewSnapshot(this.host, id, directory, rev);
   }
   /** Container suffixes, the engine first: it lives in the runtime's network. */
   containers(definition: EnvironmentDefinition) {

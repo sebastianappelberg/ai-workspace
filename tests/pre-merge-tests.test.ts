@@ -25,12 +25,12 @@ import {
   type Job,
   type Project,
 } from "../shared/types.ts";
-import { closeAfterTest, configured, model } from "./fixtures.ts";
+import { closeAfterTest, configured, model, rated } from "./fixtures.ts";
 import { fakeDocker, fixtureSession } from "./runtime-fixture.ts";
 
 const owner = "owner";
 const rev = (c: string) => c.repeat(40);
-const passing = { review: { passed: true, findings: [] } };
+const passing = { review: { passed: true, findings: [], items: [] } };
 const failure = "Pre-merge tests failed: slow\nExit code: 1\nnot ok 3";
 
 function setup(
@@ -115,7 +115,7 @@ test("a merge runs the pre-merge tests after its review and publishes only once 
   // A failing review runs nothing: its findings are repaired first.
   const g = setup(t);
   g.domain.requestDelivery(g.id, owner);
-  g.step("review", { review: { passed: false, findings: ["a.ts:1: bug"] } });
+  g.step("review", rated({ L1: "a.ts:1: bug" }));
   assert.equal(g.domain.claim()!.execution.kind, "repair");
 });
 

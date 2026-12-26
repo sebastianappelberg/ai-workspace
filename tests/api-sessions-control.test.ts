@@ -284,6 +284,7 @@ test("release continues queued work without a separate resume, and PR summary up
     review: {
       passed: true,
       findings: [],
+      items: [],
       summary: "Add a filter excluding hybrids",
       validation: ["Targeted test passed"],
     },

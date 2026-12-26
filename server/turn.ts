@@ -303,11 +303,9 @@ async function prepareTurnContext(o: {
   ctx: string;
   lease: string;
   environmentError?: string;
-  fullBar: boolean;
   hasSavedProvider: boolean;
 }) {
-  const { deps, job, resumable, turn, ctx, lease, environmentError, fullBar } =
-    o;
+  const { deps, job, resumable, turn, ctx, lease, environmentError } = o;
   const { runtime, app } = deps;
   const e = job.execution,
     id = job.session.id;
@@ -355,7 +353,7 @@ async function prepareTurnContext(o: {
     });
     const native = continuation?.nativeId;
     prompt =
-      promptFor(resumable, fullBar) +
+      promptFor(resumable) +
       (native && e.attempt > 1
         ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
         : "");
@@ -785,25 +783,11 @@ async function runTurn(
     mkdirSync(ctx, { recursive: true, mode: 0o755 });
     const checkout =
       e.kind === "review"
-        ? await runtime.reviewSnapshot(
-            id,
-            runDir,
-            checkpoint.revision,
-            // A re-reviewer diffs against the revisions earlier rounds judged.
-            job.delivery?.rounds?.map((r) => r.revision),
-          )
+        ? await runtime.reviewSnapshot(id, runDir, checkpoint.revision)
         : {
             repo: runtime.repo(id),
             git: resolve(runtime.directory(id), "git"),
           };
-    // Without the last round's revision, nothing can be judged late. A
-    // saved review keeps the bar it was asked for, whatever this attempt
-    // could fetch.
-    const fullBar = reviewBar(
-      turn.state,
-      !!parsed,
-      "compared" in checkout ? checkout.compared : undefined,
-    );
     const preparedContext = await prepareTurnContext({
       deps,
       job,
@@ -812,7 +796,6 @@ async function runTurn(
       ctx,
       lease,
       environmentError,
-      fullBar,
       hasSavedProvider: !!parsed,
     });
     context = preparedContext.context;
@@ -823,7 +806,7 @@ async function runTurn(
       job: resumable,
       home,
       context: ctx,
-      checkout: { repo: checkout.repo, git: checkout.git },
+      checkout,
       definition: state.definition,
       capability: run.capability,
       toolsUrl: deps.toolsUrl,
@@ -907,13 +890,7 @@ async function runTurn(
       ({ code, parsed } = first);
       usage = first.usage;
       if (first.code === 0 && !halted() && !parsed.failed && !parsed.limited)
-        await saveProvider(
-          turn,
-          e.harness,
-          checkpoint.revision,
-          parsed,
-          fullBar,
-        );
+        await saveProvider(turn, e.harness, checkpoint.revision, parsed);
     }
     let result = await checkAndFix(deps, active, {
       parsed,
@@ -956,16 +933,8 @@ async function runTurn(
       await flush().catch(() => {});
       return;
     }
-    const review = result.completion.review;
     const completion: Completion = {
       ...result.completion,
-      ...(fullBar &&
-        review?.items && {
-          review: {
-            ...review,
-            items: review.items.map(({ late: _, ...f }) => f),
-          },
-        }),
       output: redact(parsed.output).slice(-200_000),
       sessionId: parsed.nativeId,
       actualModel: parsed.actualModel,
@@ -1122,19 +1091,6 @@ export function replayedResult(saved: Completion): Completion {
 }
 
 /**
- * Whether a review is judged at the full bar, with nothing late: when its
- * checkout lacks the last round's revision. A recovered review keeps the
- * bar its saved answer was asked for, whatever this attempt could fetch.
- */
-export function reviewBar(
-  state: TurnState,
-  reused: boolean,
-  compared: boolean | undefined,
-) {
-  return reused ? !!state.provider?.fullBar : compared === false;
-}
-
-/**
  * Whether a reply asks the owner something: a question in its closing
  * paragraph or list, or the block before it, since a closing line ("Or say
  * use defaults") may follow the questions and a question may run on with an
@@ -1170,7 +1126,6 @@ function saveProvider(
   harness: Provider,
   revision: string,
   parsed: ProviderResult,
-  fullBar = false,
 ) {
   return turn.save({
     ...(parsed.nativeId && { native: { harness, id: parsed.nativeId } }),
@@ -1178,7 +1133,6 @@ function saveProvider(
       harness,
       revision,
       output: redact(parsed.output).slice(-200_000),
-      ...(fullBar && { fullBar: true as const }),
       ...(parsed.nativeId && { nativeId: parsed.nativeId }),
       ...(parsed.actualModel && { actualModel: parsed.actualModel }),
     },

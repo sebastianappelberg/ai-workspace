@@ -704,6 +704,7 @@ test("preview rebuild refreshes the already open iframe and PR descriptions are 
       review: {
         passed: true,
         findings: [],
+        items: [],
         summary: "Add an online event filter excluding hybrids.",
         validation: ["Targeted filter checks passed"],
       },

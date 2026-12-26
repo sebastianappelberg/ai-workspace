@@ -397,6 +397,7 @@ export const codex: HarnessAdapter = {
       : []),
     "-c",
     "features.multi_agent=false",
+    ...(run.outputSchema ? ["--output-schema", run.outputSchema.file] : []),
     prompt,
   ],
   async verify(probe, argv) {
@@ -461,6 +462,7 @@ export const codex: HarnessAdapter = {
     },
   },
   instructionsFile: false,
+  outputSchema: true,
   stream: {
     reply: "replace",
     nativeId: (e) => e.thread_id,

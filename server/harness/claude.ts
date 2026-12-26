@@ -452,6 +452,7 @@ export const claude: HarnessAdapter = {
     "--disallowedTools",
     "Agent,Task",
     ...instructionFlags(run.instructionsFile),
+    ...(run.outputSchema ? ["--json-schema", run.outputSchema.json] : []),
     ...(run.sessionId ? ["--resume", run.sessionId] : []),
     "--",
     prompt,
@@ -520,6 +521,7 @@ export const claude: HarnessAdapter = {
     prompt: (_text, url) => ({ url, needsCode: true }),
   },
   instructionsFile: true,
+  outputSchema: true,
   stream: {
     reply: "append",
     nativeId: (e) => e.session_id,

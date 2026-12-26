@@ -19,14 +19,13 @@ import {
   materializeAttachments,
   releaseJobPayloads,
   replayedResult,
-  reviewBar,
   savedResult,
   savedProviderRun,
   turnFollow,
   turnMain,
   asksOwner,
 } from "../server/turn.ts";
-import type { TurnState } from "../server/protocol.ts";
+import { turnStateSchema, type TurnState } from "../server/protocol.ts";
 import type { Job } from "../shared/types.ts";
 import { findingLine } from "../shared/review.ts";
 import { reviewVerdict } from "../server/providers.ts";
@@ -279,22 +278,29 @@ test("a finished model run is reused only by the same provider, and for reviews 
   );
 });
 
-test("a recovered review keeps the bar its saved answer was asked for", () => {
-  const provider = {
-    harness: "claude" as const,
-    revision: "a".repeat(40),
-    output: "{}",
-  };
-  // A fresh run follows what its checkout could fetch.
-  assert.equal(reviewBar({}, false, false), true);
-  assert.equal(reviewBar({}, false, true), false);
-  assert.equal(reviewBar({}, false, undefined), false);
-  // A saved answer keeps its own bar, whatever this attempt fetched.
-  assert.equal(
-    reviewBar({ provider: { ...provider, fullBar: true } }, true, true),
-    true,
-  );
-  assert.equal(reviewBar({ provider }, true, false), false);
+test("a turn state saved under an earlier review protocol still loads, and never replays as a pass it wasn't", () => {
+  const item = { id: "F1", severity: "P1", introduced: true, text: "x" };
+  const state = turnStateSchema.parse({
+    provider: {
+      harness: "claude",
+      revision: "a".repeat(40),
+      output: "{}",
+      fullBar: true,
+    },
+    result: {
+      status: "succeeded",
+      output: "{}",
+      review: {
+        passed: true,
+        findings: [],
+        items: [{ ...item, late: true, reproduction: "steps" }],
+      },
+    },
+  });
+  assert.equal(state.provider!.output, "{}");
+  const replayed = replayedResult(state.result!).review!;
+  assert.equal(replayed.passed, false);
+  assert.deepEqual(replayed.items, [item]);
 });
 
 test("a saved review result is stored redacted, like the completed one", () => {
@@ -318,7 +324,6 @@ test("a saved review result is stored redacted, like the completed one", () => {
             severity: "P1",
             introduced: true,
             text: "x",
-            reproduction: "failed",
             evidence: "password=hunter2 then npm test failed",
           },
         ],

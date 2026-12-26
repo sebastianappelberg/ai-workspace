@@ -29,7 +29,7 @@ import { Store, entity } from "../server/store.ts";
 import { defaultDefinition, type Artifact, type Job } from "../shared/types.ts";
 import type { DeliveryTarget } from "../server/protocol.ts";
 import type { Squash } from "../server/main-delivery.ts";
-import { configured, model } from "./fixtures.ts";
+import { configured, model, rated } from "./fixtures.ts";
 
 // The fixture session's repository, with the token Git sees.
 /** A verdict saved when a pre-existing P0 still blocked delivery. */
@@ -418,7 +418,7 @@ test("review reuse follows code contents, needs the main it judged, and rejects 
       executionId: "review-execution",
       kind: "review",
       name: "Independent review",
-      content: JSON.stringify({ passed: true, findings: [] }),
+      content: JSON.stringify({ passed: true, findings: [], items: [] }),
       mime: "application/json",
       revision: before.revision,
       baseRevision: main,
@@ -487,7 +487,7 @@ test("a review of an older main is never reused once main moved, even for the sa
         executionId: "review-execution",
         kind: "review",
         name: "Independent review",
-        content: JSON.stringify({ passed: true, findings: [] }),
+        content: JSON.stringify({ passed: true, findings: [], items: [] }),
         mime: "application/json",
         revision: reviewed.revision,
         baseRevision: main,
@@ -993,9 +993,7 @@ test("merge requests are explicit, scoped, idempotent and respect writer and rea
     const review = f.domain.claim()!;
     assert.equal(review.execution.kind, "review");
     assert.equal(review.execution.editable, false);
-    f.finish(review, {
-      review: { passed: false, findings: ["Fix a regression"] },
-    });
+    f.finish(review, rated({ L1: "Fix a regression" }));
     const repair = f.domain.claim()!;
     assert.equal(repair.execution.kind, "repair");
     f.finish(repair, { revision: "b".repeat(40) });
@@ -1101,7 +1099,12 @@ test("a reusable independent review completes integration without another model 
   try {
     f.domain.requestReviewFix(f.session.id, "owner", "review");
     f.finish(f.domain.claim()!, {
-      review: { passed: true, findings: [], validation: ["Tests passed"] },
+      review: {
+        passed: true,
+        findings: [],
+        items: [],
+        validation: ["Tests passed"],
+      },
     });
     const artifact = f.store
       .recent("artifacts", f.session.id, 100)
@@ -1142,9 +1145,7 @@ function mergeUntilRepair(f: ReturnType<typeof domainFixture>) {
     mainRevision: "c".repeat(40),
     conflictPaths: [],
   });
-  f.finish(f.domain.claim()!, {
-    review: { passed: false, findings: ["Fix a regression"] },
-  });
+  f.finish(f.domain.claim()!, rated({ L1: "Fix a regression" }));
   const repair = f.domain.claim()!;
   assert.equal(repair.execution.kind, "repair");
   assert.equal(f.store.require("deliveries", d.id).status, "repairing");
@@ -1443,12 +1444,12 @@ test("resume restarts a retried delivery's current step, never the step its retr
 });
 
 test("an incomplete re-review is never reused, so the automatic retry reviews again instead of publishing", async () => {
-  const { reviewVerdict } = await import("../server/providers.ts");
+  const { storedReview } = await import("../server/providers.ts");
   const f = domainFixture();
   try {
     const { d, repair } = mergeUntilRepair(f);
     f.finish(repair, { revision: "b".repeat(40) });
-    // The open blocker comes back as late and passing, without an account.
+    // The open blocker comes back as passing, without an account.
     f.finish(f.domain.claim()!, {
       revision: "b".repeat(40),
       review: {
@@ -1459,7 +1460,6 @@ test("an incomplete re-review is never reused, so the automatic retry reviews ag
             id: "L1",
             severity: "P1",
             introduced: true,
-            late: true,
             text: "Fix a regression",
           },
         ],
@@ -1469,7 +1469,7 @@ test("an incomplete re-review is never reused, so the automatic retry reviews ag
       .recent("artifacts", f.session.id, 100)
       .filter((a) => a.kind === "review")
       .at(-1)!;
-    assert.equal(reviewVerdict(artifact.content)?.passed, false);
+    assert.equal(storedReview(artifact.content), undefined);
     assert.equal(f.store.require("deliveries", d.id).rounds!.length, 1);
     // A merge's review records the main it judged, as its round does.
     const judged = f.store.require("deliveries", d.id).mainRevision;
@@ -1571,23 +1571,19 @@ test("a main merge reusing a closed draft's passing review keeps that draft's fo
   }
 });
 
-test("a pass stored before today's id rules is still reused for unchanged code", () => {
+test("a pass stored before today's rules is reviewed again, never reused", () => {
   const f = domainFixture();
   try {
     f.domain.requestReviewFix(f.session.id, "owner", "review");
-    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.finish(f.domain.claim()!, {
+      review: { passed: true, findings: [], items: [] },
+    });
     const artifact = f.store
       .recent("artifacts", f.session.id, 100)
       .find((a) => a.kind === "review")!;
     f.store.put("artifacts", {
       ...artifact,
-      content: JSON.stringify({
-        passed: true,
-        findings: [],
-        items: [{ id: "1", severity: "P3", introduced: true, text: "nit" }],
-        summary: "Older review",
-        validation: ["Tests passed"],
-      }),
+      content: JSON.stringify({ passed: true, findings: [] }),
     });
     const d = f.domain.requestMerge(f.session.id, "owner", "merge");
     f.finish(f.domain.claim()!, {
@@ -1595,11 +1591,8 @@ test("a pass stored before today's id rules is still reused for unchanged code",
       conflictPaths: [],
       reusedReviewId: artifact.id,
     });
-    const ready = f.store.require("deliveries", d.id);
-    assert.equal(ready.status, "ready");
-    assert.equal(ready.reviewReused, true);
-    assert.equal(ready.summary, "Older review");
-    assert.deepEqual(ready.validation, ["Tests passed"]);
+    assert.equal(f.store.require("deliveries", d.id).status, "reviewing");
+    assert.equal(f.domain.claim()!.execution.kind, "review");
   } finally {
     f.store.close();
   }
@@ -1609,7 +1602,9 @@ test("reuse needs a review stored as passing, and never passes a delivery with r
   const f = domainFixture();
   try {
     f.domain.requestReviewFix(f.session.id, "owner", "review");
-    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.finish(f.domain.claim()!, {
+      review: { passed: true, findings: [], items: [] },
+    });
     const artifact = f.store
       .recent("artifacts", f.session.id, 100)
       .find((a) => a.kind === "review")!;
@@ -1637,11 +1632,9 @@ test("reuse needs a review stored as passing, and never passes a delivery with r
     // has rounds: a blocking review, then a re-review that never accounts.
     f.store.put("artifacts", {
       ...artifact,
-      content: JSON.stringify({ passed: true, findings: [] }),
+      content: JSON.stringify({ passed: true, findings: [], items: [] }),
     });
-    f.finish(f.domain.claim()!, {
-      review: { passed: false, findings: ["Fix a regression"] },
-    });
+    f.finish(f.domain.claim()!, rated({ L1: "Fix a regression" }));
     f.finish(f.domain.claim()!, { revision: "b".repeat(40) });
     f.finish(f.domain.claim()!, {
       revision: "b".repeat(40),

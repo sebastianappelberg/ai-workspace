@@ -2,7 +2,7 @@ import { test, expect } from "./fixtures.ts";
 import { LAUNCHER } from "./workbench-helpers.ts";
 
 /** A re-review's rated verdict, accounting for the open ids (rated again: not fixed). */
-const rated = (findings: Record<string, string>, open: string[]) => ({
+const rated = (findings: Record<string, string>, open: string[] = []) => ({
   passed: !Object.keys(findings).length,
   findings: [],
   items: Object.entries(findings).map(([id, text]) => ({
@@ -76,10 +76,9 @@ test("a merge whose repair lost its worker lease shows why Merge to main is unav
     const bar = page.locator(".delivery-bar");
     await expect(bar).toContainText("integrating");
     expect((await step({ conflictPaths: [] })).kind).toBe("integration");
-    expect(
-      (await step({ review: { passed: false, findings: ["Fix regression"] } }))
-        .kind,
-    ).toBe("review");
+    expect((await step({ review: rated({ L1: "Fix regression" }) })).kind).toBe(
+      "review",
+    );
     await expect(bar).toContainText("repairing");
     expect(
       (
@@ -183,15 +182,13 @@ test("Retry merge repairs the findings the last review left open, after the auto
     expect(response.ok()).toBe(true);
     return (await response.json()).kind;
   };
-  const failing = {
-    passed: false,
-    findings: ["app.ts:1: wrong filter", "app.test.ts: missing case"],
+  const findings = {
+    L1: "app.ts:1: wrong filter",
+    L2: "app.test.ts: missing case",
   };
+  const failing = rated(findings);
   // Each re-review rates both open findings again.
-  const again = rated({ L1: failing.findings[0], L2: failing.findings[1] }, [
-    "L1",
-    "L2",
-  ]);
+  const again = rated(findings, ["L1", "L2"]);
   await step();
   await page.goto("/");
   await page
@@ -310,9 +307,10 @@ test("a stopped merge shows above the message box, on a phone and in the overvie
     });
     expect(response.ok()).toBe(true);
   };
-  const failing = { passed: false, findings: ["app.ts:1: wrong filter"] };
+  const findings = { L1: "app.ts:1: wrong filter" };
+  const failing = rated(findings);
   // Each re-review rates the open finding again.
-  const again = rated({ L1: failing.findings[0] }, ["L1"]);
+  const again = rated(findings, ["L1"]);
   await step();
   await page.goto("/");
   await page
@@ -443,7 +441,7 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
     // The standalone review judges the main the integration then reports
     // (c…), so the merge can validly reuse it.
     await step({
-      review: { passed: true, findings: [] },
+      review: { passed: true, findings: [], items: [] },
       baseRevision: "c".repeat(40),
     });
     const view = await (
@@ -492,7 +490,7 @@ test("Merge to main reuses a passing review, pauses for conflict decisions, and 
         (
           await step({
             revision: "b".repeat(40),
-            review: { passed: false, findings: ["Fix regression"] },
+            review: rated({ L1: "Fix regression" }),
           })
         ).kind,
       ).toBe("review");
@@ -956,16 +954,14 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   await expect(reviewFix).toBeDisabled();
   await page.keyboard.press("Escape");
   const initial = await step({
-    passed: false,
-    findings: ["app.ts:10: broken filter"],
+    ...rated({ L1: "app.ts:10: broken filter" }),
     notes: ["Validation passed"],
   });
   expect(initial.kind).toBe("review");
   expect(initial.editable).toBe(false);
   expect((await step()).kind).toBe("repair");
   await step({
-    passed: false,
-    findings: ["app.ts:10: remaining defect"],
+    ...rated({ L1: "app.ts:10: remaining defect" }),
     notes: ["One optional improvement"],
   });
   await page.getByRole("tab", { name: "Changes", exact: true }).click();
@@ -1039,7 +1035,12 @@ test("on-demand review and fix allows one repair, separates notes, and can be re
   });
   await expect(retry).toBeEnabled();
   await retry.click();
-  await step({ passed: true, findings: [], notes: ["No blocking findings"] });
+  await step({
+    passed: true,
+    findings: [],
+    items: [],
+    notes: ["No blocking findings"],
+  });
   await expect(
     page.locator(".delivery-bar").getByText("ready", { exact: true }),
   ).toBeVisible();

@@ -9,7 +9,6 @@ import {
   blocks,
   findingLine,
   priorStatuses,
-  reproductions,
   reviewId,
   reviewLimits,
   severities,
@@ -313,6 +312,8 @@ const strings = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === "string");
 const nonEmpty = (v: unknown): v is string =>
   typeof v === "string" && !!v.trim();
+const bounded = <T>(v: unknown, is: (x: unknown) => x is T): v is T[] =>
+  Array.isArray(v) && v.length <= reviewLimits.items && v.every(is);
 // Ids are stored and published, so they are identifiers, never free text.
 const isId = (v: unknown) => typeof v === "string" && reviewId.test(v.trim());
 const isFinding = (raw: unknown): raw is ReviewFinding => {
@@ -323,9 +324,6 @@ const isFinding = (raw: unknown): raw is ReviewFinding => {
     (severities as readonly unknown[]).includes(f.severity) &&
     typeof f.introduced === "boolean" &&
     nonEmpty(f.text) &&
-    (f.late == null || typeof f.late === "boolean") &&
-    (f.reproduction == null ||
-      (reproductions as readonly unknown[]).includes(f.reproduction)) &&
     (f.evidence == null || typeof f.evidence === "string")
   );
 };
@@ -338,37 +336,64 @@ const isPrior = (raw: unknown): raw is PriorFinding => {
     (p.why == null || typeof p.why === "string")
   );
 };
-/** Whether a stored review recorded a pass when saved, not re-derived today. */
-export function storedPass(content: string) {
-  try {
-    const v = JSON.parse(content);
-    return (
-      v?.passed === true && Array.isArray(v.findings) && !v.findings.length
-    );
-  } catch {
-    return false;
-  }
-}
 /**
- * A stored passing review as reuse reads it: the verdict as stored, or, for
- * one saved before today's rules (an older id, say), its pass and metadata
- * only. A review stored as failing is never reused.
+ * A stored review as reuse reads it: its verdict, only when it was recorded as
+ * passing and its rated items still pass under today's rules. Anything else
+ * (a stored failure, a review saved before ratings, unreadable content) isn't
+ * reused, so the code is reviewed again.
  */
 export function storedReview(content: string): ReviewVerdict | undefined {
-  if (!storedPass(content)) return;
+  try {
+    const { passed, findings } = JSON.parse(content);
+    if (passed !== true || !Array.isArray(findings) || findings.length) return;
+  } catch {
+    return;
+  }
   const verdict = reviewVerdict(content);
-  if (verdict) return verdict;
-  const { notes, summary, validation } = JSON.parse(content);
-  return reviewVerdict(
-    JSON.stringify({
-      passed: true,
-      findings: [],
-      ...(strings(notes) && { notes }),
-      ...(nonEmpty(summary) && { summary }),
-      ...(strings(validation) && { validation }),
-    }),
-  );
+  return verdict?.passed ? verdict : undefined;
 }
+const nullable = (type: string) => ({ type: [type, "null"] });
+const object = (properties: Record<string, object>) => ({
+  type: "object",
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+});
+const list = (items: object, maxItems = reviewLimits.items) => ({
+  type: "array",
+  items,
+  maxItems,
+});
+/**
+ * The verdict `reviewVerdict` reads, as the JSON Schema harnesses that can
+ * enforce one are given. Codex enforces it strictly, which needs every
+ * property required, so an optional one is null.
+ */
+export const reviewOutputSchema = object({
+  items: list(
+    object({
+      id: { type: "string", pattern: reviewId.source },
+      severity: { type: "string", enum: severities },
+      introduced: { type: "boolean" },
+      text: { type: "string" },
+      evidence: nullable("string"),
+    }),
+  ),
+  prior: {
+    ...nullable("array"),
+    description: "Null unless this is a re-review with listed ids.",
+    items: object({
+      id: { type: "string", pattern: reviewId.source },
+      status: { type: "string", enum: priorStatuses },
+      why: nullable("string"),
+    }),
+    maxItems: reviewLimits.items,
+  },
+  notes: list({ type: "string" }),
+  summary: { type: "string" },
+  // The worker protocol takes at most 30.
+  validation: list({ type: "string" }, 30),
+});
 /**
  * The JSON a review ends with: the whole output, or, when a reviewer wrote
  * prose before it (Antigravity joins every reply of a run), a verdict on lines
@@ -425,85 +450,47 @@ function verdictJson(output: string): unknown {
 }
 /**
  * A reviewer's JSON verdict, or undefined when it is missing or malformed.
- * With rated `items`, `passed` and `findings` are derived from the review bar,
- * so the verdict can't contradict itself; parsing a derived verdict again
- * gives the same verdict. Without items, the legacy shape must agree with
- * itself: passed exactly when there are no findings.
+ * `passed` and `findings` are derived from its rated `items` by the review
+ * bar, so the verdict can't contradict itself; parsing a derived verdict again
+ * gives the same verdict. An optional field may be null.
  */
 export function reviewVerdict(output: string): ReviewVerdict | undefined {
   const v = asRecord(verdictJson(output));
-  if (!v) return;
-  const notes =
-    v.notes === undefined ? undefined : strings(v.notes) ? v.notes : null;
-  const summary =
-    v.summary === undefined
-      ? undefined
-      : nonEmpty(v.summary)
-        ? v.summary
-        : null;
-  const validation =
-    v.validation === undefined
-      ? undefined
-      : strings(v.validation)
-        ? v.validation
-        : null;
-  if (notes === null || summary === null || validation === null) return;
-  const rest: {
-    notes?: string[];
-    summary?: string;
-    validation?: string[];
-    prior?: PriorFinding[];
-  } = {
-    ...(notes !== undefined && { notes }),
-    ...(summary !== undefined && { summary }),
-    ...(validation !== undefined && { validation }),
-  };
   if (
-    v.prior != null &&
-    (!Array.isArray(v.prior) ||
-      v.prior.length > reviewLimits.items ||
-      !v.prior.every(isPrior))
+    !v ||
+    !bounded(v.items, isFinding) ||
+    !(v.prior == null || bounded(v.prior, isPrior)) ||
+    !(v.notes == null || strings(v.notes)) ||
+    !(v.summary == null || typeof v.summary === "string") ||
+    !(v.validation == null || strings(v.validation))
   )
     return;
+  const items = v.items.map((f): ReviewFinding => ({
+    id: f.id.trim(),
+    severity: f.severity,
+    introduced: f.introduced,
+    text: clip(f.text.trim(), reviewLimits.text),
+    ...(f.evidence?.trim() && {
+      evidence: clip(f.evidence.trim(), reviewLimits.evidence),
+    }),
+  }));
   // A re-review's account of the round before; blocking is judged against
   // it when the review is recorded (`settleVerdict`).
-  const prior: PriorFinding[] | undefined = Array.isArray(v.prior)
-    ? v.prior.map((p) => ({
-        id: p.id.trim(),
-        status: p.status,
-        ...(p.why?.trim() && {
-          why: clip(p.why.trim(), reviewLimits.evidence),
-        }),
-      }))
-    : undefined;
-  if (prior) rest.prior = prior;
-  if (v.items !== undefined) {
-    if (
-      !Array.isArray(v.items) ||
-      v.items.length > reviewLimits.items ||
-      !v.items.every(isFinding)
-    )
-      return;
-    const items: ReviewFinding[] = v.items.map((f) => ({
-      id: f.id.trim(),
-      severity: f.severity,
-      introduced: f.introduced,
-      text: clip(f.text.trim(), reviewLimits.text),
-      ...(f.late && { late: true }),
-      ...(f.reproduction && { reproduction: f.reproduction }),
-      ...(f.evidence?.trim() && {
-        evidence: clip(f.evidence.trim(), reviewLimits.evidence),
-      }),
-    }));
-    const findings = items.filter(blocks).map(findingLine);
-    return { passed: !findings.length, findings, items, ...rest };
-  }
-  if (
-    typeof v.passed === "boolean" &&
-    Array.isArray(v.findings) &&
-    v.findings.every(nonEmpty) &&
-    v.passed === (v.findings.length === 0)
-  )
-    return { passed: v.passed, findings: v.findings, ...rest };
-  return;
+  const prior = v.prior?.map((p): PriorFinding => ({
+    id: p.id.trim(),
+    status: p.status,
+    ...(p.why?.trim() && {
+      why: clip(p.why.trim(), reviewLimits.evidence),
+    }),
+  }));
+  const findings = items.filter(blocks).map(findingLine);
+  return {
+    passed: !findings.length,
+    findings,
+    items,
+    ...(v.notes && { notes: v.notes }),
+    ...(v.summary?.trim() && { summary: v.summary }),
+    ...(v.validation && { validation: v.validation }),
+    ...(prior && { prior }),
+  };
 }

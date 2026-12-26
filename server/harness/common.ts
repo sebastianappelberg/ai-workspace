@@ -48,6 +48,8 @@ export interface RunSpec {
   effort?: string;
   sessionId?: string;
   instructionsFile?: string;
+  /** The JSON Schema the reply must match, for `outputSchema` harnesses. */
+  outputSchema?: { json: string; file: string };
 }
 
 export interface ActivityEntry {
@@ -142,6 +144,8 @@ export interface HarnessAdapter {
   };
   /** Repository instructions are supplied in a context file. */
   instructionsFile: boolean;
+  /** Whether it can hold a run's reply to a JSON Schema (`RunSpec.outputSchema`). */
+  outputSchema: boolean;
   stream: {
     /** Each streamed reply replaces the last, or adds to it. */
     reply: "replace" | "append";
@@ -349,4 +353,5 @@ export const probeRun: RunSpec = {
   model: "probe",
   effort: "high",
   instructionsFile: "/tmp/repository-instructions.md",
+  outputSchema: { json: '{"type":"object"}', file: "/tmp/schema.json" },
 };

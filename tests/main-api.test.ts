@@ -134,7 +134,7 @@ test("main merge APIs require an explicit owner request and an exact reviewed re
     );
     const review = f.domain.claim()!;
     assert.equal(review.execution.kind, "review");
-    f.finish(review, { review: { passed: true, findings: [] } });
+    f.finish(review, { review: { passed: true, findings: [], items: [] } });
     assert.equal(
       f.store.require("deliveries", delivery.id).reviewReused,
       false,
@@ -264,7 +264,9 @@ test("a trusted main movement report releases publication and queues fresh integ
       mainRevision: "c".repeat(40),
       conflictPaths: [],
     });
-    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.finish(f.domain.claim()!, {
+      review: { passed: true, findings: [], items: [] },
+    });
     const path = `/api/worker/deliveries/${d.id}`;
     const { leaseToken } = await (
       await f.request(path + "/claim", {}, true)
@@ -333,7 +335,9 @@ test("merging code already on main replies without queuing integration until it 
       mainRevision: "c".repeat(40),
       conflictPaths: [],
     });
-    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.finish(f.domain.claim()!, {
+      review: { passed: true, findings: [], items: [] },
+    });
     f.store.put("deliveries", {
       ...f.store.require("deliveries", d.id),
       status: "merged",
@@ -455,7 +459,9 @@ test("a failed integration on a master repository leaves turns runnable, and the
       "master",
     );
     f.finish(integration, { mainRevision: "c".repeat(40), conflictPaths: [] });
-    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.finish(f.domain.claim()!, {
+      review: { passed: true, findings: [], items: [] },
+    });
     f.store.put("deliveries", {
       ...f.store.require("deliveries", d.id),
       status: "merged",
@@ -556,7 +562,7 @@ test("retrying a merge with open findings integrates, repairs them, and only the
     });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
-    f.finish(f.domain.claim()!, { review: { passed: false, findings: first } });
+    f.finish(f.domain.claim()!, rated({ L1: first[0], L2: first[1] }));
     const repair = f.domain.claim()!;
     assert.equal(repair.execution.kind, "repair");
     f.finish(repair);
@@ -715,7 +721,7 @@ test("a retry repairs open findings after a conflicted integration the owner's r
     });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
-    f.finish(f.domain.claim()!, { review: { passed: false, findings: first } });
+    f.finish(f.domain.claim()!, rated({ L1: first[0] }));
     f.finish(f.domain.claim()!);
     f.finish(f.domain.claim()!, rated({ L1: first[0] }, ["L1"]));
     f.domain.retryDeliveryReview(f.session.id, "local-owner", "retry");
@@ -758,9 +764,7 @@ test("a retry without open findings integrates and reviews as before, and handle
     });
     const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
     f.finish(f.domain.claim()!, clean);
-    f.finish(f.domain.claim()!, {
-      review: { passed: false, findings: ["code.ts:1: bug"] },
-    });
+    f.finish(f.domain.claim()!, rated({ L1: "code.ts:1: bug" }));
     f.finish(f.domain.claim()!);
     f.finish(f.domain.claim()!, rated({ L1: "code.ts:1: bug" }, ["L1"]));
     f.domain.retryDeliveryReview(f.session.id, "local-owner", "first");

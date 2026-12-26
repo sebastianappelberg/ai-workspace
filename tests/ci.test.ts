@@ -747,7 +747,7 @@ function draftTarget() {
     status: "succeeded",
     output: "Reviewed",
     revision: sha,
-    review: { passed: true, findings: [] },
+    review: { passed: true, findings: [], items: [] },
   });
   const delivery = store.put("deliveries", {
     ...store.require("deliveries", d.id),

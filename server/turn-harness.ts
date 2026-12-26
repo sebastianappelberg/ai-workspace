@@ -31,6 +31,7 @@ import {
   parseJsonLine,
   progressFromEvent,
   ProviderStream,
+  reviewOutputSchema,
   TailBuffer,
   type ActivityEntry,
   type ProviderResult,
@@ -225,6 +226,17 @@ export async function runHarness(
       resolve(o.context, "repository-instructions.md"),
       repositoryInstructions(o.checkout.repo),
     );
+  // A review's reply is held to the verdict's schema where the harness can;
+  // elsewhere, and if it still ends in prose, `reviewVerdict` reads the text.
+  const outputSchema =
+    e.kind === "review" && adapter.outputSchema
+      ? {
+          json: JSON.stringify(reviewOutputSchema),
+          file: "/context/review-schema.json",
+        }
+      : undefined;
+  if (outputSchema)
+    writeFileSync(resolve(o.context, "review-schema.json"), outputSchema.json);
   // The conversation's log size before the run separates it from earlier turns,
   // and for Codex is the baseline of the run's usage.
   const logBeforeSize = native ? harnessLogSize(o.home, e.harness, native) : 0;
@@ -301,6 +313,7 @@ export async function runHarness(
             ...(adapter.instructionsFile
               ? { instructionsFile: "/context/repository-instructions.md" }
               : {}),
+            ...(outputSchema && { outputSchema }),
           },
           prompt,
         ),

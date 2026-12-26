@@ -14,7 +14,7 @@ import { contextFor, promptFor } from "../server/turn-context.ts";
 import { freshStartLine } from "../shared/usage.ts";
 import { turn as workerTurn } from "./turn-fixture.ts";
 import type { Job, TokenUsage } from "../shared/types.ts";
-import { config, configured, model } from "./fixtures.ts";
+import { config, configured, model, rated } from "./fixtures.ts";
 
 const owner = "owner";
 const usage = (closing: number): TokenUsage => ({
@@ -117,7 +117,7 @@ function setup(workspace = false) {
       status: "succeeded",
       output: "Reviewed",
       revision: "a".repeat(40),
-      review: { passed: true, findings: [] },
+      review: { passed: true, findings: [], items: [] },
     });
     store.put("deliveries", {
       ...store.require("deliveries", d.id),
@@ -421,7 +421,7 @@ function failedReview(closing: number) {
     status: "succeeded",
     output: "Reviewed",
     revision: "a".repeat(40),
-    review: { passed: false, findings: ["file.ts:1: the bug"] },
+    ...rated({ L1: "file.ts:1: the bug" }),
   });
   const repair = f.domain.claim()!;
   assert.equal(repair.execution.kind, "repair");

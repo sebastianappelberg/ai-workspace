@@ -13,7 +13,9 @@ import {
   parseProvider,
   progressEvent,
   ProviderStream,
+  reviewOutputSchema,
   reviewVerdict,
+  storedReview,
   TailBuffer,
   UsageMeter,
 } from "../server/providers.ts";
@@ -21,6 +23,7 @@ import {
   claudeConversationReader,
   codexConversationReader,
   codexRolloutUsageReader,
+  harnesses,
 } from "../server/harness/index.ts";
 import {
   harnessLogSize,
@@ -1373,4 +1376,121 @@ test("streamConversationLog streams multi-MiB lines without Buffer.concat and pr
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("reviews are held to the verdict's schema by the harnesses that can", () => {
+  const outputSchema = {
+    json: JSON.stringify(reviewOutputSchema),
+    file: "/context/review-schema.json",
+  };
+  const args = (harness: "claude" | "codex" | "antigravity", schema = true) =>
+    harnessArgs(
+      {
+        harness,
+        model: "m",
+        sessionId: "native",
+        ...(schema && { outputSchema }),
+      },
+      "Review",
+    );
+  const claude = args("claude");
+  assert.equal(claude[claude.indexOf("--json-schema") + 1], outputSchema.json);
+  const codex = args("codex");
+  assert.equal(codex[codex.indexOf("--output-schema") + 1], outputSchema.file);
+  assert.deepEqual(args("antigravity"), args("antigravity", false));
+  for (const harness of ["claude", "codex"] as const)
+    assert.ok(!args(harness, false).some((a) => a.endsWith("-schema")));
+  assert.deepEqual(
+    Object.values(harnesses).map((h) => [h.id, h.outputSchema]),
+    [
+      ["codex", true],
+      ["claude", true],
+      ["antigravity", false],
+    ],
+  );
+});
+
+test("the verdict schema is strict, and what it allows parses", () => {
+  // Codex's strict mode needs every object closed with every key required.
+  const strict = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    const o = node as Record<string, unknown>;
+    if (o.type === "object") {
+      assert.equal(o.additionalProperties, false);
+      assert.deepEqual(o.required, Object.keys(o.properties as object));
+    }
+    Object.values(o).forEach(strict);
+  };
+  strict(reviewOutputSchema);
+  const verdict = {
+    items: [
+      {
+        id: "F1",
+        severity: "P1",
+        introduced: true,
+        text: "x.ts:1 bug",
+        evidence: null,
+      },
+    ],
+    prior: null,
+    notes: [],
+    summary: "",
+    validation: [],
+  };
+  assert.deepEqual(
+    Object.keys(verdict),
+    Object.keys(reviewOutputSchema.properties),
+  );
+  assert.deepEqual(reviewVerdict(JSON.stringify(verdict)), {
+    passed: false,
+    findings: ["F1 (P1): x.ts:1 bug"],
+    items: [{ id: "F1", severity: "P1", introduced: true, text: "x.ts:1 bug" }],
+    notes: [],
+    validation: [],
+  });
+  assert.deepEqual(
+    reviewVerdict(
+      JSON.stringify({
+        ...verdict,
+        prior: [{ id: "F1", status: "fixed", why: null }],
+        notes: null,
+        summary: null,
+        validation: null,
+      }),
+    )?.prior,
+    [{ id: "F1", status: "fixed" }],
+  );
+});
+
+test("Claude's validated output is the review's reply, and prose still falls back to text", () => {
+  const verdict = '{"items":[],"notes":[]}';
+  const run = (result: string) =>
+    parseProvider(
+      "claude",
+      log(text("Checking."), { type: "result", subtype: "success", result }),
+    ).output;
+  assert.equal(reviewVerdict(run(verdict))?.passed, true);
+  assert.equal(reviewVerdict(run(`Done.\n${verdict}`))?.passed, true);
+  assert.equal(reviewVerdict(run("Looks fine")), undefined);
+});
+
+test("only a rated review recorded as passing, and passing still, is reused", () => {
+  const p1 = { id: "F1", severity: "P1", introduced: true, text: "x.ts:1" };
+  const stored = (v: object) => storedReview(JSON.stringify(v));
+  const passing = { passed: true, findings: [] };
+  assert.equal(stored({ ...passing, items: [] })?.passed, true);
+  for (const v of [
+    // Saved before ratings, or before today's ids.
+    passing,
+    { ...passing, items: [{ ...p1, id: "1", severity: "P3" }] },
+    // A late P1 without a reproduction passed under the earlier protocol.
+    { ...passing, items: [{ ...p1, late: true }] },
+    // Recorded as failing, though today's bar would pass its items.
+    { passed: false, findings: ["F1 (P0): x"], items: [] },
+    { passed: true, items: [] },
+    [],
+  ])
+    assert.equal(stored(v), undefined, JSON.stringify(v));
+  for (const content of ["", "not json", "null"])
+    assert.equal(storedReview(content), undefined);
 });

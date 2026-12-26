@@ -23,7 +23,6 @@ import { quotaReportSchema } from "../shared/quotas.ts";
 import { proposalActions, proposalFormat } from "../shared/workspace.ts";
 import {
   priorStatuses,
-  reproductions,
   reviewId,
   reviewLimits,
   severities,
@@ -345,7 +344,8 @@ export type FollowReport = z.infer<typeof followReportSchema>;
 const reviewSchema = z.object({
   passed: z.boolean(),
   findings: z.array(z.string().min(1).max(5000)).max(100),
-  // Rated items the verdict was derived from, kept for the owner and later rounds.
+  // Rated items the verdict was derived from, kept for the owner and later
+  // rounds. Only a turn result saved before ratings lacks them (`settleVerdict`).
   items: z
     .array(
       z.object({
@@ -353,8 +353,6 @@ const reviewSchema = z.object({
         severity: z.enum(severities),
         introduced: z.boolean(),
         text: z.string().min(1).max(reviewLimits.text),
-        late: z.boolean().optional(),
-        reproduction: z.enum(reproductions).optional(),
         evidence: z.string().min(1).max(reviewLimits.evidence).optional(),
       }),
     )
@@ -492,8 +490,6 @@ export const turnStateSchema = z
         output: z.string().max(200_000),
         nativeId: z.string().max(200).optional(),
         actualModel: z.string().max(200).optional(),
-        /** A review run without the last round's revision: nothing in it is late. */
-        fullBar: z.literal(true).optional(),
       })
       .optional(),
     /** The native conversation, saved as soon as the harness reports it. */

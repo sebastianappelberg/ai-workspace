@@ -8,7 +8,7 @@ import { Domain } from "../server/domain.ts";
 import { createAutomations } from "../server/automations.ts";
 import { signals } from "../server/signals.ts";
 import type { Job } from "../shared/types.ts";
-import { configured, model, closeAfterTest } from "./fixtures.ts";
+import { configured, model, closeAfterTest, rated } from "./fixtures.ts";
 
 const owner = "owner";
 
@@ -177,7 +177,7 @@ function fixture(t: TestContext, store = new Store()) {
     finish(integration, { mainRevision: "c".repeat(40), conflictPaths: [] });
     const review = domain.claim()!;
     assert.equal(review.execution.kind, "review");
-    finish(review, { review: { passed: true, findings: [] } });
+    finish(review, { review: { passed: true, findings: [], items: [] } });
     assert.equal(store.require("deliveries", deliveryId).status, "ready");
     const claimed = domain.claimDelivery(deliveryId);
     domain.recordSquash(deliveryId, claimed.leaseToken, {
@@ -316,7 +316,9 @@ test("lowering or disabling an automation stops deliveries of its runs in progre
     mainRevision: "c".repeat(40),
     conflictPaths: [],
   });
-  f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+  f.finish(f.domain.claim()!, {
+    review: { passed: true, findings: [], items: [] },
+  });
   assert.equal(f.store.require("deliveries", d1).status, "ready");
   f.automations.update(owner, a.id, { grant: "build" });
   assert.equal(f.store.require("deliveries", d1).status, "blocked");
@@ -356,7 +358,9 @@ test("revoking an automation during a claimed publication still frees the sessio
       mainRevision: "c".repeat(40),
       conflictPaths: [],
     });
-    f.finish(f.domain.claim()!, { review: { passed: true, findings: [] } });
+    f.finish(f.domain.claim()!, {
+      review: { passed: true, findings: [], items: [] },
+    });
     const claim = f.domain.claimDelivery(id);
     assert.equal(
       f.store.require("sessions", run.sessionId!).writer,
@@ -663,9 +667,7 @@ test("a review-and-fix run needs the owner when its final review still finds pro
     assert.equal(f.store.require("runs", run.id).requested, "review_fix");
     const review = f.domain.claim()!;
     assert.equal(review.execution.kind, "review");
-    f.finish(review, {
-      review: { passed: false, findings: ["[P1] The total is wrong"] },
-    });
+    f.finish(review, rated({ L1: "[P1] The total is wrong" }));
     assert.equal(f.store.require("runs", run.id).status, "started");
     const repair = f.domain.claim()!;
     assert.equal(repair.execution.kind, "repair");
@@ -674,8 +676,8 @@ test("a review-and-fix run needs the owner when its final review still finds pro
     assert.equal(verify.execution.kind, "review");
     f.finish(verify, {
       review: verified
-        ? { passed: true, findings: [] }
-        : { passed: false, findings: ["[P1] The total is still wrong"] },
+        ? { passed: true, findings: [], items: [] }
+        : rated({ L1: "[P1] The total is still wrong" }).review,
     });
     assert.equal(f.domain.claim(), null, "the cycle ended");
     return f.store.require("runs", run.id);

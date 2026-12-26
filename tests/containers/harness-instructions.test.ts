@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { harnessArgs, command } from "../../server/execution.ts";
+import { reviewOutputSchema } from "../../server/providers.ts";
 import { projectTmpfs } from "../../server/runtime.ts";
 
 test(
-  "installed providers load shared and nested instructions on fresh and resumed turns",
+  "installed providers load shared and nested instructions and send the review schema on fresh and resumed turns",
   { timeout: 150_000 },
   async () => {
     const commands = Object.fromEntries(
@@ -26,6 +27,10 @@ test(
                 ...(harness === "claude"
                   ? { instructionsFile: "fixture-instructions.md" }
                   : {}),
+                outputSchema: {
+                  json: JSON.stringify(reviewOutputSchema),
+                  file: "fixture-schema.json",
+                },
               },
               `INSTRUCTION_PROBE_${turn}`,
             ),
@@ -61,7 +66,7 @@ test(
         "--input-type=module",
       ],
       {
-        input: `const commands = ${JSON.stringify(commands)};\nconst loaderModule = ${JSON.stringify(loaderModule)};\n${fixture}`,
+        input: `const commands = ${JSON.stringify(commands)};\nconst outputSchema = ${JSON.stringify(reviewOutputSchema)};\nconst loaderModule = ${JSON.stringify(loaderModule)};\n${fixture}`,
         timeout: 140_000,
       },
     );

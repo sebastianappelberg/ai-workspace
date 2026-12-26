@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { Runtime, mainRef } from "./runtime.ts";
 import { ensure, redact } from "./domain.ts";
 import type { SourceTransport } from "./sources.ts";
-import { storedPass } from "./providers.ts";
+import { storedReview } from "./providers.ts";
 import type { DeliveryTarget } from "./protocol.ts";
 import type { Artifact } from "../shared/types.ts";
 
@@ -138,7 +138,7 @@ export async function reusableMainReview(
     !review.executionId ||
     !mainRevision ||
     review.baseRevision !== mainRevision ||
-    !storedPass(review.content)
+    !storedReview(review.content)
   )
     return;
   try {

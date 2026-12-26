@@ -5,7 +5,7 @@ import { Store, entity } from "../server/store.ts";
 import { afterStep } from "../server/delivery-machine.ts";
 import { promptFor } from "../server/turn-context.ts";
 import type { Delivery, Job, Origin, Project } from "../shared/types.ts";
-import { configured, model } from "./fixtures.ts";
+import { configured, model, rated } from "./fixtures.ts";
 
 const main = "c".repeat(40);
 const changedRevision = "b".repeat(40);
@@ -313,9 +313,7 @@ test("an open delivery or queued owner work leaves merging to the owner", () => 
   const f = fixture({ autoMerge: true });
   try {
     const draft = f.domain.requestDelivery(f.session.id, "owner");
-    f.finish(f.domain.claim()!, {
-      review: { passed: false, findings: ["Fix it"] },
-    });
+    f.finish(f.domain.claim()!, rated({ L1: "Fix it" }));
     f.finish(f.domain.claim()!); // repair
     f.finish(f.domain.claim()!, { status: "failed" }); // re-review fails
     f.finish(f.domain.claim()!, { status: "failed" }); // its automatic retry
@@ -333,9 +331,7 @@ test("an open delivery or queued owner work leaves merging to the owner", () => 
         mainRevision: main,
         conflictPaths: [],
       });
-      g.finish(g.domain.claim()!, {
-        review: { passed: false, findings: ["Fix it"] },
-      });
+      g.finish(g.domain.claim()!, rated({ L1: "Fix it" }));
       g.finish(g.domain.claim()!, { revision: changedRevision, differs: true });
       assert.equal(g.deliveries().length, 1);
       assert.equal(g.store.require("deliveries", d.id).status, "reviewing");

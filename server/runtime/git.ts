@@ -338,18 +338,12 @@ export async function initialize(
   return await host.git(id, ["rev-parse", "HEAD"]);
 }
 
-/**
- * A fresh clone of the session's Git at `revision`. The revisions earlier
- * rounds judged (`earlier`) are fetched too, since a restored checkpoint
- * can leave them unreachable from every ref; one that is gone is skipped.
- * `compared` says whether the last of them could be fetched.
- */
+/** A fresh clone of the session's Git at `rev`. */
 export async function reviewSnapshot(
   host: RuntimeHost,
   id: string,
   directory: string,
   rev: string,
-  earlier: readonly string[] = [],
 ) {
   const repo = resolve(directory, "review-repo"),
     gitDir = resolve(directory, "review-git");
@@ -368,24 +362,6 @@ export async function reviewSnapshot(
     gitDir,
   ]);
   ensure(r.code === 0, redact(r.stderr));
-  // Without the last round's revision the repair can't be told apart.
-  let compared = true;
-  for (const sha of earlier)
-    if (/^[0-9a-f]{40,64}$/.test(sha))
-      compared =
-        (
-          await host.run("git", [
-            "-c",
-            "core.hooksPath=/dev/null",
-            "--git-dir",
-            gitDir,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            resolve(host.directory(id), "git"),
-            sha,
-          ])
-        ).code === 0;
   writeFileSync(
     resolve(gitDir, "config"),
     "[core]\n repositoryformatversion = 0\n bare = false\n",
@@ -404,7 +380,7 @@ export async function reviewSnapshot(
     ".",
   ]);
   ensure(checkout.code === 0, redact(checkout.stderr));
-  return { repo, git: gitDir, compared };
+  return { repo, git: gitDir };
 }
 
 export async function checkpoint(

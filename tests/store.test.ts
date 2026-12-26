@@ -236,6 +236,7 @@ test("claimArtifacts uses artifact_metadata covering index, omits binary content
   const longReview = JSON.stringify({
     passed: true,
     findings: [],
+    items: [],
     summary: "r".repeat(25_000),
   });
   const base64Image = "aW1hZ2UtYnl0ZXM=".repeat(500);
@@ -390,6 +391,7 @@ test("claimArtifacts preserves exact UTF-16 lengths and tails with emojis and em
   const reviewContent = JSON.stringify({
     passed: true,
     findings: [],
+    items: [],
     summary: "ok 🚀 \0 end",
   });
   seed(store, "artifacts", [

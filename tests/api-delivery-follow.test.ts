@@ -112,7 +112,7 @@ test("only an explicitly requested delivery can claim publication and stale revi
     status: "succeeded",
     output: "Review",
     revision: "a".repeat(40),
-    review: { passed: true, findings: [] },
+    review: { passed: true, findings: [], items: [] },
   });
   const worker = { Authorization: "Bearer worker-test-secret" };
   const claim = await request(
@@ -171,7 +171,7 @@ test("publication renews its lease, and PR summary updates never change delivery
     status: "succeeded",
     output: "Review",
     revision: "a".repeat(40),
-    review: { passed: true, findings: [] },
+    review: { passed: true, findings: [], items: [] },
   });
   const heartbeat = `/api/worker/deliveries/${d.id}/heartbeat`;
   assert.equal(

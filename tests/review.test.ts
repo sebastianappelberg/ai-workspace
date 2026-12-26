@@ -17,7 +17,6 @@ import { appCalls } from "../server/protocol.ts";
 import { redact, redactJson } from "../contract/redact.ts";
 import type {
   Delivery,
-  PriorFinding,
   ReviewFinding,
   ReviewRound,
   ReviewVerdict,
@@ -43,34 +42,9 @@ test("only introduced items block; a pre-existing P0 is a follow-up", () => {
   assert.equal(blocks(item("F1", "P0", false)), false);
   assert.equal(blocks(item("F1", "P1", false)), false);
   assert.equal(blocks(item("F1", "P2")), false);
-  // A late P1 needs a reproduction claim; a late P0 always blocks.
-  assert.equal(blocks(item("F1", "P1", true, { late: true })), false);
-  assert.equal(
-    blocks(
-      item("F1", "P1", true, {
-        late: true,
-        reproduction: "failed",
-        evidence: "npm test tests/x.test.ts failed with a 500",
-      }),
-    ),
-    true,
-  );
-  // The claim decides, whatever the evidence text says.
-  assert.equal(
-    blocks(
-      item("F1", "P1", true, {
-        late: true,
-        reproduction: "steps",
-        evidence: "unknown",
-      }),
-    ),
-    true,
-  );
-  assert.equal(blocks(item("F1", "P0", true, { late: true })), true);
   assert.deepEqual(
     followUps([
       item("F1", "P0", false),
-      item("F2", "P1", true, { late: true }),
       item("F3", "P2"),
       item("F4", "P1"),
       // Pre-existing items of any rating are follow-ups.
@@ -78,7 +52,6 @@ test("only introduced items block; a pre-existing P0 is a follow-up", () => {
     ]),
     [
       "Follow-up: F1 (P0, pre-existing): server/x.ts:1 F1",
-      "Follow-up: F2 (P1, late): server/x.ts:1 F2",
       "Follow-up: F5 (P3, pre-existing): server/x.ts:1 F5",
     ],
   );
@@ -134,25 +107,17 @@ test("a re-review accounts once for each blocker of the last round", () => {
       },
       { id: "F3", status: "fixed" },
     ],
-    [item("F1", "P1"), item("F4", "P1", true, { late: true })],
+    [item("F1", "P1"), item("F4", "P2")],
   );
   assert.ok(!("incomplete" in settled));
   if ("incomplete" in settled) return;
-  // F3 wasn't a blocker, so its account is dropped; F4 is late without
-  // evidence, so it doesn't block.
+  // F3 wasn't a blocker, so its account is dropped.
   assert.deepEqual(
     settled.prior?.map((p) => p.id),
     ["F1", "F2"],
   );
   assert.equal(settled.passed, false);
   assert.deepEqual(settled.findings, ["F1 (P1): server/x.ts:1 F1"]);
-  // A first review's late is ignored, so it blocks.
-  const first = settleVerdict({
-    passed: true,
-    findings: [],
-    items: [item("F1", "P1", true, { late: true })],
-  });
-  assert.ok(!("incomplete" in first) && !first.passed);
 });
 
 test("rounds copy no review text and keep the last twelve", () => {
@@ -174,7 +139,7 @@ test("rounds copy no review text and keep the last twelve", () => {
             text: "password=hunter2 leaks",
             evidence: "token=abc",
           }),
-          item("F2", "P1", true, { late: true }),
+          item("F2", "P1", false),
         ],
         prior: [{ id: "F1", status: "not-fixed", why: "still secret=xyz" }],
       },
@@ -189,7 +154,7 @@ test("rounds copy no review text and keep the last twelve", () => {
     artifactVersion: "v13",
     items: [
       { id: "F1", severity: "P1", introduced: true },
-      { id: "F2", severity: "P1", introduced: true, late: true },
+      { id: "F2", severity: "P1", introduced: false },
     ],
     prior: [{ id: "F1", status: "not-fixed" }],
   });
@@ -216,7 +181,7 @@ test("the draft PR lists the review's follow-ups", () => {
   assert.equal(appendFollowUps("S", { notes: ["Owner question"] }, 1000), "S");
 });
 
-test("once blockers are open, a re-review must rate items and give each id once", () => {
+test("a verdict must rate items, and give each id once", () => {
   const rounds = withRound(
     [],
     { reviewExecutionId: "r1", revision: "a".repeat(40) },
@@ -226,24 +191,11 @@ test("once blockers are open, a re-review must rate items and give each id once"
       items: [item("F1", "P1"), item("F2", "P1")],
     },
   );
-  const legacy = { passed: true, findings: [] };
-  // Older-format verdicts still settle as stated without open blockers.
-  assert.deepEqual(settleVerdict(legacy), legacy);
-  assert.deepEqual(
-    settleVerdict(
-      legacy,
-      withRound(
-        [],
-        { reviewExecutionId: "r0", revision: "a".repeat(40) },
-        legacy,
-      ),
-    ),
-    legacy,
-  );
-  assert.match(
-    (settleVerdict(legacy, rounds) as { incomplete: string }).incomplete,
-    /F1, F2 must be accounted for in prior/,
-  );
+  // An unrated verdict proves nothing, with or without open blockers.
+  for (const r of [[], rounds])
+    assert.deepEqual(settleVerdict({ passed: true, findings: [] }, r), {
+      incomplete: "it has no rated items",
+    });
   // Two items under one id would let one account clear both.
   assert.match(
     (
@@ -331,8 +283,6 @@ test("a verdict of maximal items still fits the worker's completion schema", () 
           id: "F1",
           severity: "P0",
           introduced: true,
-          late: true,
-          reproduction: "failed",
           text: "t".repeat(reviewLimits.text + 100),
           evidence: "e".repeat(reviewLimits.evidence + 100),
         },
@@ -412,8 +362,6 @@ test("masking or clipping evidence and why text never changes what blocks", () =
             id: "F2",
             severity: "P1",
             introduced: true,
-            late: true,
-            reproduction: "failed",
             text: "x.ts:1 wrong",
             evidence,
           },
@@ -440,49 +388,29 @@ test("masking or clipping evidence and why text never changes what blocks", () =
   assert.equal(masked.prior![0].why, "password=[redacted]");
   assert.deepEqual(outcome(masked), outcome(original));
   assert.deepEqual(outcome(original), [false, ["F2"]]);
-  // Down to a placeholder, the claim still blocks and the withdrawal stands.
+  // Down to a placeholder, the item still blocks and the withdrawal stands.
   assert.deepEqual(outcome(verdict("[redacted]", "[redacted]")), [
     false,
     ["F2"],
   ]);
 });
 
-// A delivery whose last round blocked on F7, F13 and F14, and on three late
-// items that still blocked: F15 and F16 late P1s with a claimed reproduction,
-// F17 a late P0. F18 is a late P1 without one, which doesn't block.
-const lateBlockers = () =>
-  withRound(
-    [],
-    { reviewExecutionId: "r2", revision: "b".repeat(40) },
-    {
-      passed: false,
-      findings: [],
-      items: [
-        item("F7", "P1"),
-        item("F13", "P1"),
-        item("F14", "P0"),
-        item("F15", "P1", true, {
-          late: true,
-          reproduction: "failed",
-          evidence: "npm test fails",
-        }),
-        item("F16", "P1", true, { late: true, reproduction: "steps" }),
-        item("F17", "P0", true, { late: true }),
-        item("F18", "P1", true, { late: true }),
-      ],
-    },
-  );
-const allRequired = ["F7", "F13", "F14", "F15", "F16", "F17"];
-
-test("blockers an earlier review marked late are listed for the reviewer by the validator's own rule", async () => {
+test("the reviewer is asked for exactly the prior ids the validator requires", async () => {
   const { promptFor } = await import("../server/turn-context.ts");
-  const rounds = lateBlockers();
-  assert.deepEqual(requiredPrior(rounds), allRequired);
-  // The stored round keeps late only on F18, which doesn't block.
-  assert.deepEqual(
-    rounds[0].items.filter((f) => f.late).map((f) => f.id),
-    ["F18"],
-  );
+  const round = (items: ReviewRound["items"]): ReviewRound[] => [
+    { reviewExecutionId: "r1", revision: "a".repeat(40), items },
+  ];
+  const p1 = { severity: "P1" as const, introduced: true };
+  // A round stored under the earlier protocol marks the late items that
+  // didn't block; they still don't.
+  const rounds = round([
+    { ...p1, id: "F7" },
+    { ...p1, id: "F13", severity: "P0" },
+    { ...p1, id: "F14", severity: "P2" },
+    { ...p1, id: "F15", introduced: false },
+    { ...p1, id: "F18", late: true },
+  ]);
+  assert.deepEqual(requiredPrior(rounds), ["F7", "F13"]);
   const prompt = (r: ReviewRound[]) =>
     promptFor({
       execution: { kind: "review", editable: false },
@@ -494,67 +422,9 @@ test("blockers an earlier review marked late are listed for the reviewer by the 
     } as never);
   assert.match(
     prompt(rounds),
-    /exactly one entry for each of these ids, and no others: F7, F13, F14, F15, F16, F17\./,
+    /exactly one entry for each of these ids, and no others: F7, F13\./,
   );
-  assert.doesNotMatch(prompt(rounds), /not marked late/);
-  // A last round without blockers asks for no prior.
-  const clean = withRound(
-    [],
-    { reviewExecutionId: "r1", revision: "a".repeat(40) },
-    {
-      passed: true,
-      findings: [],
-      items: [item("F18", "P1", true, { late: true })],
-    },
-  );
+  const clean = round([{ ...p1, id: "F18", late: true }]);
   assert.deepEqual(requiredPrior(clean), []);
   assert.match(prompt(clean), /left no blockers, so add no "prior"/);
-  // The Stockholm re-review: F7, F13 and F14 accounted for, F15 rated again,
-  // F15, F16 and F17 missing from prior. It is incomplete, as before.
-  const settled = settleVerdict(
-    {
-      passed: false,
-      findings: [],
-      items: [item("F7", "P1"), item("F15", "P1")],
-      prior: [
-        { id: "F7", status: "not-fixed" },
-        { id: "F13", status: "fixed" },
-        { id: "F14", status: "fixed" },
-      ],
-    },
-    rounds,
-  );
-  assert.match(
-    (settled as { incomplete: string }).incomplete,
-    /F15 needs exactly one account in prior, found 0/,
-  );
-});
-
-test("late items below the bar are follow-ups no re-review must account for", () => {
-  const rounds = lateBlockers();
-  const prior: PriorFinding[] = allRequired.map((id) => ({
-    id,
-    status: "fixed",
-  }));
-  // An account for the non-blocking F18 is dropped, and a new late P1
-  // without a reproduction doesn't block.
-  const settled = settleVerdict(
-    {
-      passed: false,
-      findings: [],
-      items: [item("F19", "P1", true, { late: true })],
-      prior: [...prior, { id: "F18", status: "fixed" }],
-    },
-    rounds,
-  );
-  assert.ok(!("incomplete" in settled));
-  assert.equal(settled.passed, true);
-  assert.deepEqual(
-    settled.prior?.map((p) => p.id),
-    allRequired,
-  );
-  assert.deepEqual(
-    followUps(settled.items!).map((n) => n.split(":")[1].trim()),
-    ["F19 (P1, late)"],
-  );
 });

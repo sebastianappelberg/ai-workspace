@@ -1,4 +1,4 @@
-import { blocks } from "../../shared/review.ts";
+import { roundBlockers } from "../../shared/review.ts";
 import type { Execution, Session, TokenUsage } from "../../shared/types.ts";
 import { addUsage } from "../../shared/usage.ts";
 import type { Store } from "../store.ts";
@@ -130,7 +130,7 @@ export function createMetrics(store: Store) {
       ...(d.unreviewed && { unreviewed: true }),
       // Blockers each kept review round found, oldest first.
       ...(d.rounds?.length && {
-        blockersByRound: d.rounds.map((r) => r.items.filter(blocks).length),
+        blockersByRound: d.rounds.map((r) => roundBlockers(r).length),
       }),
       ...(d.ci && { ci: d.ci.status }),
     }));

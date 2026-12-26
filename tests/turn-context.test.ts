@@ -464,9 +464,9 @@ test("reviews are given the review bar and return rated items", () => {
   };
   assert.match(
     promptFor(reReview),
-    /This is a re-review: context\.delivery\.rounds[\s\S]*"prior"[\s\S]*"late":true/,
+    /This is a re-review: context\.delivery\.rounds[\s\S]*no blockers, so add no "prior"\.[\s\S]*Then review the current change against environment\.baseRevision/,
   );
-  assert.doesNotMatch(promptFor(reReview), /mark nothing late/);
+  assert.doesNotMatch(promptFor(reReview), /\blate\b|reproduction/);
   // Scope still matters when the repairer replaces the implementation.
   assert.match(
     promptFor(reReview),
@@ -477,23 +477,15 @@ test("reviews are given the review bar and return rated items", () => {
     prompt,
     /a scenario where the change behaves no worse than the base, such as new best-effort handling that doesn't cover every case, is a P2 follow-up and not introduced, unless it is the very case the owner asked to fix\./,
   );
-  assert.match(prompt, /"text":"location, scenario, cause and impact"/);
+  assert.match(
+    prompt,
+    /"text":"location, scenario, cause and impact","evidence":/,
+  );
   assert.match(prompt, /underlying design problems/);
   assert.doesNotMatch(
     promptFor(reReview),
     /smallest fix|fixed by cutting back/,
   );
-  // The late-P1 rule is the structured reproduction claim, not the evidence text.
-  assert.match(
-    promptFor(reReview),
-    /a late P1 blocks only when you claim a reproduction[\s\S]*The claim alone decides/,
-  );
-  // Without the last round's revision the reviewer is told the full bar applies.
-  assert.match(
-    promptFor(reReview, true),
-    /could not be fetched[\s\S]*full bar, mark nothing late/,
-  );
-  assert.doesNotMatch(promptFor(j, true), /mark nothing late/);
   assert.match(prompt, /"items":\[\{"id":"F1","severity":"P0\|P1\|P2\|P3"/);
   assert.match(prompt, /Only introduced items block delivery, a P0 or P1\./);
   assert.match(prompt, /never blocks, whatever its rating, P0 included/);

@@ -746,7 +746,7 @@ test("a merge sends one alert per outcome, and none while it retries", async () 
     });
   };
   const clean = { mainRevision: "c".repeat(40), conflictPaths: [] };
-  const failing = { review: { passed: false, findings: ["a.ts:1", "a.ts:2"] } };
+  const failing = rated({ L1: "a.ts:1", L2: "a.ts:2" });
 
   // A failed review, a repair, a crashed re-review and its automatic retry:
   // all silent.
@@ -835,7 +835,7 @@ test("a follow-up turn on an open draft PR reports its own end, not a failed del
     sourceId: "repo",
   });
   const d = domain.requestDelivery(session.id, "local-owner");
-  finish({ review: { passed: true, findings: [] } });
+  finish({ review: { passed: true, findings: [], items: [] } });
   store.put("deliveries", {
     ...store.require("deliveries", d.id),
     prNumber: 1,
@@ -900,7 +900,7 @@ test("a merge pushes a link to the session, once, even when it archives the sess
     status: "succeeded",
     output: "Reviewed",
     revision: "a".repeat(40),
-    review: { passed: true, findings: [] },
+    review: { passed: true, findings: [], items: [] },
   });
   await settle();
   assert.equal(sent.length, 0, "a passing review is not worth an alert");

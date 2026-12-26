@@ -401,22 +401,6 @@ test("provider adapters preserve continuation and fail closed on absent review v
   );
   assert.equal(limit.limited, true);
   assert.equal(reviewVerdict("Looks fine"), undefined);
-  assert.equal(reviewVerdict('{"passed":true,"findings":["Bug"]}'), undefined);
-  assert.equal(reviewVerdict('{"passed":false,"findings":[]}'), undefined);
-  assert.equal(
-    reviewVerdict('{"passed":true,"findings":[],"notes":123}'),
-    undefined,
-  );
-  assert.deepEqual(
-    reviewVerdict(
-      '{"passed":true,"findings":[],"notes":["Tests passed","Optional owner decision"]}',
-    ),
-    {
-      passed: true,
-      findings: [],
-      notes: ["Tests passed", "Optional owner decision"],
-    },
-  );
 });
 test("rated review items decide what blocks, and a derived verdict parses to itself", () => {
   const item = (id: string, severity: string, introduced: boolean) => ({
@@ -479,6 +463,7 @@ test("rated review items decide what blocks, and a derived verdict parses to its
     { ...item("F1", "P1", true), introduced: "yes" },
     { ...item("F1", "P1", true), text: " " },
     { ...item("F1", "P1", true), id: "" },
+    { ...item("F1", "P1", true), evidence: 1 },
   ])
     assert.equal(reviewVerdict(JSON.stringify({ items: [bad] })), undefined);
   assert.equal(reviewVerdict('{"items":{}}'), undefined);
@@ -568,6 +553,14 @@ test("a saved review shows each item once, as blocking or recorded, by its own f
   assert.deepEqual(recordedLines(saved.findings, saved.items), [
     "F3 (P2): a.ts:3: nit",
   ]);
+  // Matched by id: an earlier wording of a finding isn't listed twice.
+  assert.deepEqual(
+    recordedLines(
+      ["F2 (P1, late): a.ts:2: new bug Evidence (failed): npm test"],
+      [{ ...items[1], evidence: "npm test" }],
+    ),
+    [],
+  );
   // A verdict derived under today's bar records the pre-existing P0 instead.
   const current = reviewVerdict(JSON.stringify({ items }))!;
   assert.deepEqual(recordedLines(current.findings, current.items!), [
@@ -765,44 +758,6 @@ test("a retried review snapshot follows newer revisions without stale files", as
   const fs = await import("node:fs");
   assert.ok(fs.existsSync(resolve(snapshot.repo, "new.ts")));
   assert.ok(!fs.existsSync(resolve(snapshot.repo, "old.ts")));
-  // A re-review's snapshot holds the revisions earlier rounds judged even
-  // when a restored checkpoint left them unreachable from every ref, and
-  // keeps the reviewed revision checked out.
-  await r.restore("session", first.revision);
-  writeFileSync(resolve(r.repo("session"), "third.ts"), "export {};");
-  const third = await r.checkpoint("session", "After restore");
-  assert.equal(
-    (
-      await r.git("session", ["branch", "--contains", second.revision, "--all"])
-    ).trim(),
-    "",
-  );
-  const compared = await r.reviewSnapshot("session", dir, third.revision, [
-    second.revision,
-    "f".repeat(40),
-    "--upload-pack=x",
-  ]);
-  const has = await r.git("session", [
-    "--git-dir",
-    compared.git,
-    "cat-file",
-    "-t",
-    second.revision,
-  ]);
-  assert.equal(has.trim(), "commit");
-  // The last round's revision is gone, so the review can't judge lateness.
-  assert.equal(compared.compared, false);
-  assert.equal(
-    (
-      await r.reviewSnapshot("session", dir, third.revision, [
-        "f".repeat(40),
-        second.revision,
-      ])
-    ).compared,
-    true,
-  );
-  assert.ok(fs.existsSync(resolve(compared.repo, "third.ts")));
-  assert.ok(!fs.existsSync(resolve(compared.repo, "new.ts")));
 });
 test("checkpoints are labelled by the commit they create, or by the moment when nothing changed", async () => {
   using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-labels-"));
