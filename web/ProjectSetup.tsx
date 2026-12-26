@@ -620,10 +620,9 @@ export function ProjectSetup({
               <details>
                 <summary>Environment definition</summary>
                 <p className="hint">
-                  Setup is inferred from the repository when commands are empty,
-                  and the project’s first Build turn tunes it. Changes apply to
-                  new sessions. Services and data volumes are isolated per
-                  session.
+                  The project’s first Build turn tunes it to the repository;
+                  until then, empty commands do nothing. Changes apply to new
+                  sessions. Services and data volumes are isolated per session.
                 </p>
                 {project && (
                   <div className="inline tuning">

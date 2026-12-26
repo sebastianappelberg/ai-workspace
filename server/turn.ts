@@ -1276,16 +1276,6 @@ async function checkAndFix(
           },
         });
     }
-    if (e.editable && !stopped()) {
-      state = runtime.state(id) ?? state;
-      const inferred = runtime.infer(id, state.definition);
-      if (JSON.stringify(inferred) !== JSON.stringify(state.definition)) {
-        await runtime.configure(id, inferred);
-        ({ state, error: environmentError } =
-          await runtime.prepareChecked(job));
-        await s.evidence(report(environmentError));
-      }
-    }
     // The agent may have repaired or reconfigured the environment through its tool.
     state = runtime.state(id) ?? state;
     // A fix round may have repaired what left the environment failed, such

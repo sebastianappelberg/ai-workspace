@@ -249,10 +249,7 @@ export async function runTool(
     : await runtime
         .configure(
           s.id,
-          runtime.infer(
-            s.id,
-            runtime.state(s.id)?.definition ?? state.environment.definition,
-          ),
+          runtime.state(s.id)?.definition ?? state.environment.definition,
         )
         .then(async () => {
           const prepared = await runtime.prepareChecked(

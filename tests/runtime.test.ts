@@ -1172,6 +1172,87 @@ test("preparation reports only the steps that run", async () => {
   await r.prepareChecked(fixtureSession("s", definition), undefined, phase);
   assert.deepEqual(steps, []);
 });
+test("an empty definition prepares the checkout as is, whatever its manifests say, until one is configured", async () => {
+  using rootDir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-empty-"));
+  const root = rootDir.path;
+  const source = resolve(root, "source");
+  mkdirSync(source);
+  for (const args of [
+    ["init", "-b", "main"],
+    ["add", "."],
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@localhost",
+      "commit",
+      "-m",
+      "Initial",
+    ],
+  ]) {
+    if (args[0] === "add")
+      writeFileSync(
+        resolve(source, "package.json"),
+        '{"scripts":{"dev":"vite","test":"vitest run"}}',
+      );
+    const result = await command("git", args, { cwd: source });
+    assert.equal(result.code, 0, result.stderr);
+  }
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "agent" },
+    fakeDocker().run,
+  );
+  const empty = defaultDefinition();
+  const target = (id: string) => {
+    const t = fixtureSession(id, empty);
+    t.session.sourceId = "repo";
+    t.project.sources = [
+      {
+        id: "repo",
+        name: "owner/test",
+        profile: "git_source",
+        remote: pathToFileURL(source).href,
+      },
+    ];
+    return t;
+  };
+  // A Build turn prepares at once; a Plan turn first only checks out.
+  const planned = target("planned");
+  const checkout = await r.checkout(
+    planned.session,
+    planned.environment,
+    sourceFor(r, planned.project),
+  );
+  assert.deepEqual(checkout.definition, empty);
+  for (const t of [target("built"), planned]) {
+    const id = t.session.id;
+    const steps: string[] = [];
+    const prepared = await r.prepareChecked(
+      t,
+      sourceFor(r, t.project),
+      (title) => steps.push(title),
+    );
+    assert.equal(prepared.error, undefined);
+    assert.equal(prepared.state.status, "ready");
+    assert.equal(prepared.state.preview?.status, "none");
+    assert.deepEqual(prepared.state.definition, empty);
+    assert.ok(existsSync(resolve(r.repo(id), "package.json")));
+    assert.ok(!steps.includes("Running setup"));
+    // Without a preview or a test command there is nothing to check.
+    await r.checkPreview(id);
+    assert.equal((await r.validate(id)).status, "skipped");
+    // The Build turn's own definition then replaces it and runs.
+    const tuned = { ...empty, setup: "npm ci", ports: [] };
+    await r.configure(id, tuned);
+    steps.length = 0;
+    const proved = await r.prepareChecked(t, undefined, (title) =>
+      steps.push(title),
+    );
+    assert.equal(proved.error, undefined);
+    assert.deepEqual(proved.state.definition, tuned);
+    assert.ok(steps.includes("Running setup"));
+  }
+});
 test("a container engine needs the owner's permission and shares the runtime's network and paths", async () => {
   using rootDir = mkdtempDisposableSync(
     resolve(tmpdir(), "workbench-engine-args-"),

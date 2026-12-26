@@ -282,7 +282,6 @@ const modules: Record<string, Module> = {
       "server/follow-machine.ts",
       "server/git-credentials.ts",
       "server/harnesses.ts",
-      "server/infer.ts",
       "server/protocol.ts",
       "server/resources.ts",
       "server/sources.ts",

@@ -44,7 +44,6 @@ import {
   codeFiles,
   confirmTestsEnded,
   files,
-  infer,
   leftTests,
   logs,
   readFile,
@@ -252,8 +251,6 @@ export class Runtime {
       freeSpace: () => this.freeSpace(),
       templates: () => this.templates(),
       isBuildingTemplate: () => !!this.templateBuild,
-      infer: (id: string, definition: EnvironmentDefinition) =>
-        this.infer(id, definition),
       initialize: (id: string, source?: CloneSource) =>
         this.initialize(id, source),
       clonedBranch: (id: string) => this.clonedBranch(id),
@@ -432,9 +429,6 @@ export class Runtime {
   async initialize(id: string, source?: CloneSource) {
     return initialize(this.host, this.clonedBranches, id, source);
   }
-  infer(id: string, definition: EnvironmentDefinition) {
-    return infer(this.host, id, definition);
-  }
   /**
    * The session's checkout and network without starting its runtime, for turns
    * that only read code. A running environment keeps running; one that never
@@ -455,7 +449,7 @@ export class Runtime {
         if (process.platform === "win32")
           await this.git(id, ["config", "core.fileMode", "false"]);
         state = this.save(id, {
-          definition: this.infer(id, environment.definition),
+          definition: environment.definition,
           baseRevision: base,
           revision: base,
           branch: environment.branch,

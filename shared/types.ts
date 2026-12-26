@@ -144,8 +144,8 @@ export interface Project extends Entity {
   repositoryCreation?: RepositoryCreationState;
   definition: EnvironmentDefinition;
   /**
-   * Who last settled the definition. Absent while it is the default or
-   * inferred from the repository, so a project's first Build turn tunes it.
+   * Who last settled the definition. Absent while it is the default, so a
+   * project's first Build turn tunes it.
    */
   tuned?: ProjectTuning;
   lastInteractionAt: string;

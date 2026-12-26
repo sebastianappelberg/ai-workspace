@@ -482,6 +482,35 @@ test("an untuned session adopts the project's definition before the first prepar
   }
 });
 
+test("a prepared session adopts an empty project definition as it is", async () => {
+  const f = await fixture();
+  try {
+    // The checkout has a package.json; nothing is guessed from it.
+    const definition = { ...f.project.definition, setup: "" };
+    const target = {
+      session: f.session,
+      project: { ...f.project, definition },
+      environment: f.environment(),
+      follow: {
+        code: "follow",
+        conflicts: "resolve",
+        adopt: { definition, basis: definitionHash(definition) },
+      } as FollowJob,
+    };
+    const r = await followMain(
+      f.runtime,
+      target,
+      sourceFor(f.runtime, target.project, target.session.sourceId),
+      { point: "turn" },
+    );
+    assert.deepEqual(r.report?.definition?.changed, ["setup"]);
+    assert.deepEqual(f.runtime.state("session")!.definition, definition);
+    assert.deepEqual(target.environment.definition, definition);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test("main force-pushed backward is a rewrite: a session without changes resets, one with changes waits and then rebases", async () => {
   const f = await fixture();
   try {

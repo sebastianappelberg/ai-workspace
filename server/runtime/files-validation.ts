@@ -1,5 +1,5 @@
 // Session checkout file access (symlink-safe paths, descriptor-safe reads),
-// definition inference, validation runs/keys, and O_NOFOLLOW log tails.
+// validation runs/keys, and O_NOFOLLOW log tails.
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -22,7 +22,6 @@ import { ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
 import { idSchema, type EnvironmentDefinition } from "../../shared/types.ts";
 import { sessionCode, sessionFile } from "../files.ts";
-import { inferDefinition } from "../infer.ts";
 import type { CodeQuery } from "../protocol.ts";
 import { definitionSchema } from "../validation.ts";
 import {
@@ -38,21 +37,6 @@ export const leftTests =
   "Earlier pre-merge tests may still run in this session's container; prepare the environment first";
 /** Default bound on one run of a definition's test commands. */
 const validationTimeout = 20 * 60_000;
-
-export function infer(
-  host: RuntimeHost,
-  id: string,
-  definition: EnvironmentDefinition,
-) {
-  // Repository files are untrusted: read only small regular files, never
-  // through a link that could point outside the checkout.
-  return inferDefinition(definition, (path) => {
-    const file = resolve(host.repo(id), path);
-    const stat = lstatSync(file, { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.size > 1_000_000) return undefined;
-    return readFileSync(file, "utf8");
-  });
-}
 
 export function safePath(
   host: RuntimeHost,

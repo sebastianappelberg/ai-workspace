@@ -236,7 +236,7 @@ export interface FollowInput {
  * - Delegated lifecycle & submodule hooks: `directory`, `repo`, `name`,
  *   `installation`, `sessionLabels`, `labelArgs`, `hasLock`, `containers`,
  *   `safePath`, `read`, `volume`, `sessionStates`, `engineImage`, `engineCli`,
- *   `engineVolume`, `freeSpace`, `templates`, `isBuildingTemplate`, `infer`,
+ *   `engineVolume`, `freeSpace`, `templates`, `isBuildingTemplate`,
  *   `initialize`, `clonedBranch`, `mergeHead`, `mergeConflicts`, `revision`,
  *   `checkpointLocked`, `probeMerge`, `ancestor`, `count`, `prepareData`,
  *   `cacheArgs`, `pathArgs`, `engineClientArgs`, `startEngine`,
@@ -310,7 +310,6 @@ export interface RuntimeHost {
   templates(): EngineTemplate[];
   isBuildingTemplate(): boolean;
 
-  infer(id: string, definition: EnvironmentDefinition): EnvironmentDefinition;
   initialize(id: string, source?: CloneSource): Promise<string>;
   clonedBranch(id: string): { defaultBranch?: string };
   mergeHead(id: string): Promise<string | undefined>;

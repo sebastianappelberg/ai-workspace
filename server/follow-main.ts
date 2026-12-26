@@ -46,15 +46,14 @@ async function adopt(runtime: Runtime, target: FollowTarget) {
   if (!adopt) return;
   const id = target.session.id;
   const state = runtime.state(id);
-  const next = adopt.definition;
+  const { definition } = adopt;
   // Before the first preparation there is nothing to reconfigure: the
   // preparation itself starts from the project's definition.
   if (!state) {
-    const changed = changedFields(target.environment.definition, next);
-    target.environment = { ...target.environment, definition: next };
+    const changed = changedFields(target.environment.definition, definition);
+    target.environment = { ...target.environment, definition };
     return { basis: adopt.basis, changed, removedVolumes: [] };
   }
-  const definition = runtime.infer(id, next);
   const changed = changedFields(state.definition, definition);
   const declared = dataVolumes(definition);
   const removedVolumes = dataVolumes(state.definition).filter(

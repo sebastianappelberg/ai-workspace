@@ -528,8 +528,7 @@ export async function prepareSession(
     // flags; without this, Windows checkouts list every file as a mode change.
     if (process.platform === "win32")
       await host.git(id, ["config", "core.fileMode", "false"]);
-    const definition =
-      existing?.definition ?? host.infer(id, environment.definition);
+    const definition = existing?.definition ?? environment.definition;
     const state: RuntimeState = {
       definition,
       baseRevision: base,
