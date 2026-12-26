@@ -201,9 +201,14 @@ export class Domain {
       this.reports.reportToOrigin(signal),
     );
     this.models.seedSettings();
+    // Selections saved earlier may not fit the catalog already stored.
+    this.models.applyCatalogDefaults();
   }
   resolveModel(model: Model, kind?: Execution["kind"]): Model {
     return this.models.resolveModel(model, kind);
+  }
+  supportedModel(model: Model): Model {
+    return this.models.supported(model);
   }
   applyCatalogDefaults() {
     this.models.applyCatalogDefaults();

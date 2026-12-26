@@ -28,7 +28,7 @@ import type { Turns } from "./turns.ts";
 export interface SchedulerDeps {
   models: Pick<
     Models,
-    "resolveModel" | "reviewModel" | "persistResolvedReviewModel"
+    "resolveModel" | "runModel" | "reviewModel" | "persistResolvedReviewModel"
   >;
   environment: Pick<EnvironmentDomain, "followFor">;
   reports: Pick<Reports, "awaitedTurn">;
@@ -162,7 +162,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         continue;
       }
       if (e.editable) deps.deliveries.invalidate(s);
-      const { harness, model, effort } = resolved;
+      const { harness, model, effort } = deps.models.runModel(resolved);
       if (e.kind === "review" && !e.model.trim())
         s = deps.models.persistResolvedReviewModel(s, resolved);
       e = {

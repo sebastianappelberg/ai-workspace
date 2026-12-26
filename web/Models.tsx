@@ -1,7 +1,7 @@
 import { ChevronDown } from "lucide-react";
 import type { Model, Settings, HarnessCatalog } from "../shared/types.ts";
 import { harnessIds, harnessInfo } from "../shared/harnesses.ts";
-import { modelDisplayName } from "../shared/models.ts";
+import { modelDisplayName, supportedModel } from "../shared/models.ts";
 import { Icon, Select } from "./ui.tsx";
 
 export interface AutomationModelOptions {
@@ -84,21 +84,7 @@ export function ModelFields({
       ? [value.effort]
       : [];
   function choose(harness: Model["harness"], model: string) {
-    const selected = catalogs
-      .find((c) => c.harness === harness)
-      ?.models.find((m) => m.id === model);
-    const available = selected?.efforts || [];
-    if (selected && !available.length) {
-      onChange({ harness, model });
-      return;
-    }
-    const effort =
-      value.effort && available.includes(value.effort)
-        ? value.effort
-        : available.includes("high")
-          ? "high"
-          : available[0] || value.effort;
-    onChange(effort ? { harness, model, effort } : { harness, model });
+    onChange(supportedModel({ ...value, harness, model }, catalogs));
   }
   return (
     <div className="model-fields">
@@ -109,17 +95,8 @@ export function ModelFields({
           disabled={fixedProvider || disabled}
           onChange={(e) => {
             const harness = e.target.value as Model["harness"];
-            if (defaults?.[harness].model) {
-              const saved = defaults[harness];
-              const selected = catalogs
-                .find((c) => c.harness === harness)
-                ?.models.find((m) => m.id === saved.model);
-              return onChange(
-                selected && !selected.efforts.length
-                  ? { harness: saved.harness, model: saved.model }
-                  : saved,
-              );
-            }
+            if (defaults?.[harness].model)
+              return onChange(supportedModel(defaults[harness], catalogs));
             const alternatives =
               catalogs.find((c) => c.harness === harness)?.models || [];
             choose(harness, alternatives[0]?.id || "");

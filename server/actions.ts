@@ -494,6 +494,10 @@ export function createActions(
       const value = store.put("sessions", {
         ...s,
         ...b,
+        ...(b.model && { model: domain.supportedModel(b.model) }),
+        ...(b.reviewModel && {
+          reviewModel: domain.supportedModel(b.reviewModel),
+        }),
         // The owner's name is final; a title still being generated is dropped.
         ...(b.title && { titlePending: undefined }),
         lastInteractionAt: now(),
@@ -512,9 +516,11 @@ export function createActions(
       const value = store.put("settings", {
         ...settings,
         ...b,
-        providers: perHarness(
-          (id) => b.providers[id] ?? settings.providers[id],
+        providers: perHarness((id) =>
+          domain.supportedModel(b.providers[id] ?? settings.providers[id]),
         ),
+        review: domain.supportedModel(b.review),
+        automation: domain.supportedModel(b.automation ?? settings.automation),
       });
       store.event("settings.updated", { id: "settings" });
       return value;

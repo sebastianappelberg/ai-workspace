@@ -696,6 +696,12 @@ export function createAutomations(store: Store, domain: Domain) {
           ...entity(),
           ownerId: owner,
           ...b,
+          action: {
+            ...b.action,
+            ...(b.action.model && {
+              model: domain.supportedModel(b.action.model),
+            }),
+          },
           limits: { ...defaultLimits, ...b.limits },
           ...(b.schedule && {
             // A new schedule starts with the next slot, not a missed one.
@@ -726,6 +732,7 @@ export function createAutomations(store: Store, domain: Domain) {
       const action = { ...a.action, ...actionPatch };
       if (model === null) delete action.model;
       else if (model !== undefined) action.model = model;
+      if (action.model) action.model = domain.supportedModel(action.model);
       const nextSchedule =
         schedule === null
           ? undefined

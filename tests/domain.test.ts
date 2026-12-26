@@ -2,6 +2,9 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Store, entity } from "../server/store.ts";
 import { Domain, inferIntent, DomainError, redact } from "../server/domain.ts";
+import { createActions } from "../server/actions.ts";
+import { harnessArgs } from "../server/execution.ts";
+import type { Gateway } from "../server/gateway.ts";
 import type { PriorFinding } from "../shared/types.ts";
 import { configured, model, closeAfterTest, rated } from "./fixtures.ts";
 function setup(t: TestContext) {
@@ -1369,11 +1372,175 @@ test("models without effort levels strip stale effort on claim and omit effort i
   assert.equal(claimed.execution.sessionId, stale.id);
   assert.equal(claimed.execution.model, "gemini-pro-orchestrator-neon");
   assert.equal(claimed.execution.effort, undefined);
+  // The session itself was corrected when the catalog arrived.
+  assert.deepEqual(store.require("sessions", stale.id).model, {
+    harness: "antigravity",
+    model: "gemini-pro-orchestrator-neon",
+  });
 
   // An effort-capable model omitting effort resolves to a supported default.
   assert.deepEqual(
     domain.resolveModel({ harness: "antigravity", model: "gemini-4-neon" }),
     { harness: "antigravity", model: "gemini-4-neon", effort: "high" },
+  );
+});
+test("a saved effort its model rejects is corrected on load, on save and before a run", (t) => {
+  const store = closeAfterTest(t, new Store());
+  new Domain(store);
+  store.put("harnesses", {
+    ...entity("antigravity"),
+    harness: "antigravity",
+    version: "1.6.4",
+    checkedAt: new Date().toISOString(),
+    models: [
+      { id: "gemini-pro-orchestrator", name: "Orchestrator", efforts: [] },
+      {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        efforts: ["low", "medium", "high"],
+      },
+    ],
+  });
+  const stale = {
+    harness: "antigravity" as const,
+    model: "gemini-pro-orchestrator",
+    effort: "high" as const,
+  };
+  const clean = { harness: stale.harness, model: stale.model };
+  const unsupported = {
+    harness: "antigravity" as const,
+    model: "gemini-4-neon",
+    effort: "max" as const,
+  };
+  const corrected = { ...unsupported, effort: "high" as const };
+  const unlisted = { ...unsupported, model: "not-in-the-catalog" };
+  const settings = store.require("settings", "settings");
+  store.put("settings", {
+    ...settings,
+    providers: { ...settings.providers, antigravity: stale },
+    review: unsupported,
+    automation: unlisted,
+  });
+
+  // Starting on data an earlier version saved corrects Settings by itself.
+  const domain = new Domain(store);
+  const loaded = store.require("settings", "settings");
+  assert.deepEqual(loaded.providers.antigravity, clean);
+  assert.deepEqual(loaded.review, corrected);
+  assert.deepEqual(loaded.automation, unlisted);
+
+  // Every way of saving a selection stores only what its model accepts.
+  const actions = createActions(store, domain, {} as Gateway);
+  const saved = actions.updateSettings({
+    providers: { antigravity: stale },
+    review: stale,
+    automation: unsupported,
+    capacity: 2,
+  });
+  assert.deepEqual(saved.providers.antigravity, clean);
+  assert.deepEqual(saved.review, clean);
+  assert.deepEqual(saved.automation, corrected);
+  const project = domain.createProject("local-owner", "Example");
+  const session = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Use the orchestrator",
+    requestId: "saved-effort",
+    model: stale,
+    reviewModel: unsupported,
+  });
+  assert.deepEqual(session.model, clean);
+  assert.deepEqual(session.reviewModel, corrected);
+  const updated = actions.updateSession("local-owner", session.id, {
+    model: unsupported,
+    reviewModel: stale,
+  });
+  assert.deepEqual(updated.model, corrected);
+  assert.deepEqual(updated.reviewModel, clean);
+  const automation = actions.automations.create("local-owner", {
+    projectId: project.id,
+    name: "Audit",
+    trigger: { kind: "ops.check_down" },
+    action: { prompt: "Audit", model: stale },
+    grant: "read",
+  });
+  assert.deepEqual(automation.action.model, clean);
+  assert.deepEqual(
+    actions.automations.update("local-owner", automation.id, {
+      action: { model: unsupported },
+    }).action.model,
+    corrected,
+  );
+
+  // Sessions and automations saved before this rule are corrected on load too.
+  store.put("sessions", { ...updated, model: stale, reviewModel: unsupported });
+  store.put("automations", {
+    ...store.require("automations", automation.id),
+    action: { ...automation.action, model: unsupported },
+  });
+  new Domain(store);
+  const reloaded = store.require("sessions", session.id);
+  assert.deepEqual(reloaded.model, clean);
+  assert.deepEqual(reloaded.reviewModel, corrected);
+  assert.deepEqual(
+    store.require("automations", automation.id).action.model,
+    corrected,
+  );
+  // With nothing left to correct, loading again writes nothing.
+  const events = store.events(0, 500).length;
+  new Domain(store);
+  assert.equal(store.events(0, 500).length, events);
+
+  // An execution queued with a stale effort reaches the CLI without it.
+  const [queued] = store.list("executions", { sessionId: session.id });
+  store.put("executions", { ...queued, ...stale });
+  const { execution } = domain.claim()!;
+  assert.equal(execution.id, queued.id);
+  assert.equal(execution.effort, undefined);
+  assert.ok(!harnessArgs(execution, "Prompt").includes("--effort"));
+});
+test("Antigravity runs without an effort until its catalog confirms the model takes one", (t) => {
+  const store = closeAfterTest(t, new Store());
+  const domain = new Domain(store);
+  const project = domain.createProject("local-owner", "Example");
+  const args = (
+    harness: "antigravity" | "claude",
+    model: string,
+    requestId: string,
+  ) => {
+    const selection = { harness, model, effort: "high" as const };
+    const session = domain.createSession("local-owner", {
+      projectId: project.id,
+      prompt: "Start",
+      requestId,
+      model: selection,
+    });
+    // The owner's choice is kept for when the catalog arrives.
+    assert.deepEqual(session.model, selection);
+    const job = domain.claim()!;
+    assert.equal(job.session.id, session.id);
+    finish(domain, job);
+    return harnessArgs(job.execution, "Prompt");
+  };
+  // The worker claims before it has reported any catalog.
+  for (const id of ["gemini-pro-orchestrator", "gemini-pro-orchestrator-neon"])
+    assert.ok(!args("antigravity", id, id).includes("--effort"));
+  // Other harnesses accept an effort for any model.
+  assert.ok(args("claude", "opus", "claude").includes("--effort"));
+  store.put("harnesses", {
+    ...entity("antigravity"),
+    harness: "antigravity",
+    version: "1.6.4",
+    checkedAt: new Date().toISOString(),
+    models: [{ id: "gemini-4-neon", name: "Neon", efforts: ["low", "high"] }],
+  });
+  // A catalog that doesn't list the model confirms nothing; one that does, does.
+  assert.ok(
+    !args("antigravity", "gemini-pro-orchestrator", "unlisted").includes(
+      "--effort",
+    ),
+  );
+  assert.ok(
+    args("antigravity", "gemini-4-neon", "listed").includes("--effort"),
   );
 });
 test("checkpoint history records each code state once", (t) => {
@@ -2465,7 +2632,8 @@ test("queued empty-model reviews resolve from current session reviewModel withou
   const firstClaim = domain.claim()!;
   assert.equal(firstClaim.execution.harness, "antigravity");
   assert.equal(firstClaim.execution.model, "gemini-4-neon");
-  assert.equal(firstClaim.execution.effort, "high");
+  // No catalog confirms the effort yet, so only the session keeps it.
+  assert.equal(firstClaim.execution.effort, undefined);
   assert.deepEqual(store.require("sessions", session.id).reviewModel, {
     harness: "antigravity",
     model: "gemini-4-neon",
@@ -2489,7 +2657,7 @@ test("queued empty-model reviews resolve from current session reviewModel withou
   const secondClaim = domain.claim()!;
   assert.equal(secondClaim.execution.harness, "antigravity");
   assert.equal(secondClaim.execution.model, "gemini-4-neon");
-  assert.equal(secondClaim.execution.effort, "high");
+  assert.equal(secondClaim.execution.effort, undefined);
   finish(domain, secondClaim, {
     review: { passed: true, findings: [], items: [] },
   });

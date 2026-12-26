@@ -253,8 +253,14 @@ test("migration 18 turns repositories into sources and repositoryId into sourceI
     definition: {},
     lastInteractionAt: at,
   });
-  put("sessions", { id: "s1", projectId: "shop", repositoryId: "repo" });
-  put("sessions", { id: "s2", projectId: "shop" });
+  const chosen = { harness: "codex", model: "m", effort: "high" };
+  put("sessions", {
+    id: "s1",
+    projectId: "shop",
+    repositoryId: "repo",
+    model: chosen,
+  });
+  put("sessions", { id: "s2", projectId: "shop", model: chosen });
   put("environments", {
     id: "s1",
     upstream: { repositoryId: "repo", branch: "trunk", status: "current" },
@@ -328,6 +334,7 @@ test("migration 18 turns repositories into sources and repositoryId into sourceI
     id: "s1",
     projectId: "shop",
     sourceId: "repo",
+    model: chosen,
   });
   assert.equal(raw("sessions", "s2").sourceId, undefined);
   assert.deepEqual(raw("environments", "s1").upstream, {

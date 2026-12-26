@@ -13,6 +13,9 @@ export interface HarnessInfo {
   modelEnv: string;
   /** The catalog model offered first when no model is chosen yet. */
   preferredModel?: string;
+  /** Refuses a run with an effort its model lacks, and picks a default when
+   * given none, so only an effort the catalog confirms is passed. */
+  strictEffort?: boolean;
   /** Names the quota that stands for the provider when it reports several and
    * none is its own, such as one per model group. */
   mainQuota?: string;
@@ -31,6 +34,7 @@ export const harnessInfo: Record<HarnessId, HarnessInfo> = {
     product: "Antigravity CLI",
     modelEnv: "AGY_MODEL",
     preferredModel: "gemini-4-hydrogen",
+    strictEffort: true,
     mainQuota: "gemini",
   },
 };
