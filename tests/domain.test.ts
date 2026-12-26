@@ -146,6 +146,107 @@ test("question wording stays exploratory and explicit code requests authorize ed
   assert.equal(inferIntent("Review this"), "review");
   assert.equal(inferIntent("Open a PR"), "deliver");
 });
+const commandWordings = {
+  merge: [
+    "Merge to main",
+    "Merge this into main",
+    "please merge this branch to the main branch.",
+    "Can you merge the changes into main please?",
+    "Merge it to main and push",
+    "Merge this session into the default branch now!",
+  ],
+  deliver: [
+    "Open a draft PR",
+    "Open a PR",
+    "Create a pull request for these changes",
+    "Please open a PR against main",
+  ],
+  review: [
+    "Review",
+    "Review this",
+    "review the changes.",
+    "Can you review it?",
+  ],
+  review_fix: [
+    "Review and fix",
+    "Review this and fix blocking findings",
+    "Review the current changes and fix any issues",
+    "Review and fix the current changes",
+  ],
+} as const;
+const requestWordings = [
+  "Merge the two parsing helpers into the main module",
+  "Merge the settings pages into the main navigation",
+  "Merge the dependency updates to main",
+  "Merge this into main once the tests pass",
+  "Merge to main\n\nFirst rename the setting, though",
+  "Merge this into main?",
+  "Don't merge to main",
+  "Create a PR template for the repo",
+  "Open a PR titled Fix login and list the open questions",
+  "Submit the PR form when Enter is pressed",
+  "Review server/turn.ts and explain how leases work",
+  "Review the parser and fix the crash on empty input",
+  "Review page needs a title",
+  `Merge ${"this ".repeat(20_000)}to main`,
+];
+test("with an explicit mode only a whole-message command is a delivery or a review", () => {
+  for (const [intent, wordings] of Object.entries(commandWordings))
+    for (const text of wordings) {
+      assert.equal(inferIntent(text, "build"), intent, text);
+      // Plan reviews, and says to switch for a review with fixes; it never delivers.
+      assert.equal(
+        inferIntent(text, "plan"),
+        intent.startsWith("review") ? intent : "discuss",
+        text,
+      );
+      assert.equal(inferIntent(text), intent, text);
+    }
+  for (const text of requestWordings) {
+    assert.equal(inferIntent(text, "build"), "edit", text.slice(0, 80));
+    assert.equal(inferIntent(text, "plan"), "discuss", text.slice(0, 80));
+  }
+});
+test("without a mode, wording that only starts like a command is never a delivery or a review", () => {
+  for (const text of requestWordings)
+    assert.match(inferIntent(text)!, /^(?:edit|discuss)$/, text.slice(0, 80));
+  for (const text of [
+    "Merge the two parsing helpers into the main module",
+    "Create a PR template for the repo",
+    "Review the parser and fix the crash on empty input",
+  ])
+    assert.equal(inferIntent(text), "edit", text);
+  assert.equal(
+    inferIntent("Review server/turn.ts and explain how leases work"),
+    "discuss",
+  );
+});
+test("ordinary Build and Plan requests that mention merging, PRs or reviews run as turns", (t) => {
+  const { store, domain, session } = setup(t);
+  try {
+    finish(domain, domain.claim()!);
+    for (const mode of ["build", "plan"] as const)
+      for (const content of [
+        "Merge the two parsing helpers into the main module",
+        "Create a PR template for the repo",
+        "Review server/turn.ts and explain how leases work",
+      ]) {
+        domain.message(session.id, "local-owner", {
+          content,
+          mode,
+          attachments: [],
+          requestId: `${mode}-${content}`,
+        });
+        const job = domain.claim()!;
+        assert.equal(job.execution.kind, "turn", content);
+        assert.equal(job.execution.editable, mode === "build", content);
+        finish(domain, job);
+      }
+    assert.equal(store.list("deliveries", { sessionId: session.id }).length, 0);
+  } finally {
+    store.close();
+  }
+});
 test("natural edit requests and implementation approvals create writable turns while the lock still fences edits", (t) => {
   const { store, domain, project } = setup(t);
   const session = domain.createSession("local-owner", {

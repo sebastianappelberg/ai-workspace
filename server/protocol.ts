@@ -480,6 +480,11 @@ const mainContextSchema = z
       .optional(),
   })
   .strict();
+export const needsOwnerReasonLimit = 1000;
+const needsOwnerSchema = z.object({
+  needed: z.boolean(),
+  reason: z.string().max(needsOwnerReasonLimit).optional(),
+});
 export const turnStateSchema = z
   .object({
     /** A successful provider run; recovery never asks the model again. */
@@ -490,6 +495,8 @@ export const turnStateSchema = z
         output: z.string().max(200_000),
         nativeId: z.string().max(200).optional(),
         actualModel: z.string().max(200).optional(),
+        /** What this run said of the owner, apart from any run after it. */
+        needsOwner: needsOwnerSchema.optional(),
       })
       .optional(),
     /** The native conversation, saved as soon as the harness reports it. */
@@ -520,6 +527,11 @@ export const turnStateSchema = z
     fixRounds: z.number().int().min(0).max(10).optional(),
     commitMessage: z.string().min(1).max(120).optional(),
     summary: z.string().min(1).max(20_000).optional(),
+    /**
+     * Whether the latest agent run says it needs the owner (operation
+     * needs_owner). Null clears it: every run starts without one.
+     */
+    needsOwner: needsOwnerSchema.nullable().optional(),
     attempts: z.array(attemptSchema).max(30).optional(),
     /**
      * Following main moved the code at the start of this turn: saved before
@@ -1233,6 +1245,11 @@ export const toolSchema = z.discriminatedUnion("operation", [
   z.object({
     operation: z.literal("summary"),
     content: z.string().trim().min(1).max(20_000),
+  }),
+  z.object({
+    operation: z.literal("needs_owner"),
+    needed: z.boolean(),
+    reason: z.string().trim().max(needsOwnerReasonLimit).optional(),
   }),
   z.object({
     operation: z.literal("messages"),

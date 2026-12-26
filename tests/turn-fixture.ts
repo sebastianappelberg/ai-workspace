@@ -41,6 +41,10 @@ export async function turn(
     attachments?: Record<string, Buffer>;
     /** The owner stops the turn while its final tree lookup runs. */
     stopDuringLookup?: boolean;
+    /** What the agent's first run replies. */
+    reply?: string;
+    /** The agent's first run ends with an unresolved conflict in the index. */
+    conflict?: boolean;
   } = {},
 ) {
   // The fixture executable lives in the ignored checkout-local directory,
@@ -76,9 +80,16 @@ if(args.includes('workbench.role=agent')) {
   replies.push({status:r.status,body:await r.json()}); }
   fs.writeFileSync(path.join(root,'tools.json'),JSON.stringify(replies)); }
  fs.writeFileSync(path.join(repo,'round-'+round+'.txt'),'edit\\n');
+ if(${!!scenario.conflict} && !round) {
+  const {execFileSync}=await import('node:child_process');
+  const git=(args,input)=>execFileSync('git',['-C',repo,...args],{input,env:{...process.env,GIT_DIR:path.join(repo,'../git'),GIT_WORK_TREE:repo}}).toString().trim();
+  const blob=(text)=>git(['hash-object','-w','--stdin'],text);
+  fs.writeFileSync(path.join(repo,'both.txt'),'<<<<<<< ours\\n');
+  git(['update-index','--index-info'],['base','ours','theirs'].map((t,i)=>'100644 '+blob(t)+' '+(i+1)+'\\tboth.txt\\n').join(''));
+ }
  if(round>0 && round>=${fixesOn}) fs.writeFileSync(path.join(repo,'fixed.txt'),'fixed\\n');
  console.log(JSON.stringify({type:'thread.started',thread_id:'native-fixture'}));
- console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:round?'Fix attempt '+round+'.':'Saved edit.'}}));
+ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:round?'Fix attempt '+round+'.':${JSON.stringify(scenario.reply ?? "Saved edit.")}}}));
  process.exit(0);
 }
 if(args[0]==='port') { console.log('0.0.0.0:'+process.env.FIX_FIXTURE_PORT); process.exit(0); }
@@ -242,9 +253,12 @@ exec '${git}' "$@"
     ).catch(() => {
       throw new Error(output);
     });
-    const runs: string[][] = JSON.parse(
-      readFileSync(resolve(root, "runs.json"), "utf8"),
-    );
+    // A recovered turn whose model already finished never starts the agent.
+    const read = (name: string, none: string) =>
+      existsSync(resolve(root, name))
+        ? readFileSync(resolve(root, name), "utf8")
+        : none;
+    const runs: string[][] = JSON.parse(read("runs.json", "[]"));
     return {
       tools: tools.length
         ? (JSON.parse(readFileSync(resolve(root, "tools.json"), "utf8")) as {
@@ -260,9 +274,13 @@ exec '${git}' "$@"
       completed: requests.find(
         (r) => r.path === "/executions/fix-execution/complete",
       )!.body,
+      /** The turn-state patches the worker saved, in order. */
+      turnSaves: requests
+        .filter((r) => r.path === "/executions/fix-execution/turn")
+        .map((r) => r.body.turn),
       runs,
       lookedUp: existsSync(lookup),
-      context: JSON.parse(readFileSync(resolve(root, "context.json"), "utf8")),
+      context: JSON.parse(read("context.json", "null")),
       attachments: existsSync(resolve(root, "attachments.json"))
         ? (JSON.parse(
             readFileSync(resolve(root, "attachments.json"), "utf8"),

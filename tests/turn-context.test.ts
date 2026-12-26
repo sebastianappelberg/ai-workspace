@@ -126,10 +126,12 @@ test("commit subjects describe the request and PR reviews produce reusable summa
     "Set the default session model in the global settings",
   );
   assert.match(promptFor(j), /operation commit_message/);
+  assert.match(promptFor(j), /operation needs_owner/);
   j.execution.kind = "repair";
   assert.equal(turnCommitMessage(j), "Fix review findings");
   j.execution.kind = "review";
   assert.match(promptFor(j), /self-contained/);
+  assert.doesNotMatch(promptFor(j), /needs_owner/);
   assert.match(promptFor(j), /"validation"/);
   assert.match(promptFor(j), /Report every item you find, not only the first/);
   j.execution.kind = "turn";

@@ -3,6 +3,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { defaultDefinition } from "../shared/types.ts";
+import { runTool } from "../server/agent-tools.ts";
+import { DomainError } from "../contract/errors.ts";
 import { turn } from "./turn-fixture.ts";
 
 test(
@@ -158,3 +160,226 @@ test(
     assert.equal(r.summaries.at(-1).content, "Built M1");
   },
 );
+
+test(
+  "needs_owner decides whether the finished turn waits for the owner",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const offer = "Added the feed. Want me to open a draft PR?";
+    const noTests = { testOnTurn: false };
+    for (const [tools, reply, question] of [
+      [[{ needed: true, reason: "Pick a region" }], "Stopped here.", true],
+      [[{ needed: false }], offer, false],
+      // The last answer counts.
+      [[{ needed: true }, { needed: false, reason: "" }], offer, false],
+      [[], offer, true],
+      [[], "Added the feed.", false],
+    ] as const) {
+      const r = await turn(
+        0,
+        tools.map((t) => ({ operation: "needs_owner", ...t })),
+        true,
+        noTests,
+        { reply },
+      );
+      for (const t of r.tools) assert.equal(t.status, 200);
+      assert.equal(r.completed.status, "succeeded");
+      assert.equal(r.completed.question, question, JSON.stringify(tools));
+      assert.equal(
+        r.activity.some((a) => a.title === "Needs the owner: Pick a region"),
+        tools.some((t) => "reason" in t && !!t.reason),
+      );
+    }
+  },
+);
+
+test(
+  "a fix round starts without the earlier needs_owner answer, and validation that still fails waits whatever it said",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const fixed = await turn(1, [{ operation: "needs_owner", needed: true }]);
+    assert.equal(fixed.runs.length, 2);
+    assert.equal(fixed.completed.status, "succeeded");
+    assert.equal(fixed.completed.question, false);
+    assert.deepEqual(
+      fixed.turnSaves.filter((s) => "needsOwner" in s),
+      [{ needsOwner: { needed: true } }, { needsOwner: null }],
+    );
+    const failing = await turn(Infinity, [
+      { operation: "needs_owner", needed: false },
+    ]);
+    assert.equal(failing.completed.status, "failed");
+    assert.equal(failing.completed.question, true);
+  },
+);
+
+const attempt = (turn: object, execution: object = {}) => ({
+  job: {
+    execution: {
+      id: "fix-execution",
+      kind: "turn",
+      harness: "codex",
+      model: "fixture",
+      effort: "low",
+      editable: true,
+      leaseToken: "fixture-lease",
+      createdAt: new Date().toISOString(),
+      attempt: 2,
+      turn,
+      ...execution,
+    },
+  },
+});
+
+test(
+  "an ordinary Build turn that leaves conflicts waits for the owner, whatever needs_owner said",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const r = await turn(
+      0,
+      [{ operation: "needs_owner", needed: false }],
+      true,
+      { testOnTurn: false },
+      { conflict: true, reply: "All done." },
+    );
+    assert.equal(r.tools[0].status, 200);
+    assert.equal(r.completed.status, "succeeded", JSON.stringify(r.completed));
+    assert.equal(r.completed.question, true);
+    // Only a main integration reports its paths to the delivery.
+    assert.equal(r.completed.conflictPaths, undefined);
+  },
+);
+
+test(
+  "a resumed attempt answers for itself: an interrupted run's needs_owner never decides for another run",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const asks = "Which region should it use?";
+    const noTests = { testOnTurn: false };
+    // The interrupted run saved no result, so the model runs again.
+    const again = await turn(0, [], true, noTests, {
+      ...attempt({ needsOwner: { needed: false } }),
+      reply: asks,
+    });
+    assert.equal(again.runs.length, 1);
+    assert.equal(again.completed.question, true);
+    // A finished run keeps its own answer, not the one a cut-short fix round
+    // left behind, and is not repeated.
+    for (const [own, output, question] of [
+      [{ needed: true }, "The deploy key is missing.", true],
+      [{ needed: false }, asks, false],
+      [undefined, asks, true],
+    ] as const) {
+      const recovered = await turn(
+        0,
+        [],
+        true,
+        noTests,
+        attempt({
+          provider: {
+            harness: "codex",
+            revision: "a".repeat(40),
+            output,
+            ...(own && { needsOwner: own }),
+          },
+          needsOwner: { needed: !question },
+        }),
+      );
+      assert.equal(recovered.runs.length, 0);
+      assert.equal(recovered.completed.question, question, output);
+    }
+    // And a run that finishes saves its answer with its result.
+    const finished = await turn(
+      0,
+      [{ operation: "needs_owner", needed: false }],
+      true,
+      noTests,
+    );
+    assert.deepEqual(
+      finished.turnSaves.find((s) => s.provider).provider.needsOwner,
+      { needed: false },
+    );
+  },
+);
+
+test(
+  "a main integration recovered after its agent resolved the merge still asks what the agent asked",
+  { skip: process.platform === "win32", timeout: 60_000 },
+  async () => {
+    const { job } = attempt(
+      {
+        provider: {
+          harness: "codex",
+          revision: "a".repeat(40),
+          output: "Resolved both files. The retention period is undecided.",
+          needsOwner: { needed: true },
+        },
+        summary: "Merges main.",
+      },
+      { kind: "integration", deliveryId: "delivery" },
+    );
+    const mainRevision = "b".repeat(40);
+    const r = await turn(
+      0,
+      [],
+      true,
+      {},
+      {
+        job: {
+          ...job,
+          delivery: {
+            id: "delivery",
+            mode: "merge_main",
+            baseBranch: "main",
+            mainRevision,
+            conflictPaths: ["code.ts"],
+          },
+        },
+      },
+    );
+    assert.equal(r.runs.length, 0);
+    assert.equal(r.completed.status, "succeeded", JSON.stringify(r.completed));
+    assert.equal(r.completed.question, true);
+    assert.match(r.completed.output, /retention period is undecided/);
+    assert.equal(r.completed.mainRevision, mainRevision);
+    assert.deepEqual(r.completed.conflictPaths, []);
+    assert.equal(r.summaries.at(-1).content, "Merges main.");
+  },
+);
+
+test("needs_owner works in every turn but a review, under the turn's lease, with its reason redacted", async () => {
+  const call = async (
+    execution: object,
+    body: object = { needed: true, reason: "Set password=hunter2" },
+    held = true,
+  ) => {
+    const saves: any[] = [];
+    await runTool(
+      {} as any,
+      (async () => {
+        if (!held) throw new DomainError("Lease is no longer valid", 409);
+        return {};
+      }) as any,
+      {
+        job: { execution: { id: "e", leaseToken: "l", ...execution } },
+        turn: { save: async (patch: object) => void saves.push(patch) },
+        record: () => {},
+      } as any,
+      { operation: "needs_owner", ...body } as any,
+    ).catch((error) => saves.push(error.status));
+    return saves;
+  };
+  for (const execution of [
+    { kind: "turn", editable: false },
+    { kind: "turn", editable: true },
+    { kind: "repair", editable: true },
+    { kind: "integration", editable: true },
+  ]) {
+    const [saved] = await call(execution);
+    assert.equal(saved.needsOwner.needed, true);
+    assert.match(saved.needsOwner.reason, /^Set password=/);
+    assert.doesNotMatch(saved.needsOwner.reason, /hunter2/);
+  }
+  assert.deepEqual(await call({ kind: "review", editable: false }), [409]);
+  assert.deepEqual(await call({ kind: "turn" }, undefined, false), [409]);
+});

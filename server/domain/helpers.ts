@@ -119,28 +119,71 @@ export function stoppedDeliveryError(d: Delivery, step?: Execution) {
   return `The ${step.kind} step was interrupted${cause}. Resume to continue it, ${retry}, or cancel the delivery.`;
 }
 
-export function inferIntent(text: string): Message["intent"] {
+// What a whole-message command may name: the session's own work, never a part
+// of the code ("the two helpers", "server/turn.ts").
+const ownWork =
+  "(?:this|it|that|these|everything|(?:(?:this|that|these|the|my|your|our|all|all the|all these) )?(?:current |latest )?(?:changes?|work|code|branch|diff|pr|pull request))";
+const mainBranch =
+  "(?:the )?(?:(?:main|master)(?: branch)?|default branch)(?: on github)?";
+const commands: [Message["intent"], RegExp][] = [
+  [
+    "merge",
+    new RegExp(
+      `^merge (?:(?:${ownWork}|(?:this|the) session) )?(?:in)?to ${mainBranch}(?: and push(?: it| them)?(?: to (?:github|${mainBranch}))?)?$`,
+    ),
+  ],
+  [
+    "deliver",
+    new RegExp(
+      `^(?:open|create|publish|submit) (?:(?:a|the) )?(?:new )?(?:draft )?(?:pr|pull request)(?: (?:for|with|from) ${ownWork})?(?: (?:to|into|against) ${mainBranch})?$`,
+    ),
+  ],
+  ["review", new RegExp(`^review(?: ${ownWork})?$`)],
+  [
+    "review_fix",
+    new RegExp(
+      `^review(?: ${ownWork})? and (?:fix|repair)(?: (?:them|${ownWork}|(?:(?:any|all|the|all the) )?(?:blocking )?(?:findings|issues|problems|blockers)))?$`,
+    ),
+  ],
+];
+
+/**
+ * The delivery or review a message asks for when all of it is that command,
+ * politely put or not. Anything more ("Merge the two helpers into the main
+ * module") is a request for the agent, never a command.
+ */
+function wholeCommand(text: string): Message["intent"] | undefined {
+  // No command is longer, and the patterns never read a long message.
+  if (text.length > 200) return;
+  const said = text.trim().toLowerCase().replace(/\s+/g, " ");
+  // Only a polite request ends in a question mark: "Merge to main?" asks.
+  const [, command] =
+    /^(?:can|could|would|will) you (?:please )?(.+?)(?: now)?(?:,? please)?[.!?]*$/.exec(
+      said,
+    ) ??
+    /^(?:please,? )?(.+?)(?: now)?(?:,? please)?[.!]*$/.exec(said) ??
+    [];
+  return commands.find(([, form]) => form.test(command ?? ""))?.[0];
+}
+
+/**
+ * What a message the owner typed asks for. Its mode decides, unless the whole
+ * message is a delivery or review command; Plan never delivers. Without a
+ * mode (API callers), natural edit requests are read from the wording.
+ */
+export function inferIntent(
+  text: string,
+  mode?: Message["mode"],
+): Message["intent"] {
+  const command = wholeCommand(text);
+  if (mode === "plan")
+    return command === "review" || command === "review_fix"
+      ? command
+      : "discuss";
+  if (command) return command;
+  if (mode === "build") return "edit";
   if (
-    /^(?:(?:please|can you|could you)\s+)?merge\b[\s\S]*\b(?:into|to)\s+(?:the\s+)?(?:main|master|default\s+branch)\b/i.test(
-      text.trim(),
-    )
-  )
-    return "merge";
-  if (
-    /^(?:(?:please|can you|could you)\s+)?review\b[\s\S]*\band\s+(?:fix|repair)\b/i.test(
-      text.trim(),
-    )
-  )
-    return "review_fix";
-  if (
-    /^(?:(?:please|can you|could you)\s+)?(?:open|create|publish|submit)\s+(?:a\s+|the\s+)?(?:draft\s+)?(?:pr|pull request)\b/i.test(
-      text.trim(),
-    )
-  )
-    return "deliver";
-  if (/^(?:please\s+)?review\b/i.test(text.trim())) return "review";
-  if (
-    /^(?:(?:please|can you(?: please)?|could you(?: please)?|i want(?: you)? to|i would like(?: you)? to|i[’']d like(?: you)? to|let[’']s)\s+)?(?:implement|fix|change|add|remove|build|create|update|refactor|write|make|try|run)\b/i.test(
+    /^(?:(?:please|can you(?: please)?|could you(?: please)?|i want(?: you)? to|i would like(?: you)? to|i[’']d like(?: you)? to|let[’']s)\s+)?(?:implement|fix|change|add|remove|build|create|update|refactor|write|make|try|run|merge|review\b[\s\S]*\band\s+(?:fix|repair))\b/i.test(
       text.trim(),
     ) ||
     /^(?:please\s+)?(?:go ahead|proceed)(?:\s+(?:with|and))?\s+(?:the\s+)?(?:implementation|implement|changes|code changes|coding|fix|build)\b/i.test(

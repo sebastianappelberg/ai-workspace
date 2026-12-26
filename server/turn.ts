@@ -355,7 +355,7 @@ async function prepareTurnContext(o: {
     prompt =
       promptFor(resumable) +
       (native && e.attempt > 1
-        ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes."
+        ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes. An earlier needs_owner no longer counts."
         : "");
     freshStart = !native ? resumable.freshStart?.reason : undefined;
     context = {
@@ -670,7 +670,9 @@ async function runTurn(
       await complete(completion);
       return;
     }
-    if (e.kind === "integration") {
+    const recovery =
+      e.kind === "integration" ? integrationRecovery(turn.state) : undefined;
+    if (e.kind === "integration" && recovery !== "report") {
       ensure(job.delivery?.mode === "merge_main", "No requested main delivery");
       await evidence({
         checkpoint: await runtime.checkpoint(id, "Before main integration"),
@@ -711,7 +713,11 @@ async function runTurn(
         },
       });
       ensure(!stopped(), "Main integration was interrupted");
-      if (!integration.conflicts.length && !e.integrationReply) {
+      if (
+        !integration.conflicts.length &&
+        !e.integrationReply &&
+        recovery !== "rerun"
+      ) {
         const checkpoint = await runtime.checkpoint(
           id,
           `Integrate ${integration.baseBranch}`,
@@ -761,7 +767,17 @@ async function runTurn(
     );
     await evidence({ checkpoint });
     // A model run that already finished in an earlier attempt is not repeated.
-    parsed = savedProviderRun(turn.state, e, checkpoint.revision);
+    parsed = savedProviderRun(
+      turn.state,
+      e,
+      // The checkpoint above may have just committed the merge it resolved.
+      recovery === "report"
+        ? turn.state.provider!.revision
+        : checkpoint.revision,
+    );
+    // Its own answer comes back with it, not one a cut-short fix round gave.
+    if (parsed)
+      await turn.save({ needsOwner: turn.state.provider?.needsOwner ?? null });
     const home = resolve(
       runtime.directory(id),
       "agent-homes",
@@ -837,6 +853,9 @@ async function runTurn(
         const before = await app("context", { leaseToken: lease }, e.id);
         if (before.session.readOnly || before.session.writer !== "agent")
           ensure(!e.editable, "Session no longer authorizes writes", 409);
+        // needs_owner answers for the run that called it: neither a resumed
+        // attempt nor a fix round inherits an earlier run's.
+        if (turn.state.needsOwner) await turn.save({ needsOwner: null });
         run.authorize();
       },
       interrupted: () => stopped() || deps.stopping(),
@@ -1051,6 +1070,23 @@ export function turnMain(
   };
 }
 
+/**
+ * What a recovered main integration owes the owner's question, which a merge
+ * that is clean by now would otherwise skip: a finished run that asked is
+ * reported as it ended, before a newer main is read, and one cut short after
+ * saying it needs the owner runs again, also when that rerun, which clears the
+ * answer as it starts, was cut short too.
+ */
+export function integrationRecovery(
+  state: TurnState,
+): "report" | "rerun" | undefined {
+  const run = state.provider;
+  if (run && waitsForOwner(run, run.output)) return "report";
+  return state.needsOwner?.needed || (!run && state.needsOwner === null)
+    ? "rerun"
+    : undefined;
+}
+
 export function savedProviderRun(
   state: TurnState,
   e: { harness: Provider; kind: Job["execution"]["kind"] },
@@ -1107,6 +1143,21 @@ export function asksOwner(output: string) {
     .some((b) => /\?[*_)"'\u201d\u2019]*(?:\s|$)/.test(b));
 }
 
+/**
+ * Whether a finished run waits for the owner. Unresolved conflicts always do;
+ * otherwise the agent's own answer (operation needs_owner) counts, and its
+ * reply's wording only when it gave none.
+ */
+export function waitsForOwner(
+  state: Pick<TurnState, "needsOwner">,
+  output: string,
+  conflictPaths?: string[],
+) {
+  return (
+    !!conflictPaths?.length || (state.needsOwner?.needed ?? asksOwner(output))
+  );
+}
+
 /** When a limited turn retries: the provider's reported reset, else a
  * 60-minute backoff. `resetAt` tells the application the time is known, so
  * it can weigh it against its quota snapshot. */
@@ -1135,6 +1186,7 @@ function saveProvider(
       output: redact(parsed.output).slice(-200_000),
       ...(parsed.nativeId && { nativeId: parsed.nativeId }),
       ...(parsed.actualModel && { actualModel: parsed.actualModel }),
+      ...(turn.state.needsOwner && { needsOwner: turn.state.needsOwner }),
     },
   });
 }
@@ -1245,11 +1297,14 @@ async function checkAndFix(
       await s.evidence(report(environmentError));
     }
     const changed = revision !== s.checkpointRevision;
+    // A Build turn or a repair can also hold conflicts, from following main.
     conflictPaths =
-      e.kind === "integration" ? await runtime.mergeConflicts(id) : undefined;
+      e.kind === "integration" || e.editable
+        ? await runtime.mergeConflicts(id)
+        : undefined;
     question =
       e.kind !== "review" &&
-      (asksOwner(parsed.output) || !!conflictPaths?.length);
+      waitsForOwner(turn.state, parsed.output, conflictPaths);
     failures = [];
     if (e.editable && !s.light && !stopped()) {
       const pending = pendingAttempt(turn.attempts);

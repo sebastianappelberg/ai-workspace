@@ -24,6 +24,8 @@ import {
   turnFollow,
   turnMain,
   asksOwner,
+  waitsForOwner,
+  integrationRecovery,
 } from "../server/turn.ts";
 import { turnStateSchema, type TurnState } from "../server/protocol.ts";
 import type { Job } from "../shared/types.ts";
@@ -592,6 +594,70 @@ test("a reply asks the owner when its closing blocks hold a question", () => {
     false,
   );
   assert.equal(asksOwner("The tests pass."), false);
+});
+
+test("the agent's needs_owner answer decides over its wording, and conflicts over both", () => {
+  const asks = "Done. Want me to open a draft PR?";
+  const states = "The deploy key is missing.";
+  assert.equal(waitsForOwner({ needsOwner: { needed: true } }, states), true);
+  assert.equal(waitsForOwner({ needsOwner: { needed: false } }, asks), false);
+  // Without an answer, or with a cleared one, the reply's wording decides.
+  for (const state of [{}, { needsOwner: null }]) {
+    assert.equal(waitsForOwner(state, asks), true);
+    assert.equal(waitsForOwner(state, states, []), false);
+  }
+  assert.equal(
+    waitsForOwner({ needsOwner: { needed: false } }, states, ["code.ts"]),
+    true,
+  );
+});
+
+test("a recovered main integration never skips a question its agent left", () => {
+  const run = (output: string, needed?: boolean) => ({
+    provider: {
+      harness: "claude" as const,
+      revision: "a".repeat(40),
+      output,
+      ...(needed !== undefined && { needsOwner: { needed } }),
+    },
+  });
+  // A finished run that asked, by its answer or its wording, is reported.
+  assert.equal(integrationRecovery(run("Resolved.", true)), "report");
+  assert.equal(integrationRecovery(run("Keep both?")), "report");
+  // One cut short after asking left no reply to report: it runs again, also
+  // when that rerun cleared the answer and was cut short itself.
+  for (const needsOwner of [{ needed: true }, null])
+    assert.equal(integrationRecovery({ needsOwner }), "rerun");
+  // Otherwise a merge that is clean by now goes on without the agent.
+  for (const state of [
+    {},
+    run("Resolved."),
+    run("Resolved. Anything else?", false),
+    // A finished fix round that gave no answer after an earlier one's.
+    { ...run("Resolved."), needsOwner: null },
+    { needsOwner: { needed: false } },
+  ])
+    assert.equal(integrationRecovery(state), undefined);
+});
+
+test("a needs_owner answer is saved with the turn, and a fix round's clearing survives recovery", () => {
+  const f = setup();
+  const job = f.domain.claim()!;
+  const saved = () =>
+    f.domain.turnOf(f.store.require("executions", job.execution.id));
+  // A turn saved before the field existed still loads.
+  f.save(job, { fixRounds: 0, commitMessage: "Add it" });
+  assert.equal(saved().needsOwner, undefined);
+  f.save(job, { needsOwner: { needed: true, reason: "Pick a region" } });
+  assert.deepEqual(saved().needsOwner, {
+    needed: true,
+    reason: "Pick a region",
+  });
+  // As the worker sends it: JSON, which would drop an undefined value.
+  f.save(job, JSON.parse(JSON.stringify({ fixRounds: 1, needsOwner: null })));
+  assert.equal(saved().needsOwner, null);
+  assert.equal(saved().commitMessage, "Add it");
+  assert.equal(waitsForOwner(saved(), "Fixed."), false);
 });
 
 test("materializeAttachments fetches missing binaries once, caches them, handles inline/empty, and cleans temp files", async () => {

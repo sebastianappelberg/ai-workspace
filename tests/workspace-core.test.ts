@@ -266,6 +266,7 @@ test("workspace turns get their own prompt and a bounded view of the workspace, 
   assert.deepEqual(context.messages.at(-1)?.focus, { sessionId: target.id });
   const prompt = promptFor(job);
   assert.match(prompt, /Workspace agent/);
+  assert.match(prompt, /operation needs_owner/);
   assert.match(prompt, /"operation":"workspace"/);
   assert.match(prompt, /followUp:true/);
   assert.match(prompt, /connection_logs \{projectId/);

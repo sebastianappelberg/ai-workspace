@@ -356,26 +356,13 @@ export function createSessions(
       (!input.origin && !input.fromSession) || input.intent,
       "Work the owner didn't type needs an explicit intent",
     );
-    const inferred = input.intent ?? inferIntent(input.content);
     // A Workspace session has no code of its own to review or deliver: wording
     // like "merge X to main" is a request its agent carries out on X.
     const intent: Message["intent"] = inWorkspace(s)
       ? input.intent === "discuss" || input.mode === "plan" || s.readOnly
         ? "discuss"
         : "edit"
-      : (input.intent ??
-        (input.mode === "plan"
-          ? inferred === "review" || inferred === "review_fix"
-            ? inferred
-            : "discuss"
-          : input.mode === "build"
-            ? inferred === "deliver" ||
-              inferred === "merge" ||
-              inferred === "review" ||
-              inferred === "review_fix"
-              ? inferred
-              : "edit"
-            : inferred));
+      : (input.intent ?? inferIntent(input.content, input.mode));
     ensure(
       !(
         input.mode === "plan" &&

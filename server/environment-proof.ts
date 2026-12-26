@@ -256,5 +256,5 @@ export function fixPrompt(failures: CheckFailure[], round: number) {
     .map((f) => `## ${stepNames[f.step]}\n${tail(f.detail)}`)
     .join(
       "\n\n",
-    )}\n\nFix the cause now, within the owner's request: repair the code, or the environment with operation environment. Do not repeat work that already passed. For an unsaved definition, fix it and call environment again; if only its test command still fails and you cannot fix it, call environment with the definition and flag:{reason}. Update commit_message and summary if your changes evolved. If you cannot fix it, say what is needed and end with a concise question for the owner.`;
+    )}\n\nFix the cause now, within the owner's request: repair the code, or the environment with operation environment. Do not repeat work that already passed. For an unsaved definition, fix it and call environment again; if only its test command still fails and you cannot fix it, call environment with the definition and flag:{reason}. Update commit_message and summary if your changes evolved. If you cannot fix it, say what is needed, end with a concise question for the owner and call needs_owner with needed:true; an earlier needs_owner no longer counts.`;
 }

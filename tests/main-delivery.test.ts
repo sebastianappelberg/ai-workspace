@@ -1218,6 +1218,43 @@ test("a repair interrupted by a lease expiry blocks the merge recoverably, and R
   }
 });
 
+test("a Build reply worded like a delivery or review continues the waiting merge", () => {
+  for (const content of [
+    "Merge both versions into the main handler",
+    "Review both sides and keep the one from main",
+    "Review the conflict and fix it the way main does",
+    "Create a PR template section for both",
+  ]) {
+    const f = domainFixture();
+    try {
+      const d = f.domain.requestMerge(f.session.id, "owner", "merge");
+      f.finish(f.domain.claim()!, {
+        question: true,
+        output: "Which behavior should the conflict preserve?",
+        mainRevision: "c".repeat(40),
+        conflictPaths: ["code.ts"],
+      });
+      assert.equal(
+        f.store.require("deliveries", d.id).status,
+        "awaiting_input",
+      );
+      f.domain.message(f.session.id, "owner", {
+        content,
+        mode: "build",
+        requestId: "answer",
+        attachments: [],
+      });
+      const answer = f.domain.claim()!;
+      assert.equal(answer.execution.kind, "integration", content);
+      assert.equal(answer.execution.deliveryId, d.id);
+      assert.equal(answer.execution.integrationReply, true);
+      assert.equal(f.store.list("deliveries").length, 1);
+    } finally {
+      f.store.close();
+    }
+  }
+});
+
 test("a delivery already stuck waiting on a stopped step is reconciled at the next claim", () => {
   const f = domainFixture();
   try {

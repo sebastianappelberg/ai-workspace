@@ -4,6 +4,7 @@
 import type { Runtime } from "./runtime.ts";
 import type { AppCall } from "./app-client.ts";
 import { ensure } from "../contract/errors.ts";
+import { redact } from "../contract/redact.ts";
 import {
   flaggable,
   proofRefusal,
@@ -12,7 +13,11 @@ import {
   type Attempt,
   type Proof,
 } from "./environment-proof.ts";
-import { environmentReport, type ToolRequest } from "./protocol.ts";
+import {
+  environmentReport,
+  needsOwnerReasonLimit,
+  type ToolRequest,
+} from "./protocol.ts";
 import { landedReport } from "./follow-main.ts";
 import { artifactName } from "./artifact-names.ts";
 import { saveProjectDefinition, type ActiveTurn } from "./turn.ts";
@@ -183,6 +188,25 @@ export async function runTool(
       ensure(e.editable, "Only a writable turn changes code", 409);
       await turn.save({ summary: b.content });
       return { body: { ok: true } };
+    case "needs_owner": {
+      ensure(
+        e.kind !== "review",
+        "A review reports through its verdict; put owner questions in its notes",
+        409,
+      );
+      // Masking can lengthen the text past what the saved state allows.
+      const reason =
+        b.reason && redact(b.reason).slice(0, needsOwnerReasonLimit);
+      await turn.save({
+        needsOwner: { needed: b.needed, ...(reason && { reason }) },
+      });
+      if (b.needed)
+        record({
+          kind: "event",
+          title: `Needs the owner${reason ? `: ${firstLine(reason)}` : ""}`,
+        });
+      return { body: { ok: true } };
+    }
     case "messages":
       return {
         body: await app(
