@@ -29,7 +29,7 @@ import {
   type Environment,
   type Session,
 } from "../../shared/types.ts";
-import { idleRetentionMs, type RuntimeHost } from "./types.ts";
+import { idleCacheRetentionMs, type RuntimeHost } from "./types.ts";
 
 /**
  * Held while a project's cache volumes are created and while they are
@@ -61,8 +61,8 @@ interface ListedEnvironment {
 
 /**
  * Unarchived projects where neither the project nor any session had activity
- * for `idleRetentionMs` and no session has work, with their sessions. A missing
- * or invalid date counts as activity.
+ * for `idleCacheRetentionMs` and no session has work, with their sessions. A
+ * missing or invalid date counts as activity.
  */
 export function idleCacheProjects(
   environments: ListedEnvironment[],
@@ -72,7 +72,9 @@ export function idleCacheProjects(
   // stored: parsing moves one such as February 30 to another day.
   const old = (at?: string) => {
     const ms = Date.parse(at ?? "");
-    return now - ms >= idleRetentionMs && new Date(ms).toISOString() === at;
+    return (
+      now - ms >= idleCacheRetentionMs && new Date(ms).toISOString() === at
+    );
   };
   const sessions = new Map<string, string[]>();
   const used = new Set<string>();

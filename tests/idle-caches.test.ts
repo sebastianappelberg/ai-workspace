@@ -10,11 +10,8 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { command } from "../server/execution.ts";
-import {
-  Runtime,
-  idleRetentionMs,
-  idleCacheProjects,
-} from "../server/runtime.ts";
+import { Runtime, idleCacheProjects } from "../server/runtime.ts";
+import { idleCacheRetentionMs } from "../server/runtime/types.ts";
 import { defaultDefinition } from "../shared/types.ts";
 import { fakeDocker, fixtureSession } from "./runtime-fixture.ts";
 
@@ -142,11 +139,11 @@ function fixture(root: string) {
 const temporary = () =>
   mkdtempDisposableSync(resolve(tmpdir(), "workbench-idle-caches-"));
 
-test("a project is idle only when nothing in it was used for 30 days", () => {
+test("a project is idle only when nothing in it was used for 7 days", () => {
   const now = Date.parse("2026-12-27T12:00:00Z");
   const at = (age: number) => new Date(now - age).toISOString();
-  const old = at(idleRetentionMs + 1000);
-  const recent = at(idleRetentionMs - 1000);
+  const old = at(idleCacheRetentionMs + 1000);
+  const recent = at(idleCacheRetentionMs - 1000);
   const entry = (id: string, o: any = {}): any => ({
     environment: { lastUsedAt: old, ...o.environment },
     session: {
@@ -163,6 +160,17 @@ test("a project is idle only when nothing in it was used for 30 days", () => {
     [...idleCacheProjects([entry("a"), entry("b")], now)],
     [["p", ["a", "b"]]],
   );
+  // In days, so the 30 days of `idleRetentionMs` would fail here.
+  const unusedFor = (days: number) => {
+    const date = at(days * 24 * 60 * 60_000);
+    return entry("a", {
+      environment: { lastUsedAt: date },
+      session: { lastInteractionAt: date },
+      project: { lastInteractionAt: date },
+    });
+  };
+  assert.equal(idleCacheProjects([unusedFor(8)], now).size, 1);
+  assert.equal(idleCacheProjects([unusedFor(6)], now).size, 0);
   for (const used of [
     { environment: { lastUsedAt: recent } },
     { environment: { lastUsedAt: "never" } },

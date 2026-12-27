@@ -429,7 +429,7 @@ async function prunePulledImages() {
     console.error(`Unused pulled images: ${redact(String(error))}`);
   }
 }
-/** Removes the shared caches of projects nobody used for `idleRetentionMs`. */
+/** Removes the shared caches of projects nobody used for `idleCacheRetentionMs`. */
 async function releaseIdleCaches(environments: Environments) {
   try {
     const removed = await runtime.releaseIdleCaches(

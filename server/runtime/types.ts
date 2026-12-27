@@ -212,6 +212,9 @@ export const setupCacheSnapshots = 2;
 /** Unused this long, a session's dependencies and a setup snapshot are removed. */
 export const idleRetentionMs = 30 * 24 * 60 * 60_000;
 
+/** Unused this long, a project loses its shared caches (idle-caches.ts). */
+export const idleCacheRetentionMs = 7 * 24 * 60 * 60_000;
+
 /** Narrow source surface needed to clone and configure `origin`. */
 export interface CloneSource {
   readonly target: { readonly remote: string };
