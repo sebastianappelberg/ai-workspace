@@ -242,6 +242,8 @@ export function createWorkspace(
       operationsAttention: Object.entries(state.operationsHealth)
         .filter(([, health]) => health !== "ok")
         .map(([projectId, health]) => ({ projectId, health })),
+      // Schedules that aren't running, and why.
+      automationsAttention: state.automationsAttention,
       ...(viewed &&
         viewed.ownerId === owner && {
           focus: {

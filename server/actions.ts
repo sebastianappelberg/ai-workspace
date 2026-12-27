@@ -258,10 +258,17 @@ export function createActions(
           : [];
       });
   }
+  /** Schedules that aren't running, and why. */
+  function attentionIn(list: ReturnType<typeof automations.list>) {
+    return list.flatMap((a) =>
+      a.attention ? [{ automationId: a.id, name: a.name, ...a.attention }] : [],
+    );
+  }
   function state(owner: string) {
     // The Workspace exists from the owner's first look at the workbench.
     domain.workspace(owner);
     const worker = domain.workerStatus();
+    const listed = automations.list(owner);
     // A later success on the same provider shows its login works again.
     const authNotices = store
       .providersFailingSince(owner, [
@@ -290,7 +297,8 @@ export function createActions(
       worker,
       authNotices,
       operationsHealth: operations.health(owner),
-      automations: automations.list(owner),
+      automations: listed,
+      automationsAttention: attentionIn(listed),
       snippets: snippets.names(owner),
       hostUpdate: store.get("meta", "host:update")
         ? JSON.parse(store.require("meta", "host:update").value)

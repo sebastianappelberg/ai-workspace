@@ -121,8 +121,9 @@ export type Next =
  * succeeded turn without a question asks for the delivery its grant allows
  * (or finishes the run); a question or a failure needs the owner. Once a
  * delivery was asked for, the delivery's own signals end the run; a review
- * and fix ends when its last step does, by that step's verdict. Paused turns
- * wait for the owner, unless the automation was lowered or turned off.
+ * and fix ends when its last step does, by that step's verdict. A turn paused
+ * by a provider limit waits while it resumes by itself; any other pause needs
+ * the owner, so it never holds the automation's place.
  */
 export function afterTurn(
   run: Pick<AutomationRun, "status" | "deliveryId"> & {
@@ -140,6 +141,11 @@ export function afterTurn(
     /** The automation was lowered or turned off since the run started. */
     lowered?: boolean;
     /**
+     * The run goes on by itself: its paused turn resumes once its provider's
+     * limit resets, or its reviewed delivery is about to be published.
+     */
+    resumes?: boolean;
+    /**
      * The run works in a Workspace session, which has no code of its own:
      * it delivers other sessions' work through its tools, each delivery
      * held to the run's grant, so its own turn ends the run.
@@ -148,12 +154,19 @@ export function afterTurn(
   } = {},
 ): Next {
   if (runFinished(run)) return { kind: "wait" };
-  // Interrupted turns wait for the owner's Resume; one held because the
-  // automation was lowered or turned off can't go on by itself.
-  if (turn.outcome === "paused" || turn.status === "paused")
-    return how.lowered
-      ? { kind: "finish", status: "needs_owner", reason: "automation changed" }
-      : { kind: "wait" };
+  // Only a provider limit's pause ends by itself. An interrupted turn waits
+  // for the owner's Resume, which continues the run from "needs you".
+  if (turn.outcome === "paused" || turn.status === "paused") {
+    if (how.lowered)
+      return {
+        kind: "finish",
+        status: "needs_owner",
+        reason: "automation changed",
+      };
+    return how.resumes || turn.status === "queued" || turn.status === "working"
+      ? { kind: "wait" }
+      : { kind: "finish", status: "needs_owner", reason: "turn paused" };
+  }
   const asks = turn.question || turn.status === "question";
   if (run.requested && run.requested !== "review_fix") {
     // The delivery machine runs its steps; only a question needs the owner.

@@ -430,6 +430,286 @@ test("revoking an automation during a claimed publication still frees the sessio
   );
 });
 
+/** Runs a merge_main automation until its merge is ready to publish. */
+function readyRun(f: ReturnType<typeof fixture>, automationId: string) {
+  const run = f.automations.runNow(owner, automationId, "ready");
+  f.finish(f.domain.claim()!);
+  f.finish(f.domain.claim()!, {
+    mainRevision: "c".repeat(40),
+    conflictPaths: [],
+  });
+  f.finish(f.domain.claim()!, {
+    review: { passed: true, findings: [], items: [] },
+  });
+  const deliveryId = f.store.require("runs", run.id).deliveryId!;
+  assert.equal(f.store.require("deliveries", deliveryId).status, "ready");
+  return { id: run.id, sessionId: run.sessionId!, deliveryId };
+}
+
+test("archiving a run whose merge is ready stops the merge before a later run starts", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = readyRun(f, a.id);
+  f.domain.archive(run.sessionId, owner, true);
+  const next = f.automations.runNow(owner, a.id, "next");
+  assert.equal(next.status, "started");
+  assert.equal(f.store.require("runs", run.id).status, "needs_owner");
+  const stopped = f.store.require("deliveries", run.deliveryId);
+  assert.equal(stopped.status, "blocked");
+  assert.match(stopped.error!, /stopped before publication \(/);
+  assert.throws(() => f.domain.claimDelivery(run.deliveryId), /not ready/);
+  // Restored, it still waits for the owner, who may retry the merge.
+  f.domain.archive(run.sessionId, owner, false);
+  assert.throws(() => f.domain.claimDelivery(run.deliveryId), /not ready/);
+  f.domain.retryDeliveryReview(run.sessionId, owner, "again");
+  assert.match(
+    f.store.require("deliveries", run.deliveryId).status,
+    /integrating|reviewing/,
+  );
+});
+
+test("a publication already claimed when its session is archived keeps the run's place", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = readyRun(f, a.id);
+  // Archived without the check that refuses it while a publication runs.
+  f.domain.claimDelivery(run.deliveryId);
+  f.store.put("sessions", {
+    ...f.store.require("sessions", run.sessionId),
+    archivedAt: new Date().toISOString(),
+  });
+  const next = f.automations.runNow(owner, a.id, "next");
+  assert.equal(next.reason, "busy");
+  assert.equal(f.store.require("deliveries", run.deliveryId).status, "ready");
+});
+
+test("pre-merge tests queued after the session was archived don't run beside a later run", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = readyRun(f, a.id);
+  const environment = f.store.require("environments", run.sessionId);
+  f.store.put("environments", {
+    ...environment,
+    definition: { ...environment.definition, testBeforeMerge: "npm test" },
+  });
+  f.domain.archive(run.sessionId, owner, true);
+  assert.throws(
+    () => f.domain.claimDelivery(run.deliveryId),
+    /pre-merge tests run before/,
+  );
+  const next = f.automations.runNow(owner, a.id, "next");
+  assert.equal(next.status, "started");
+  f.domain.archive(run.sessionId, owner, false);
+  assert.equal(f.domain.claim()!.session.id, next.sessionId);
+  assert.equal(f.domain.claim(), null);
+});
+
+test("a paused session whose merge is ready keeps the run's place until it is published", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = readyRun(f, a.id);
+  f.domain.interrupt(run.sessionId, owner);
+  assert.equal(f.automations.runNow(owner, a.id, "next").reason, "busy");
+  assert.equal(f.store.require("deliveries", run.deliveryId).status, "ready");
+});
+
+test("a paused run whose merge waits behind queued work gives up its place", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = readyRun(f, a.id);
+  f.domain.message(run.sessionId, owner, {
+    content: "Is this done?",
+    attachments: [],
+    requestId: "follow-up",
+    mode: "plan",
+  });
+  f.domain.interrupt(run.sessionId, owner);
+  assert.throws(() => f.domain.claimDelivery(run.deliveryId), /not ready/);
+  assert.equal(f.store.require("runs", run.id).status, "needs_owner");
+  assert.equal(f.store.require("deliveries", run.deliveryId).status, "blocked");
+  const next = f.automations.runNow(owner, a.id, "next");
+  assert.equal(next.status, "started");
+  // The follow-up still runs on Resume, without publishing the merge.
+  f.domain.resume(run.sessionId, owner);
+  f.finish(f.domain.claim()!);
+  assert.throws(() => f.domain.claimDelivery(run.deliveryId), /not ready/);
+});
+
+test("a delivery step paused by a provider limit keeps the run's place and resumes", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = f.automations.runNow(owner, a.id, "limited");
+  f.finish(f.domain.claim()!);
+  const step = f.domain.claim()!;
+  assert.equal(step.execution.kind, "integration");
+  f.finish(step, {
+    status: "paused",
+    error: "Provider limit reached",
+    retryAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.equal(f.store.require("runs", run.id).status, "started");
+  assert.equal(f.automations.runNow(owner, a.id, "next").reason, "busy");
+  f.store.put("executions", {
+    ...f.store.require("executions", step.execution.id),
+    retryAt: new Date(Date.now() - 1000).toISOString(),
+  });
+  assert.equal(f.domain.claim()!.execution.id, step.execution.id);
+});
+
+/** A ready merge whose session, in review, has a follow-up still queued. */
+function readyWithFollowUp(
+  f: ReturnType<typeof fixture>,
+  automationId: string,
+) {
+  const run = f.automations.runNow(owner, automationId, "reviewed");
+  f.finish(f.domain.claim()!);
+  f.finish(f.domain.claim()!, {
+    mainRevision: "c".repeat(40),
+    conflictPaths: [],
+  });
+  const review = f.domain.claim()!;
+  assert.equal(review.execution.kind, "review");
+  f.domain.message(run.sessionId!, owner, {
+    content: "Is this done?",
+    attachments: [],
+    requestId: "follow-up",
+    mode: "plan",
+  });
+  f.finish(review, { review: { passed: true, findings: [], items: [] } });
+  assert.equal(f.store.require("sessions", run.sessionId!).status, "review");
+  return run;
+}
+
+test("a follow-up sent during the final review runs before the merge, which stays ready", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = readyWithFollowUp(f, a.id);
+  const { deliveryId } = f.store.require("runs", run.id);
+  const holds = () => {
+    f.automations.tick();
+    assert.equal(f.store.require("runs", run.id).status, "started");
+    assert.equal(f.store.require("deliveries", deliveryId!).status, "ready");
+  };
+  holds();
+  assert.equal(f.automations.runNow(owner, a.id, "next").reason, "busy");
+  const followUp = f.domain.claim()!;
+  assert.equal(followUp.session.id, run.sessionId);
+  holds();
+  f.finish(followUp);
+  holds();
+  assert.ok(f.domain.claimDelivery(deliveryId!));
+});
+
+for (const earlier of [false, true])
+  test(`a follow-up queued in an archived review session waits for Resume${earlier ? ", archived by an earlier version" : ""}`, (t) => {
+    const f = fixture(t);
+    const a = f.create();
+    const run = readyWithFollowUp(f, a.id);
+    const sessionId = run.sessionId!;
+    f.domain.archive(sessionId, owner, true);
+    // Earlier versions archived it without pausing the follow-up.
+    if (earlier)
+      f.store.put("sessions", {
+        ...f.store.require("sessions", sessionId),
+        status: "review",
+      });
+    const next = f.automations.runNow(owner, a.id, "next");
+    assert.equal(next.status, "started");
+    f.domain.archive(sessionId, owner, false);
+    assert.equal(f.domain.claim()!.session.id, next.sessionId);
+    assert.equal(f.domain.claim(), null);
+    f.domain.resume(sessionId, owner);
+    assert.equal(f.domain.claim()!.session.id, sessionId);
+  });
+
+/** Pauses a merge_main automation's integration step on a provider limit. */
+function limitedStep(f: ReturnType<typeof fixture>, automationId: string) {
+  const run = f.automations.runNow(owner, automationId, "limited");
+  f.finish(f.domain.claim()!);
+  const step = f.domain.claim()!;
+  f.finish(step, {
+    status: "paused",
+    error: "Provider limit reached",
+    retryAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.equal(f.store.require("runs", run.id).status, "started");
+  /** Its limit has reset. */
+  const reset = () =>
+    f.store.put("executions", {
+      ...f.store.require("executions", step.execution.id),
+      retryAt: new Date(Date.now() - 1000).toISOString(),
+    });
+  return { id: run.id, sessionId: run.sessionId!, step, reset };
+}
+
+for (const status of ["succeeded", "failed"] as const)
+  test(`a limited delivery step gives up the run's place once a follow-up ${status}`, (t) => {
+    const f = fixture(t);
+    const a = f.create();
+    const run = limitedStep(f, a.id);
+    f.domain.message(run.sessionId, owner, {
+      content: "What is left?",
+      attachments: [],
+      requestId: "follow-up",
+      mode: "plan",
+    });
+    // The follow-up is the run's session at work.
+    const followUp = f.domain.claim()!;
+    assert.equal(followUp.session.id, run.sessionId);
+    assert.equal(f.automations.runNow(owner, a.id, "during").reason, "busy");
+    f.finish(followUp, { status });
+    run.reset();
+    const next = f.automations.runNow(owner, a.id, "next");
+    assert.equal(next.status, "started");
+    const stopped = f.store.require("runs", run.id);
+    assert.equal(stopped.status, "needs_owner");
+    assert.equal(stopped.reason, "delivery stopped");
+    // Pausing the session again doesn't restart the step beside the next run.
+    f.domain.interrupt(run.sessionId, owner);
+    assert.equal(f.domain.claim()!.session.id, next.sessionId);
+    assert.equal(f.domain.claim(), null);
+    // The owner's Resume still continues the delivery.
+    f.domain.resume(run.sessionId, owner);
+    assert.equal(f.domain.claim()!.execution.id, run.step.execution.id);
+  });
+
+for (const control of ["owner", "handoff"] as const)
+  test(`a limited run under ${control} control gives up its place`, (t) => {
+    const f = fixture(t);
+    const a = f.create();
+    const run = limitedStep(f, a.id);
+    // What the control route does; a failed interrupt leaves the handoff.
+    f.domain.interrupt(run.sessionId, owner, true);
+    f.store.put("sessions", {
+      ...f.store.require("sessions", run.sessionId),
+      writer: control,
+    });
+    const next = f.automations.runNow(owner, a.id, "next");
+    assert.equal(next.status, "started");
+    const stopped = f.store.require("runs", run.id);
+    assert.equal(stopped.status, "needs_owner");
+    assert.equal(stopped.reason, "manual control");
+    // Released before the limit resets, it still waits for the owner's Resume.
+    f.domain.releaseControl(run.sessionId, owner);
+    run.reset();
+    assert.equal(f.domain.claim()!.session.id, next.sessionId);
+    assert.equal(f.domain.claim(), null);
+    f.domain.resume(run.sessionId, owner);
+    assert.equal(f.domain.claim()!.execution.id, run.step.execution.id);
+  });
+
+test("manual control of a run whose merge is ready stops the merge and frees its place", (t) => {
+  const f = fixture(t);
+  const a = f.create();
+  const run = readyRun(f, a.id);
+  f.domain.interrupt(run.sessionId, owner, true);
+  assert.equal(f.automations.runNow(owner, a.id, "next").status, "started");
+  assert.equal(f.store.require("runs", run.id).status, "needs_owner");
+  assert.equal(f.store.require("deliveries", run.deliveryId).status, "blocked");
+  f.domain.releaseControl(run.sessionId, owner);
+  assert.throws(() => f.domain.claimDelivery(run.deliveryId), /not ready/);
+});
+
 test("work the workbench starts never infers intent from its wording", (t) => {
   const f = fixture(t);
   const s = f.domain.createSession(owner, {
@@ -568,7 +848,8 @@ test("a restart during a run continues it normally", (t) => {
     leaseExpiresAt: new Date(Date.now() - 1).toISOString(),
   });
   again.store.transaction(() => again.domain.recover());
-  assert.equal(again.store.require("runs", run.id).status, "started");
+  // Paused until the owner resumes it, which holds up no later run.
+  assert.equal(again.store.require("runs", run.id).status, "needs_owner");
   again.domain.resume(run.sessionId!, owner);
   again.finish(again.domain.claim()!);
   const after = again.store.require("runs", run.id);

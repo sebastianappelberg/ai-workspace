@@ -166,7 +166,7 @@ export function createViews(
     attempt: e.attempt,
     progress: redact(e.progress),
     error: e.error && redact(e.error),
-    retryAt: e.retryAt,
+    retryAt: e.resumeHeld ? undefined : e.retryAt,
     usage: e.usage,
     // The full breakdown stays in the session view; diagnostics stay small.
     context: contextSummary(e.context),

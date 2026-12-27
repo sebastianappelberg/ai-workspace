@@ -44,6 +44,13 @@ export type State = {
   hostUpdate?: HostUpdate;
   /** The owner's automations, each with its last run. */
   automations?: AutomationView[];
+  /** Enabled schedules that aren't running, and why. */
+  automationsAttention?: {
+    automationId: string;
+    name: string;
+    since: string;
+    message: string;
+  }[];
   /** The owner's snippets, by name, for completing {{ as it is typed. */
   snippets?: SnippetName[];
   /** An installation that updates itself, as its owner chooses. */

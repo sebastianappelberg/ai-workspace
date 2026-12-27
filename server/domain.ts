@@ -39,6 +39,7 @@ import {
   leased,
   openDelivery,
   openDeliveryStatuses,
+  ownerControls,
   pauseRetryAt,
   publicDelivery,
   publicExecution,
@@ -91,6 +92,7 @@ export {
   pauseRetryAt,
   inferIntent,
   openDeliveryStatuses,
+  ownerControls,
 };
 export type { AskWorkspace };
 
@@ -287,6 +289,14 @@ export class Domain {
   openDelivery(sessionId: string) {
     return openDelivery(this.store, sessionId);
   }
+  /** Whether a reviewed delivery will be published without its owner. */
+  publishable(d: Delivery, s: Session) {
+    return this.deliveryPublication.publishable(d, s);
+  }
+  /** Stops a reviewed delivery whose publication isn't claimed yet. */
+  stopReadyDelivery(id: string, error: string) {
+    this.deliveries.stopReady(id, error);
+  }
   interruptedDelivery(sessionId: string) {
     return this.deliveries.interruptedDelivery(sessionId);
   }
@@ -400,6 +410,18 @@ export class Domain {
   }
   saveTurn(id: string, token: string, turn: TurnState) {
     return this.turns.saveTurn(id, token, turn);
+  }
+  /** The session with its queued turns paused, as archiving leaves them. */
+  held(s: Session) {
+    return this.sessions.held(s);
+  }
+  /** Whether a queued turn will start in the session by itself. */
+  awaitingTurn(s: Session) {
+    return this.scheduler.awaitingTurn(s);
+  }
+  /** The session's runs that resume by themselves after a provider limit. */
+  awaitingLimit(s: Session) {
+    return this.scheduler.awaitingLimit(s);
   }
   resumeLimited() {
     this.scheduler.resumeLimited();

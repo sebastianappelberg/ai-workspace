@@ -149,7 +149,7 @@ export function Workbench({
     started.at(-1),
     view.delivery &&
       started.filter((x) => x.deliveryId === view.delivery!.id).at(-1),
-  ].find((x) => x?.status === "paused" && x.retryAt)?.retryAt;
+  ].find((x) => x?.status === "paused" && x.retryAt && !x.resumeHeld)?.retryAt;
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
   const sessionReview = s.reviewModel ?? state.settings.review;

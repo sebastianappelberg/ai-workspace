@@ -5,6 +5,7 @@ import type {
   Delivery,
   Execution,
   Message,
+  Session,
 } from "../../shared/types.ts";
 import type { Retry } from "../delivery-machine.ts";
 import { leaseHeld } from "../leases.ts";
@@ -193,6 +194,13 @@ export function inferIntent(
     return "edit";
   return "discuss";
 }
+
+/**
+ * The owner holds the session, or was taking it over: nothing in it goes on
+ * until they release it, and neither writer expires.
+ */
+export const ownerControls = (s: Pick<Session, "writer">) =>
+  s.writer === "owner" || s.writer === "handoff";
 
 /** Delivery statuses whose remaining steps still need their authority. */
 export const openDeliveryStatuses = [

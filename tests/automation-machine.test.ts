@@ -287,11 +287,11 @@ test("afterTurn and afterDelivery: what follows a run's turn", () => {
       { kind: "finish", status: "needs_owner", reason: "turn failed" },
     ],
     [
-      "paused waits",
+      "paused needs its owner",
       fresh,
       { outcome: "paused", status: "paused" },
       "merge_main",
-      { kind: "wait" },
+      { kind: "finish", status: "needs_owner", reason: "turn paused" },
     ],
     [
       "more queued waits",
@@ -370,6 +370,13 @@ test("afterTurn and afterDelivery: what follows a run's turn", () => {
       coordinates: true,
     }),
     { kind: "finish", status: "succeeded" },
+  );
+  // A provider limit's pause ends by itself.
+  assert.deepEqual(
+    afterTurn(fresh, { outcome: "paused", status: "paused" }, "read", {
+      resumes: true,
+    }),
+    { kind: "wait" },
   );
   // Held because the automation was lowered or turned off: it needs the owner.
   assert.deepEqual(

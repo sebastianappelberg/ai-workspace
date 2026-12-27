@@ -269,6 +269,7 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
         })),
         worker: { status: state.worker.status, seenAt: state.worker.seenAt },
         authNotices: state.authNotices,
+        automationsAttention: state.automationsAttention,
         quotas: state.quotas.map((q) => ({
           provider: q.provider,
           buckets: q.buckets,

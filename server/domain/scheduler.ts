@@ -17,6 +17,7 @@ import {
   latestCi,
   openDelivery,
   openDeliveryStatuses,
+  ownerControls,
   pendingDelivery,
   publicExecution,
   turnOf,
@@ -74,6 +75,35 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     });
   }
 
+  /**
+   * Whether the session's queued turns start without its owner; a worker's
+   * writer or an environment operation, which end, may still delay them.
+   */
+  function startsTurns(s: Session) {
+    return (
+      s.status !== "paused" &&
+      s.status !== "blocked" &&
+      !ownerControls(s) &&
+      !s.archivedAt &&
+      !store.require("projects", s.projectId).archivedAt
+    );
+  }
+
+  /**
+   * Whether a queued turn will start in the session by itself. Its status
+   * doesn't say: a message sent during a review waits in a "review" session.
+   */
+  function awaitingTurn(s: Session) {
+    return (
+      startsTurns(s) &&
+      store.list("executions", {
+        sessionId: s.id,
+        status: "queued",
+        limit: 1,
+      }).length > 0
+    );
+  }
+
   function claimTurn(): Job | null {
     const running = store.list("executions", {
       status: "running",
@@ -109,10 +139,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         s.activeExecutionId ||
         // A turn starts once the owner's environment operation has finished.
         deps.operations.open(s.id) ||
-        s.status === "paused" ||
-        s.status === "blocked" ||
-        s.archivedAt ||
-        store.require("projects", s.projectId).archivedAt
+        !startsTurns(s)
       )
         continue;
       // Pre-merge tests queued behind a turn that changed the code since its
@@ -237,6 +264,32 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
   }
 
   /**
+   * The runs a provider limit paused in this session that resume by themselves
+   * once their retryAt passes. Automations keep a run's place for as long as
+   * this names one, so nothing else may decide it.
+   */
+  function awaitingLimit(s: Session): Execution[] {
+    if (
+      s.status !== "paused" ||
+      ownerControls(s) ||
+      s.activeExecutionId ||
+      s.archivedAt ||
+      store.require("projects", s.projectId).archivedAt
+    )
+      return [];
+    // Later work supersedes a run, unless it is the delivery's current step.
+    const step = deps.deliveries.interruptedDelivery(s.id);
+    const last = lastFinished(store, s.id);
+    return [step, last?.deliveryId ? undefined : last].filter(
+      (e): e is Execution =>
+        e?.status === "paused" &&
+        !!e.retryAt &&
+        !e.resumeHeld &&
+        !(s.readOnly && e.editable),
+    );
+  }
+
+  /**
    * Resumes runs a provider limit paused once their retryAt passes, as the
    * owner's Resume would, while their session is still paused on them.
    */
@@ -249,22 +302,8 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
       .map((r) => JSON.parse(String(r.data)) as Execution);
     for (const e of due) {
       const s = store.require("sessions", e.sessionId);
-      if (
-        s.status !== "paused" ||
-        s.writer ||
-        s.activeExecutionId ||
-        (s.readOnly && e.editable) ||
-        s.archivedAt ||
-        store.require("projects", s.projectId).archivedAt
-      )
-        continue;
+      if (s.writer || !awaitingLimit(s).some((x) => x.id === e.id)) continue;
       deps.deliveries.reconcileDeliveries(s.id);
-      // Later work supersedes the run, unless it is the delivery's current step.
-      if (
-        lastFinished(store, s.id)?.id !== e.id &&
-        deps.deliveries.interruptedDelivery(s.id)?.id !== e.id
-      )
-        continue;
       if (!deps.turns.requeue(e)) continue;
       store.put("sessions", {
         ...store.require("sessions", s.id),
@@ -403,6 +442,8 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     claimWork,
     claim,
     claimTurn,
+    awaitingTurn,
+    awaitingLimit,
     resumeLimited,
     recover,
     autoResumable,

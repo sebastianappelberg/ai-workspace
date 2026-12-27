@@ -7,7 +7,7 @@
 // server/automation-machine.ts; deliveries run through the normal machine.
 import { z } from "zod";
 import { entity, now, type Store } from "./store.ts";
-import { openDeliveryStatuses, type Domain } from "./domain.ts";
+import { openDeliveryStatuses, ownerControls, type Domain } from "./domain.ts";
 import { ensure } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
 import { signals } from "./signals.ts";
@@ -15,6 +15,7 @@ import {
   afterDelivery,
   afterTurn,
   match,
+  runActive,
   runFinished,
   type Next,
 } from "./automation-machine.ts";
@@ -36,6 +37,7 @@ import type {
   Grant,
   Origin,
   Provider,
+  Session,
   TurnMode,
 } from "../shared/types.ts";
 import { idSchema, modelSchema, grants } from "../shared/types.ts";
@@ -435,6 +437,93 @@ export function createAutomations(store: Store, domain: Domain) {
     });
   }
 
+  /** Its session, or the whole project, was put away: nothing in it runs. */
+  const putAway = (s: Session) =>
+    !!s.archivedAt || !!store.get("projects", s.projectId)?.archivedAt;
+  /** The run's reviewed delivery, until it is published or stopped. */
+  const readyDelivery = (run: AutomationRun) => {
+    const d = run.deliveryId && store.get("deliveries", run.deliveryId);
+    return d && d.status === "ready" ? d : undefined;
+  };
+  /** Whether a stopped session's run still goes on without its owner. */
+  function goesOn(run: AutomationRun, s: Session) {
+    const d = readyDelivery(run);
+    return (
+      !!domain.awaitingLimit(s).length || (!!d && domain.publishable(d, s))
+    );
+  }
+  /**
+   * The one way a run gives up its place to wait for its owner. Nothing it
+   * left goes on by itself any more, which would run it beside its successor:
+   * its limited turns, and an archived session's queued ones, wait for the
+   * owner's Resume, even once the session is restored, and its unpublished
+   * delivery for a retry.
+   */
+  function release(run: AutomationRun, s: Session, reason?: string) {
+    for (const e of store.all("executions", {
+      sessionId: s.id,
+      status: "paused",
+    }))
+      if (e.retryAt && !e.resumeHeld)
+        store.put("executions", { ...e, resumeHeld: true });
+    if (run.deliveryId)
+      domain.stopReadyDelivery(
+        run.deliveryId,
+        `The automation's run stopped before publication (${reason ?? "needs you"}). Retry the delivery to continue, restoring the session first if it is archived.`,
+      );
+    // Turns queued since the session was archived, such as pre-merge tests,
+    // or left so by versions that archived them without a pause.
+    if (putAway(s)) {
+      const held = domain.held(s);
+      if (held !== s) store.put("sessions", held);
+    }
+    if (run.status !== "needs_owner" || run.reason !== reason)
+      finish(run, "needs_owner", reason);
+  }
+  /**
+   * Ends active runs whose session stopped for good without a signal saying
+   * so. A run keeps its place only while a worker is on it, a queued turn
+   * will start (`awaitingTurn`), or it goes on by itself (`goesOn`);
+   * whatever else its session's state, it would hold the place forever, and
+   * every later slot would be "busy".
+   */
+  function settleStopped(automationId?: string) {
+    for (const run of store.all("runs", {
+      ...(automationId && { automationId }),
+      status: ["pending", "started"],
+    })) {
+      const s = run.sessionId && store.get("sessions", run.sessionId);
+      if (!s) {
+        finish(run, "failed", "session missing");
+        continue;
+      }
+      // Work in progress ends the run itself.
+      if (s.activeExecutionId || s.writer === "delivery") continue;
+      if (putAway(s)) {
+        release(run, s, "session archived");
+        continue;
+      }
+      if (s.origin?.kind !== "automation") continue;
+      // Queued work doesn't start either until the owner releases control.
+      if (ownerControls(s)) {
+        release(run, s, "manual control");
+        continue;
+      }
+      if (domain.awaitingTurn(s)) continue;
+      const resumes = goesOn(run, s);
+      const grant = effectiveOrigin(store, s.origin).grant;
+      const next = afterTurn(run, { status: s.status }, grant, {
+        lowered: grant !== s.origin.grant,
+        resumes,
+      });
+      if (next.kind === "finish" && next.status === "needs_owner")
+        release(run, s, next.reason);
+      // Such as a limited delivery step that a later turn left behind.
+      else if (!resumes)
+        release(run, s, run.deliveryId ? "delivery stopped" : "turn stopped");
+    }
+  }
+
   /** Moves a run along when its session or delivery reports. */
   function progress(signal: Signal) {
     const s = signal.sessionId
@@ -446,9 +535,16 @@ export function createAutomations(store: Store, domain: Domain) {
     if (!run || run.sessionId !== s.id) return;
     let next: Next;
     if (signal.kind === "turn.finished" || signal.kind === "turn.needs_owner") {
+      // Asked to stop, but the worker hasn't yet: the turn reports when it
+      // ends, and until then the run is still at work.
+      if (s.activeExecutionId) return;
+      // However this turn ended, the run's delivery is about to be published.
+      const ready = readyDelivery(run);
+      if (ready && domain.publishable(ready, s)) return;
       const grant = effectiveOrigin(store, origin).grant;
       next = afterTurn(run, signal.facts, grant, {
         lowered: grant !== origin.grant,
+        resumes: goesOn(run, s),
         coordinates: store.get("projects", s.projectId)?.scope === "workspace",
       });
     } else if (
@@ -457,11 +553,18 @@ export function createAutomations(store: Store, domain: Domain) {
         signal.kind === "delivery.blocked") &&
       run.deliveryId === signal.facts.deliveryId
     )
-      next = runFinished(run) ? { kind: "wait" } : afterDelivery(signal.kind);
+      // A step that a provider limit paused stops its delivery only until the
+      // step resumes by itself.
+      next =
+        runFinished(run) ||
+        (signal.kind === "delivery.blocked" && domain.awaitingLimit(s).length)
+          ? { kind: "wait" }
+          : afterDelivery(signal.kind);
     else return;
     if (next.kind === "wait") return;
     if (next.kind === "finish") {
-      if (run.status !== next.status || run.reason !== next.reason)
+      if (next.status === "needs_owner") release(run, s, next.reason);
+      else if (run.status !== next.status || run.reason !== next.reason)
         finish(run, next.status, next.reason);
       return;
     }
@@ -503,7 +606,7 @@ export function createAutomations(store: Store, domain: Domain) {
         }
       });
     } catch (error) {
-      finish(run, "needs_owner", redact((error as Error).message));
+      release(run, s, redact((error as Error).message).slice(0, 300));
     }
   }
 
@@ -520,6 +623,7 @@ export function createAutomations(store: Store, domain: Domain) {
           !runsFor(a.id, signal.dedupeKey).some((r) => r.status !== "skipped"),
       );
     if (!automations.length) return;
+    for (const a of automations) settleStopped(a.id);
     const settings = store.require("settings", "settings");
     const at = Date.now();
     const matched = match(
@@ -540,12 +644,20 @@ export function createAutomations(store: Store, domain: Domain) {
   });
 
   /**
-   * The recovery tick: due schedule slots fire, missed ones coalesced. Each
+   * The recovery tick: runs that stopped for good give up their place, then
+   * due schedule slots fire, missed ones coalesced. Each
    * automation fires in its own savepoint, so one that fails leaves the
    * others firing; a slot that fires no run leaves a skipped run saying why,
    * never nothing.
    */
   function tick(at = new Date()) {
+    try {
+      store.savepoint(() => settleStopped());
+    } catch (error) {
+      console.error(
+        `Automation runs could not be settled: ${redact((error as Error).message)}`,
+      );
+    }
     if (store.get("settings", "settings")?.automationsPaused) return;
     for (const a of store.all("automations")) {
       if (!a.enabled || a.trigger.kind !== "schedule.fired" || !a.schedule)
@@ -652,8 +764,51 @@ export function createAutomations(store: Store, domain: Domain) {
     }))
       domain.stopUnauthorized(d);
   }
+  /**
+   * Why an enabled schedule isn't running: its latest slot was skipped or
+   * couldn't start. A skip the owner's own limits ask for is no news: the
+   * daily limit, or a run that was simply still working at the next slot.
+   */
+  function attention(a: Automation, last: AutomationRun | undefined) {
+    if (!a.enabled || a.trigger.kind !== "schedule.fired") return;
+    if (store.get("projects", a.projectId)?.archivedAt) return;
+    const latest = newestRun(a.id);
+    if (latest?.status === "failed")
+      return {
+        since: latest.createdAt,
+        message: `Its latest run couldn't start: ${latest.reason ?? "unknown error"}`,
+      };
+    if (latest?.status !== "skipped" || latest.reason === "daily limit") return;
+    let why = latest.reason ?? "unknown reason";
+    if (why === "busy") {
+      if (!last || last.status === "succeeded") return;
+      const s = last.sessionId && store.get("sessions", last.sessionId);
+      const waits =
+        s && domain.awaitingLimit(s).length
+          ? "to resume after a provider limit"
+          : readyDelivery(last)
+            ? "for its delivery to be published"
+            : undefined;
+      if (runActive(last) && !waits) return;
+      why = runActive(last)
+        ? `its last run is waiting ${waits}`
+        : `its last run stopped before finishing (${last.reason ?? last.status})`;
+    } else if (why === "quota")
+      why = "its provider has less quota left than its limit asks for";
+    const [first] = store.list("runs", {
+      automationId: a.id,
+      status: "skipped",
+      ...(last && { createdSince: last.createdAt }),
+      limit: 1,
+    });
+    return {
+      since: (first ?? latest).createdAt,
+      message: `Scheduled runs were skipped: ${why}`,
+    };
+  }
   function view(a: Automation) {
     const last = newestRun(a.id, counted);
+    const stalled = attention(a, last);
     let next: string | undefined;
     if (a.enabled && a.trigger.kind === "schedule.fired" && a.schedule)
       try {
@@ -665,6 +820,7 @@ export function createAutomations(store: Store, domain: Domain) {
       ...a,
       ...(last && { lastRun: last }),
       ...(next && { nextAt: next }),
+      ...(stalled && { attention: stalled }),
     };
   }
   function list(owner: string, projectId?: string) {

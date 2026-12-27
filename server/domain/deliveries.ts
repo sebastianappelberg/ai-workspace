@@ -501,6 +501,17 @@ export function createDeliveries(
     return true;
   }
 
+  /**
+   * Stops a reviewed delivery before its publication is claimed, which would
+   * otherwise go ahead even in an archived session. Its owner may retry it.
+   */
+  function stopReady(id: string, error: string) {
+    const d = store.get("deliveries", id);
+    if (d?.status !== "ready" || d.leaseToken) return;
+    const value = store.put("deliveries", { ...d, status: "blocked", error });
+    store.event("delivery.updated", value, d.projectId, d.sessionId);
+  }
+
   /** Workspace sessions deliver other sessions' work, never their own scratch checkout. */
   function ensureDeliverable(s: Session) {
     ensure(
@@ -804,6 +815,7 @@ export function createDeliveries(
     reintegrateMain,
     authorized,
     stopUnauthorized,
+    stopReady,
     ensureDeliverable,
     ensureReviewAvailable,
     requestReviewFix,

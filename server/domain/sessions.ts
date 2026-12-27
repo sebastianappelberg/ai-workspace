@@ -54,9 +54,21 @@ export function createSessions(
     );
   }
 
-  /** An archived session keeps its queued turns paused until the owner resumes it. */
+  /**
+   * An archived session keeps its queued turns paused until the owner resumes
+   * it, whatever its status: a message sent during a review waits in a
+   * "review" session.
+   */
   function held(s: Session): Session {
-    return s.status === "queued" ? { ...s, status: "paused" } : s;
+    if (s.status === "paused" || s.status === "blocked") return s;
+    return s.status === "queued" ||
+      store.list("executions", {
+        sessionId: s.id,
+        status: "queued",
+        limit: 1,
+      }).length
+      ? { ...s, status: "paused" }
+      : s;
   }
 
   /**

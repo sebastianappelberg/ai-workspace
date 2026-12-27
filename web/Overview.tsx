@@ -118,6 +118,16 @@ export function Overview({
           {n.message}
         </div>
       ))}
+      {state?.automationsAttention?.map((a) => (
+        <div key={a.automationId} className="notice">
+          <strong>Automation “{a.name}” isn't running</strong>
+          <p>
+            {a.message}. Since{" "}
+            <time dateTime={a.since}>{new Date(a.since).toLocaleString()}</time>
+            .
+          </p>
+        </div>
+      ))}
       {state?.worker.status === "draining" ? (
         <div className="notice">
           <strong>The worker is restarting</strong>

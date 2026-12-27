@@ -175,6 +175,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       interruptRequested: false,
       error: undefined,
       retryAt: undefined,
+      resumeHeld: undefined,
       leaseToken: undefined,
       leaseExpiresAt: undefined,
     });

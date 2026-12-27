@@ -513,6 +513,35 @@ test("automation: write one in the editor, Run now, and follow its run in the Ru
   await expect(runs.getByRole("list", { name: "Upcoming" })).toHaveCount(0);
 });
 
+test("automation: a schedule that isn't running says why on Overview", async ({
+  page,
+}) => {
+  const since = "2026-12-21T06:00:03.000Z";
+  await page.route(/\/api\/state(\?|$)/, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: {
+        ...(await response.json()),
+        automationsAttention: [
+          {
+            automationId: "review",
+            name: "Daily review",
+            since,
+            message:
+              "Scheduled runs were skipped: its last run stopped before finishing (session archived)",
+          },
+        ],
+      },
+    });
+  });
+  await page.goto("/");
+  const notice = page.locator(".notice", { hasText: "Daily review" });
+  await expect(notice).toContainText("isn't running");
+  await expect(notice).toContainText("session archived");
+  await expect(notice.locator("time")).toHaveAttribute("datetime", since);
+});
+
 test("automation: the Workspace's Operations list only its automations, which run on a schedule or with Run now", async ({
   page,
 }) => {

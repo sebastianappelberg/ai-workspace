@@ -503,6 +503,8 @@ export interface Execution extends Entity {
   /** The turn ended asking the owner a question. */
   question?: boolean;
   retryAt?: string;
+  /** Its automation gave its place to later runs: only Resume continues it. */
+  resumeHeld?: boolean;
   checkpointId?: string;
   reviewedRevision?: string;
   /** Number of recorded harness activity entries. */
@@ -1120,6 +1122,8 @@ export type AutomationView = Automation & {
   lastRun?: AutomationRun;
   /** The next scheduled slot, for an enabled schedule. */
   nextAt?: string;
+  /** Why an enabled schedule isn't running, and since when. */
+  attention?: { since: string; message: string };
 };
 /** A run as the Runs view lists it. */
 export type RunView = AutomationRun & {

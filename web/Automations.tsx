@@ -574,6 +574,12 @@ export function Automations({
                           {when(a.lastRun.createdAt)}
                         </span>
                       )}
+                      {a.attention && (
+                        <span className="error-text">
+                          {a.attention.message} (since {when(a.attention.since)}
+                          )
+                        </span>
+                      )}
                       <button
                         type="button"
                         disabled={!a.enabled}

@@ -15,7 +15,13 @@ import type { Operations } from "../operations.ts";
 import type { DeliveryTarget } from "../protocol.ts";
 import { now, type Store } from "../store.ts";
 import type { Deliveries } from "./deliveries.ts";
-import { lastMerge, publicDelivery, summaryMerged, turnOf } from "./helpers.ts";
+import {
+  lastMerge,
+  ownerControls,
+  publicDelivery,
+  summaryMerged,
+  turnOf,
+} from "./helpers.ts";
 import type { Sessions } from "./sessions.ts";
 import type { DeliveryUpdateInput } from "./types.ts";
 
@@ -124,6 +130,28 @@ export function createDeliveryPublication(
     });
   }
 
+  /**
+   * Whether a reviewed delivery will be published without its owner: only a
+   * worker's writer, a running turn or an environment operation, which all
+   * end, may still delay it. Queued work stops a main merge until it has run.
+   */
+  function publishable(d: Delivery, s: Session) {
+    return (
+      d.status === "ready" &&
+      !!d.reviewedRevision &&
+      deps.deliveries.authorized(d, s) &&
+      !s.readOnly &&
+      !ownerControls(s) &&
+      (d.mode !== "merge_main" ||
+        (!!d.mainRevision &&
+          !store.list("executions", {
+            sessionId: s.id,
+            status: "queued",
+            limit: 1,
+          }).length))
+    );
+  }
+
   /** The worker takes the session's writer to publish a reviewed delivery. */
   function claimDelivery(id: string, ownerLogin?: string) {
     const target = store.transaction(() => {
@@ -131,18 +159,8 @@ export function createDeliveryPublication(
       const d = store.require("deliveries", id),
         s = store.require("sessions", d.sessionId);
       ensure(
-        d.status === "ready" &&
-          d.reviewedRevision &&
-          deps.deliveries.authorized(d, s) &&
-          !s.readOnly &&
+        publishable(d, s) &&
           !d.leaseToken &&
-          (d.mode !== "merge_main" || d.mainRevision) &&
-          (d.mode !== "merge_main" ||
-            !store.list("executions", {
-              sessionId: s.id,
-              status: "queued",
-              limit: 1,
-            }).length) &&
           !s.writer &&
           !s.activeExecutionId &&
           !deps.operations.open(s.id),
@@ -299,6 +317,7 @@ export function createDeliveryPublication(
   return {
     deliveryTargets,
     recordCi,
+    publishable,
     claimDelivery,
     renewDelivery,
     recordSquash,
