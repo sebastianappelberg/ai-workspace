@@ -382,6 +382,9 @@ export type PreviewState = z.infer<typeof previewStateSchema>;
 /** Whether a preview answers now. Records from before `preview` have none. */
 export const previewOpen = (e: { preview?: PreviewState }) =>
   !e.preview || e.preview.status === "ready";
+/** Whether an environment has an application to start and open. */
+export const hasPreview = (d: Pick<EnvironmentDefinition, "start" | "ports">) =>
+  !!d.start.trim() && d.ports.length > 0;
 /** Used within the time an environment may idle, counted from its use alone. */
 export const previewInUse = (
   e: Pick<Environment, "previewUsedAt" | "definition">,
@@ -484,7 +487,7 @@ export interface Execution extends Entity {
   actualModel?: string;
   effort?: Effort;
   status: "queued" | "running" | "succeeded" | "failed" | "paused";
-  /** `test` runs a delivery's pre-merge tests: no model, only the command. */
+  /** `test` runs a delivery's pre-merge tests and opens its preview: no model. */
   kind: "turn" | "review" | "repair" | "integration" | "test";
   integrationReply?: boolean;
   editable: boolean;

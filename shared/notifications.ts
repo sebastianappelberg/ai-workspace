@@ -80,7 +80,7 @@ export function deliveryNotification(
     // The owner's own change stopped it: the session shows that, but it is no
     // failure, and it happens as their next turn starts.
     if (d.changedByOwner) return;
-    if (d.testsFailed) return "Pre-merge tests failed";
+    if (d.testsFailed) return "Pre-merge checks failed";
     if (d.findings)
       return `Review failed: ${d.findings} ${d.findings === 1 ? "issue remains" : "issues remain"}`;
     return d.mode === "merge_main" ? "Merge failed" : "Draft PR failed";

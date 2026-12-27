@@ -280,7 +280,11 @@ for (const start of ["preview", ""]) {
     const r = new Runtime(
       { root, repositoryRoot: root, image: "test" },
       async (cmd, args) => {
-        if (cmd === "docker" && args[0] === "exec" && args.at(-3) === "sh") {
+        if (
+          cmd === "docker" &&
+          args[0] === "exec" &&
+          [args.at(-3), args.at(-6)].includes("sh")
+        ) {
           scripts.push(args.at(-1)!);
           if (args.at(-1) === "exit 1")
             return { code: 1, stdout: "", stderr: "invalid refresh command" };
@@ -1195,7 +1199,7 @@ test("an empty definition prepares the checkout as is, whatever its manifests sa
     assert.ok(existsSync(resolve(r.repo(id), "package.json")));
     assert.ok(!steps.includes("Running setup"));
     // Without a preview or a test command there is nothing to check.
-    await r.checkPreview(id);
+    await r.checkPreview(id, { start: true });
     assert.equal((await r.validate(id)).status, "skipped");
     // The Build turn's own definition then replaces it and runs.
     const tuned = { ...empty, setup: "npm ci", ports: [] };
@@ -2946,7 +2950,11 @@ test("a ready runtime whose preview was built from another tree rebuilds it on p
   const r = new Runtime(
     { root, repositoryRoot: root, image: "test" },
     async (cmd, args) => {
-      if (cmd === "docker" && args[0] === "exec" && args.at(-3) === "sh")
+      if (
+        cmd === "docker" &&
+        args[0] === "exec" &&
+        [args.at(-3), args.at(-6)].includes("sh")
+      )
         scripts.push(args.at(-1)!);
       if (cmd === "git")
         return {

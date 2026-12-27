@@ -236,22 +236,16 @@ async function runValidation(
         "The session's environment definition changed before its test command ran; nothing was validated.",
       durationMs: 0,
     };
+  if (revision && !(await holds(host, id, revision)))
+    return {
+      status: "superseded",
+      code: -1,
+      output: `The session's files are not those of ${revision}; nothing was tested.`,
+      durationMs: 0,
+    };
   const test = state.definition[run] ?? "";
   if (!test.trim())
     return { status: "skipped", code: 0, output: "", durationMs: 0 };
-  if (revision) {
-    const [tree, asked] = [
-      await host.workTree(id),
-      await host.gitResult(id, ["rev-parse", `${revision}^{tree}`]),
-    ];
-    if (!tree || asked.code !== 0 || asked.stdout.trim() !== tree)
-      return {
-        status: "superseded",
-        code: -1,
-        output: `The session's files are not those of ${revision}; nothing was tested.`,
-        durationMs: 0,
-      };
-  }
   const key = await host.validationKey(id, state.definition, run);
   const file = resolve(
     host.directory(id),
@@ -367,6 +361,13 @@ async function runValidation(
   return { status, code, output, durationMs: Date.now() - started };
 }
 
+/** Whether the checkout holds exactly this commit's files. */
+export async function holds(host: RuntimeHost, id: string, revision: string) {
+  const tree = await host.workTree(id);
+  const asked = await host.gitResult(id, ["rev-parse", `${revision}^{tree}`]);
+  return !!tree && asked.code === 0 && asked.stdout.trim() === tree;
+}
+
 type RunResult = Awaited<ReturnType<RuntimeHost["run"]>>;
 
 /**
@@ -398,7 +399,7 @@ function endOfRun(
   return { status: "failed", code };
 }
 
-const aborted = (signal: AbortSignal) =>
+export const aborted = (signal: AbortSignal) =>
   new Promise<undefined>((done) => {
     if (signal.aborted) done(undefined);
     signal.addEventListener("abort", () => done(undefined), { once: true });

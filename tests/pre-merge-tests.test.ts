@@ -31,7 +31,7 @@ import { fakeDocker, fixtureSession } from "./runtime-fixture.ts";
 const owner = "owner";
 const rev = (c: string) => c.repeat(40);
 const passing = { review: { passed: true, findings: [], items: [] } };
-const failure = "Pre-merge tests failed: slow\nExit code: 1\nnot ok 3";
+const failure = "Pre-merge checks failed: slow\nExit code: 1\nnot ok 3";
 
 function setup(
   t: Parameters<typeof closeAfterTest>[0],
@@ -125,6 +125,91 @@ test("a definition without the field delivers as before", (t) => {
   f.step("review", passing);
   assert.equal(f.delivery().status, "ready");
   assert.equal(f.domain.claim(), null);
+});
+
+test("a delivery checks once that the preview opens, also without pre-merge tests", (t) => {
+  const f = setup(t, { start: "serve" });
+  f.domain.requestDelivery(f.id, owner);
+  f.step("review", passing);
+  assert.equal(f.delivery().status, "testing");
+  f.step("test", passed);
+  assert.equal(f.delivery().status, "ready");
+  // Without a port there is nothing to open.
+  const none = setup(t, { start: "serve", ports: [] });
+  none.domain.requestDelivery(none.id, owner);
+  none.step("review", passing);
+  assert.equal(none.delivery().status, "ready");
+});
+
+test("the pre-merge step opens the preview after the tests, and tells its failure from the environment's", async () => {
+  const definition = {
+    ...defaultDefinition(),
+    start: "serve",
+    testBeforeMerge: "slow",
+  };
+  const run = async (
+    options: {
+      tests?: "passed" | "failed" | "skipped";
+      failure?: string;
+      error?: string;
+      changed?: boolean;
+    } = {},
+  ) => {
+    const calls: string[] = [];
+    const stop = new AbortController();
+    const state = {
+      status: "ready",
+      definition,
+      services: [],
+      preview: { status: "ready" },
+    };
+    const runtime = {
+      state: () => state,
+      validate: async () => {
+        calls.push("tests");
+        return {
+          status: options.tests ?? "passed",
+          code: options.tests === "failed" ? 1 : 0,
+          output: "",
+          durationMs: 1,
+        };
+      },
+      provePreview: async (_id: string, signal?: AbortSignal) => {
+        assert.equal(signal, stop.signal);
+        calls.push("start");
+        if (options.error) throw new Error(options.error);
+        return options.failure;
+      },
+      holds: async () => !options.changed,
+    } as unknown as Runtime;
+    const completion = await testBeforeMerge(
+      runtime,
+      {
+        session: { id: "one" },
+        delivery: { reviewedRevision: rev("a") },
+      } as unknown as Job,
+      {
+        stopped: () => false,
+        signal: stop.signal,
+        progress: () => {},
+        evidence: async () => {},
+      },
+    );
+    return { calls, tests: completion.tests! };
+  };
+  const opened = await run();
+  assert.deepEqual(opened.calls, ["tests", "start"]);
+  assert.equal(opened.tests.status, "passed");
+  assert.equal((await run({ tests: "skipped" })).tests.status, "passed");
+  // Tests that failed are repaired first.
+  assert.deepEqual((await run({ tests: "failed" })).calls, ["tests"]);
+  const broken = await run({ failure: "Port in use" });
+  assert.equal(broken.tests.status, "failed");
+  assert.match(broken.tests.failure!, /preview check failed[\s\S]*Port in use/);
+  const changed = await run({ changed: true });
+  assert.match(changed.tests.failure!, /files changed/);
+  // Docker's failure is no result about the code.
+  await assert.rejects(run({ error: "docker went away" }), /went away/);
 });
 
 test("a draft PR whose tests fail is repaired, reviewed and tested again before it is published", (t) => {
@@ -544,7 +629,7 @@ test("the owner can stop the tests, and resumes them only on the code that was r
     f.domain.complete(id, leaseToken!, {
       status: "paused",
       output: "",
-      error: "Pre-merge tests were stopped",
+      error: "Pre-merge checks were stopped",
     });
     assert.equal(f.delivery().status, "blocked");
     assert.equal(f.delivery().findings.length, 0);
@@ -1287,7 +1372,12 @@ test("the step keeps the output as evidence and blames the code only for a resul
           durationMs: 1000,
           ...result,
         }),
-        state: () => ({ definition: { testBeforeMerge: "slow" } }) as never,
+        state: () =>
+          ({
+            definition: { ...defaultDefinition(), testBeforeMerge: "slow" },
+          }) as never,
+        provePreview: () => assert.fail("There is no preview to open"),
+        holds: async () => true,
       },
       job,
       {
@@ -1343,7 +1433,16 @@ test("a carried review runs the test command and then the pre-merge tests, stopp
           };
         },
         state: () =>
-          ({ definition: { test: "unit", testBeforeMerge: "slow" } }) as never,
+          ({
+            definition: {
+              start: "",
+              ports: [],
+              test: "unit",
+              testBeforeMerge: "slow",
+            },
+          }) as never,
+        provePreview: () => assert.fail("There is no preview to open"),
+        holds: async () => true,
       },
       {
         session: { id: "one" },
@@ -1407,7 +1506,7 @@ test(
         revision,
         async (name, body) => {
           calls.push({ name, body });
-          return {};
+          return name === "previewStop" ? { stop: true } : {};
         },
         { id: "tests", leaseToken: "lease" },
         () => stopping,
@@ -1419,12 +1518,25 @@ test(
       await turn.promise;
       return {
         completed: calls.find((c) => c.name === "complete")?.body,
+        asked: calls.find((c) => c.name === "previewStop")?.body,
         artifact: calls.find((c) => c.body?.systemArtifact)?.body
           .systemArtifact,
         environments: calls.flatMap((c) => c.body?.environment?.status ?? []),
       };
     };
+    // The application decides about stopping the preview, for this step.
+    const { stopUnusedPreview } = r;
+    let permitted: boolean | undefined;
+    r.stopUnusedPreview = async (_id, permit) =>
+      void (permitted = await permit({ generation: 1, attempt: "a" }));
     const quick = await step();
+    r.stopUnusedPreview = stopUnusedPreview;
+    assert.equal(permitted, true);
+    assert.deepEqual(quick.asked, {
+      generation: 1,
+      attempt: "a",
+      work: { id: "tests", leaseToken: "lease" },
+    });
     assert.equal(quick.completed.status, "succeeded");
     assert.deepEqual(quick.completed.tests, { status: "passed" });
     assert.equal(quick.completed.revision, revision);
@@ -1457,3 +1569,91 @@ test(
     assert.equal(r.state("one")?.status, "sleeping");
   },
 );
+
+test("a stop during the preview check ends a hanging build for good, without building again", async () => {
+  for (const endable of [true, false]) {
+    using dir = mkdtempDisposableSync(
+      resolve(tmpdir(), "workbench-pre-merge-"),
+    );
+    let hangs = false,
+      builds = 0,
+      end: (() => void) | undefined;
+    const ok = { code: 0, stdout: "", stderr: "" };
+    const { r, definition, target } = await localRuntime(
+      dir.path,
+      "",
+      (args) => {
+        if (args[0] === "port") return { ...ok, stdout: "127.0.0.1:9" };
+        if (args.includes("WORKBENCH_PREVIEW_BUILD=1")) {
+          builds++;
+          if (!hangs) return ok;
+          return new Promise(
+            (done) => (end = () => done({ ...ok, code: 143 })),
+          );
+        }
+        // A container that stops ends everything in it.
+        if (args[0] === "stop") end?.();
+        if (args.at(-1)?.includes("signal.SIGTERM") && end) {
+          if (!endable) return { ...ok, code: 1, stderr: "docker failed" };
+          end();
+        }
+      },
+    );
+    target.environment.definition = {
+      ...definition,
+      testBeforeMerge: undefined,
+      start: "serve",
+      refresh: "build",
+      ports: [5173],
+    };
+    await r.configure("one", target.environment.definition);
+    assert.equal((await r.prepareChecked(target)).error, undefined);
+    writeFileSync(resolve(r.repo("one"), "edit.txt"), "new");
+    const { revision } = await r.checkpoint("one", "Edit");
+    hangs = true;
+    builds = 0;
+    let completed: any;
+    const turn = drive(
+      r,
+      revision,
+      async (name, body) => {
+        if (name === "complete") completed = body;
+        return {};
+      },
+      { id: "tests", leaseToken: "lease" },
+    );
+    while (!builds) await delay(5);
+    await turn.interrupt();
+    await turn.promise;
+    assert.equal(completed.status, "paused");
+    assert.equal(completed.tests, undefined);
+    assert.equal(builds, 1);
+    // One that can't be ended takes its container along, and nothing wakes it.
+    const { status, preview } = r.state("one")!;
+    assert.deepEqual(
+      [status, preview?.status],
+      endable ? ["ready", "stopped"] : ["sleeping", "none"],
+    );
+  }
+});
+
+test("a preview alone can't stand in for the review of a change on a newer main", (t) => {
+  const g = setup(t, { test: "", start: "serve" });
+  const d = g.domain.requestMerge(g.id, owner, "merge");
+  g.step("integration");
+  g.step("review", passing);
+  g.step("test", passed);
+  const { leaseToken } = g.domain.claimDelivery(d.id);
+  g.domain.updateDelivery(d.id, {
+    leaseToken,
+    status: "integrating",
+    mainRevision: rev("d"),
+  });
+  g.step("integration", {
+    revision: rev("e"),
+    mainRevision: rev("d"),
+    reusedReviewId: g.delivery().rounds!.at(-1)!.artifactVersion!,
+    reviewCarried: true,
+  });
+  assert.equal(g.delivery().status, "reviewing");
+});

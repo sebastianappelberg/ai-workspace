@@ -126,8 +126,9 @@ function EnvironmentForm({
         test command after every edit; otherwise the agent chooses targeted
         checks. Set <code>testBeforeMerge</code> to a command for slower tests
         that run once per merge or draft PR instead: after its review passes and
-        before anything is published. Failures go back to the agent. Watching
-        development servers can set <code>refreshOnPrepare: false</code>
+        before anything is published. The preview is then opened once to check
+        that it starts. Failures go back to the agent. Watching development
+        servers can set <code>refreshOnPrepare: false</code>
         to skip the initial build while retaining explicit rebuilds. The preview
         starts when someone opens it and stops after <code>idleMinutes</code>
         without use; set <code>previewAlwaysOn: true</code> to keep it running

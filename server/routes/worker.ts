@@ -551,12 +551,18 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
     const s = store.require("sessions", id);
     return store.transaction(() => {
       const environment = env(s);
+      const own = b.work && domain.leased(b.work.id, b.work.leaseToken);
+      ensure(
+        !own || (own.sessionId === s.id && own.kind === "test"),
+        "Only the session's own pre-merge step may stop its preview",
+        403,
+      );
       if (
         environment.status !== "ready" ||
         environment.generation !== b.generation ||
         environment.preview?.status !== "ready" ||
         environment.preview.attempt !== b.attempt ||
-        busy(s) ||
+        (!own && busy(s)) ||
         previewInUse(environment)
       )
         return { stop: false };

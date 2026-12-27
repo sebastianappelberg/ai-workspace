@@ -76,6 +76,7 @@ import {
 } from "./protocol.ts";
 import { addUsage, freshStartLine } from "../shared/usage.ts";
 import { sessionSource, type AccessProvider } from "./sources.ts";
+import { hasPreview } from "../shared/types.ts";
 import type {
   Artifact,
   ClaimArtifact,
@@ -387,7 +388,7 @@ async function runTurn(
     capability: string;
     activity: ActivityEntry[];
     stopped: () => boolean;
-    /** Ends running pre-merge tests. */
+    /** Ends running pre-merge checks. */
     tests: AbortSignal;
     /** Whoever stopped it prepares the environment. */
     leaveAsleep: () => boolean;
@@ -647,18 +648,41 @@ async function runTurn(
         !environmentError,
         `The environment failed, so the pre-merge tests did not run: ${environmentError}`,
       );
+      // One nobody uses would share the container's memory with the tests.
+      const { test, testBeforeMerge: slow } = state.definition;
+      if (slow?.trim() || (job.delivery?.reviewCarried && test.trim())) {
+        await runtime
+          .stopUnusedPreview(
+            id,
+            async (current) =>
+              (
+                await app(
+                  "previewStop",
+                  { ...current, work: { id: e.id, leaseToken: lease } },
+                  id,
+                )
+              ).stop,
+          )
+          .catch((error) =>
+            console.error(`Stopping the preview: ${redact(String(error))}`),
+          );
+        await evidence({ environment: report(runtime.state(id)) });
+      }
+      let previewChecked = false;
       const completion = await testBeforeMerge(runtime, job, {
         stopped: halted,
         signal: run.tests,
         progress,
         evidence,
+        previewChecked: () => (previewChecked = true),
       }).finally(async () => {
-        // Any run but a pass left the environment asleep. Reporting that first
+        // Tests that ended without a pass left the environment asleep. Reporting that first
         // makes sure this worker still holds the session.
         const asleep = runtime.state(id);
         if (asleep?.status !== "sleeping" || deps.stopping()) return;
         await evidence({ environment: report(asleep) });
-        if (run.leaveAsleep()) return;
+        // After its preview check, waking could repeat the build that hung.
+        if (run.leaveAsleep() || previewChecked) return;
         const woken = await runtime.prepareChecked(job, source, phase, {
           deferPreview: true,
         });
@@ -1362,10 +1386,12 @@ async function checkAndFix(
             });
         }
       }
-      // A turn that changed code or the environment leaves a preview that
-      // opens. Checked after the tests, so the two don't share the container's
-      // memory, and also when they failed: one fix round then gets both. With
-      // merge conflicts left in the files there is nothing to check yet.
+      // Changed code leaves a preview that builds, and one that opens if it
+      // runs or failed before; only a changed environment starts a stopped
+      // one here, and deliveries check the rest once (`testBeforeMerge`).
+      // After the tests, so the two don't share the container's memory, and
+      // also when they failed: one fix round then gets both. With merge
+      // conflicts left in the files there is nothing to check yet.
       if (
         prepared &&
         (changed || turn.attempts.length) &&
@@ -1374,7 +1400,7 @@ async function checkAndFix(
       ) {
         let error: string | undefined;
         try {
-          await runtime.checkPreview(id);
+          await runtime.checkPreview(id, { start: !!turn.attempts.length });
         } catch (failure) {
           error = redact((failure as Error).message).slice(-20_000);
           failures.push({
@@ -1489,18 +1515,20 @@ async function checkAndFix(
 }
 
 /**
- * Runs a delivery's pre-merge tests on exactly the reviewed revision and says
- * how the step ends. A stop, a runtime that went away and a killed command
- * (usually out of memory) say nothing about the code, so they fail the step
- * instead of reporting failed tests.
+ * Runs a delivery's pre-merge tests on exactly the reviewed revision, then
+ * checks that its preview opens, and says how the step ends. A stop, a runtime
+ * that went away and a killed command (usually out of memory) say nothing about
+ * the code, so they fail the step instead of reporting failed tests.
  */
 export async function testBeforeMerge(
-  runtime: Pick<Runtime, "validate" | "state">,
+  runtime: Pick<Runtime, "validate" | "state" | "provePreview" | "holds">,
   job: Job,
   s: {
     stopped: () => boolean;
     signal?: AbortSignal;
     progress: (title: string) => void;
+    /** Called when the tests are over and the preview's check begins. */
+    previewChecked?: () => void;
     evidence: (
       body: Omit<Input<AppCalls["evidence"]>, "leaseToken">,
     ) => Promise<unknown>;
@@ -1515,7 +1543,44 @@ export async function testBeforeMerge(
     tests: { status: "superseded" },
   });
   if (!revision) return superseded(testedOtherCode);
-  s.progress("Running the pre-merge tests");
+  const passed: Completion = {
+    status: "succeeded",
+    output: "",
+    revision,
+    tests: { status: "passed" },
+  };
+  /** After the tests, so the two don't share the container's memory. */
+  const opens = async (tested: string): Promise<Completion> => {
+    if (!hasPreview(runtime.state(id)!.definition))
+      return { ...passed, output: `${tested} Proceeding to publish.`.trim() };
+    s.progress("Checking that the preview opens");
+    s.previewChecked?.();
+    // Only the application's own failure is returned; any other is no result.
+    let error = await runtime
+      .provePreview(id, s.signal)
+      .finally(() => ensure(!s.stopped(), "Pre-merge checks were stopped"));
+    if (error === undefined && !(await runtime.holds(id, revision)))
+      error =
+        "Building or starting the preview left tracked or unignored files changed, so it does not describe the code being delivered. Make it leave them unchanged, or have Git ignore what it writes.";
+    await s.evidence({
+      environment: { ...environmentReport(runtime.state(id)!), error },
+    });
+    if (error === undefined)
+      return {
+        ...passed,
+        output: `${tested} The preview opens. Proceeding to publish.`.trim(),
+      };
+    return {
+      status: "succeeded",
+      output:
+        `${tested} The preview check failed, so nothing was published.\n${error.slice(-4000)}`.trim(),
+      revision,
+      tests: {
+        status: "failed",
+        failure: `The preview check failed; operation logs (preview.log, refresh.log) have the output of its commands:\n${error.slice(-4000)}`,
+      },
+    };
+  };
   // A review kept on a newer main never saw the integrated code: the test
   // command, which otherwise runs after turns, runs on it too.
   const carried = !!job.delivery?.reviewCarried;
@@ -1523,6 +1588,8 @@ export async function testBeforeMerge(
   for (const command of carried
     ? (["test", "testBeforeMerge"] as const)
     : (["testBeforeMerge"] as const)) {
+    if (runtime.state(id)?.definition[command]?.trim())
+      s.progress("Running the pre-merge tests");
     const run = await runtime
       .validate(id, {
         run: command,
@@ -1531,7 +1598,7 @@ export async function testBeforeMerge(
         signal: s.signal,
       })
       // Before anything else: a stop ends the command with a failure of its own.
-      .finally(() => ensure(!s.stopped(), "Pre-merge tests were stopped"));
+      .finally(() => ensure(!s.stopped(), "Pre-merge checks were stopped"));
     if (run.status === "superseded") return superseded(run.output);
     if (run.status === "skipped") continue;
     const test = runtime.state(id)!.definition[command]!;
@@ -1575,12 +1642,7 @@ export async function testBeforeMerge(
     results.length || !carried,
     "The environment definition declares no tests to run, so nothing shows that the kept review still holds",
   );
-  return {
-    status: "succeeded",
-    output: `${results.at(-1) ?? "The environment definition no longer declares pre-merge tests."} Proceeding to publish.`,
-    revision,
-    tests: { status: "passed" },
-  };
+  return opens(results.at(-1) ?? "");
 }
 
 /** Saves a session's proven or flagged definition as its project's default. */

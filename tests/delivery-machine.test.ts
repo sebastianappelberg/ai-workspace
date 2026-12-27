@@ -705,11 +705,10 @@ test("without pre-merge tests a ready delivery publishes as before; with them it
     review: { passed: true, findings: [], items: [] },
     revision: a,
   });
-  for (const none of [undefined, { command: "  ", definition: "one" }])
-    assert.equal(
-      afterStep(delivery(), passing, "Title", none).delivery.status,
-      "ready",
-    );
+  assert.equal(
+    afterStep(delivery(), passing, "Title").delivery.status,
+    "ready",
+  );
   const queued = afterStep(delivery(), passing, "Title", tests);
   assert.equal(queued.delivery.status, "testing");
   assert.equal(queued.delivery.reviewedRevision, a);
@@ -753,7 +752,7 @@ test("failed pre-merge tests repair within the budget; a run without a result bl
     reviewedRevision: a,
     revision: a,
   });
-  const failure = "Pre-merge tests failed: slow\nExit code: 1\nboom";
+  const failure = "Pre-merge checks failed: slow\nExit code: 1\nboom";
   const outcome = step({
     kind: "test",
     revision: a,
@@ -787,11 +786,11 @@ test("failed pre-merge tests repair within the budget; a run without a result bl
   const spent = { ...testing, repairs: repairBudget };
   const stopped = afterStep(spent, outcome, "Title", tests);
   assert.equal(stopped.delivery.status, "blocked");
-  assert.match(stopped.delivery.error!, /^Pre-merge tests failed\./);
+  assert.match(stopped.delivery.error!, /^Pre-merge checks failed\./);
   assert.equal(automaticRetry(stopped.delivery, outcome, "main"), undefined);
   const retry = retryDelivery(stopped.delivery, "main");
   assert.equal(retry.kind, "repair");
-  assert.match(retry.content, /pre-merge tests .* failed[\s\S]*boom/);
+  assert.match(retry.content, /pre-merge checks .* failed[\s\S]*boom/);
   assert.doesNotMatch(retry.content, /full review/);
 
   // An environment failure stops without a repair and, once, runs the tests

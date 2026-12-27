@@ -23,6 +23,10 @@ async function fixture(t: TestContext, overrides: object = {}) {
     buildFails: false,
     wontEnd: false,
     foreign: false,
+    /** Runs on after a start without opening its port. */
+    hangs: false,
+    /** Which call Docker itself fails, saying nothing of the application. */
+    docker: "" as "" | "build" | "start" | "probe",
   };
   // Lets a test act while a stop ends the application.
   const during: { stop?: () => Promise<void> } = {};
@@ -33,12 +37,20 @@ async function fixture(t: TestContext, overrides: object = {}) {
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const port = (server.address() as AddressInfo).port;
   const ok = { code: 0, stdout: "", stderr: "" };
+  const dockerFailed = { code: 1, stdout: "", stderr: "daemon unreachable" };
   let building: Promise<void> | undefined;
   // Ends a build that runs, if it carries the mark.
   let endBuild: (() => void) | undefined;
   const run: Runtime["run"] = async (cmd, args, options) => {
     if (cmd !== "docker") return docker.run(cmd, args, options);
     if (args[0] === "port") return { ...ok, stdout: `127.0.0.1:${port}` };
+    if (args[0] === "stop") {
+      // A container that stops ends everything in it.
+      endBuild?.();
+      endBuild = undefined;
+      app.running = false;
+      events.push("sleep");
+    }
     if (args[0] !== "exec") return docker.run(cmd, args, options);
     const script = args.at(-1)!;
     if (script === "build") {
@@ -52,10 +64,18 @@ async function fixture(t: TestContext, overrides: object = {}) {
       });
       if (await Promise.race([building, ended])) return { ...ok, code: 143 };
       endBuild = undefined;
-      return app.buildFails ? { ...ok, code: 1, stdout: "syntax error" } : ok;
+      if (app.docker === "build") return dockerFailed;
+      const code = app.buildFails ? 1 : 0;
+      return {
+        code,
+        stdout: code ? "syntax error" : "",
+        // The line by which the build says how it ended itself.
+        stderr: `\n${args.at(-2)}${code}\n`,
+      };
     }
     if (script === "install") events.push("setup");
-    if (script === "tests") {
+    // Before a merge, the mark of their end follows the command.
+    if (args.includes("tests")) {
       events.push("tests");
       await building;
       return ok;
@@ -72,15 +92,20 @@ async function fixture(t: TestContext, overrides: object = {}) {
       await during.stop?.();
       app.running = false;
     } else if (args[1] === "-d") {
+      if (app.docker === "start") return dockerFailed;
       events.push("start");
-      app.running = !app.broken;
+      app.running = !app.broken && !app.hangs;
       const logs = resolve(root, "sessions", "s", "logs");
       writeFileSync(resolve(logs, "preview.pid"), "2");
     } else if (script.includes("listening.discard"))
       // Whether everything on its ports belongs to it.
       return { ...ok, code: app.foreign ? 1 : 0 };
     else if (args.some((a) => a.includes("/proc/net/tcp")))
-      return { ...ok, code: app.running ? 0 : 1 };
+      return app.docker === "probe"
+        ? dockerFailed
+        : app.running || app.hangs
+          ? ok
+          : { ...ok, code: 1, stdout: "preview-process-gone\n" };
     // No start command runs yet as far as `startPreview` can see.
     else if (script.includes("os.kill(pid,0)")) return { ...ok, code: 1 };
     return ok;
@@ -315,7 +340,7 @@ test("a compiled preview builds the current files once, at its start or while it
   await f.prepare();
   assert.equal(builds(), 1);
   // Unchanged files are not built again.
-  await f.runtime.checkPreview("s");
+  await f.runtime.checkPreview("s", { start: true });
   assert.equal(builds(), 1);
   await f.runtime.stopUnusedPreview("s", yes);
   f.edit();
@@ -323,10 +348,10 @@ test("a compiled preview builds the current files once, at its start or while it
   await f.runtime.refreshPreview("s");
   await f.prepare();
   assert.equal(builds(), 1);
-  await f.runtime.checkPreview("s");
+  await f.runtime.checkPreview("s", { start: true });
   assert.equal(builds(), 2);
   writeFileSync(resolve(f.runtime.repo("s"), "edit.txt"), "newer");
-  await f.runtime.checkPreview("s");
+  await f.runtime.checkPreview("s", { start: true });
   assert.equal(builds(), 3);
   assert.equal(f.status(), "ready");
   // A build that fails at a start is the preview's failure alone.
@@ -334,7 +359,7 @@ test("a compiled preview builds the current files once, at its start or while it
   writeFileSync(resolve(f.runtime.repo("s"), "edit.txt"), "broken");
   f.app.buildFails = true;
   await assert.rejects(
-    f.runtime.checkPreview("s"),
+    f.runtime.checkPreview("s", { start: true }),
     /Preview rebuild failed:[\s\S]*syntax error/,
   );
   assert.equal(f.runtime.state("s")!.status, "ready");
@@ -430,7 +455,7 @@ test("work that begins once a stop was permitted never relies on the old preview
   });
   assert.equal((await turn!).preview?.status, "stopped");
   f.edit();
-  await f.runtime.checkPreview("s");
+  await f.runtime.checkPreview("s", { start: true });
   assert.equal(builds(), 2);
   assert.notEqual(f.runtime.state("s")!.previewTree, before);
   assert.equal(f.status(), "ready");
@@ -480,12 +505,280 @@ test("a changed turn builds for a watching server too, whether or not it runs", 
   // Someone opening it doesn't count as the check.
   await f.runtime.waitForPreview("s");
   assert.equal(builds(), 0);
-  await f.runtime.checkPreview("s");
+  await f.runtime.checkPreview("s", { start: true });
   assert.equal(builds(), 1);
-  await f.runtime.checkPreview("s");
+  await f.runtime.checkPreview("s", { start: true });
   assert.equal(builds(), 1);
   await f.runtime.stopUnusedPreview("s", yes);
   writeFileSync(resolve(f.runtime.repo("s"), "edit.txt"), "broken");
   f.app.buildFails = true;
-  await assert.rejects(f.runtime.checkPreview("s"), /Preview rebuild failed/);
+  await assert.rejects(
+    f.runtime.checkPreview("s", { start: true }),
+    /Preview rebuild failed/,
+  );
+});
+
+test("a changed turn only builds a stopped preview, and starts one that failed before", async (t) => {
+  const f = await fixture(t, { refresh: "build" });
+  const turnCheck = () => f.runtime.checkPreview("s", { start: false });
+  const count = (event: string) => f.events.filter((e) => e === event).length;
+  await f.prepare();
+  f.edit();
+  await turnCheck();
+  await turnCheck();
+  assert.equal(count("build"), 2);
+  assert.equal(count("start"), 0);
+  assert.equal(f.status(), "stopped");
+  // Its next start uses that build.
+  await f.runtime.checkPreview("s", { start: true });
+  assert.equal(count("build"), 2);
+  assert.equal(f.status(), "ready");
+  await f.runtime.stopUnusedPreview("s", yes);
+  // A build that fails is the turn's to fix, and then has to open.
+  writeFileSync(resolve(f.runtime.repo("s"), "edit.txt"), "broken");
+  f.app.buildFails = true;
+  await assert.rejects(
+    turnCheck(),
+    /Preview rebuild failed[\s\S]*syntax error/,
+  );
+  assert.equal(f.status(), "failed");
+  assert.equal(f.runtime.state("s")!.status, "ready");
+  assert.equal(count("start"), 1);
+  f.app.buildFails = false;
+  await turnCheck();
+  assert.equal(count("start"), 2);
+  assert.equal(f.status(), "ready");
+});
+
+test("a running preview that ended since it opened is started again by its check", async (t) => {
+  const f = await fixture(t);
+  await f.prepare();
+  await f.runtime.waitForPreview("s");
+  f.app.running = false;
+  await f.runtime.checkPreview("s", { start: false });
+  assert.equal(f.status(), "ready");
+  assert.equal(f.app.running, true);
+  f.app.running = false;
+  f.app.broken = true;
+  await assert.rejects(
+    f.runtime.checkPreview("s", { start: false }),
+    /exited before port 5173 opened/,
+  );
+  assert.equal(f.status(), "failed");
+});
+
+test("a delivery's check starts the preview anew, so an older server that still answers proves nothing", async (t) => {
+  const f = await fixture(t);
+  const count = (event: string) => f.events.filter((e) => e === event).length;
+  await f.prepare();
+  await f.runtime.waitForPreview("s");
+  // The new files can't start, but the server started before them still answers.
+  f.edit();
+  f.app.broken = true;
+  assert.match(
+    (await f.runtime.provePreview("s"))!,
+    /exited before port 5173 opened/,
+  );
+  assert.equal(count("start"), 2);
+  assert.equal(f.status(), "failed");
+  assert.equal(f.runtime.state("s")!.status, "ready");
+  f.app.broken = false;
+  assert.equal(await f.runtime.provePreview("s"), undefined);
+  assert.equal(f.status(), "ready");
+  assert.equal(count("start"), 3);
+});
+
+test("a delivery's check builds changed files once, also for a watching server", async (t) => {
+  const f = await fixture(t, { refresh: "build", refreshOnPrepare: false });
+  const builds = () => f.events.filter((e) => e === "build").length;
+  await f.prepare();
+  f.edit();
+  assert.equal(await f.runtime.provePreview("s"), undefined);
+  assert.equal(await f.runtime.provePreview("s"), undefined);
+  assert.equal(builds(), 1);
+  writeFileSync(resolve(f.runtime.repo("s"), "edit.txt"), "broken");
+  f.app.buildFails = true;
+  assert.match(
+    (await f.runtime.provePreview("s"))!,
+    /Preview rebuild failed[\s\S]*syntax error/,
+  );
+  assert.equal(f.status(), "failed");
+});
+
+test("Docker's failure during a delivery's check is no result, whichever call it hits", async (t) => {
+  for (const call of ["build", "start", "probe", "stop"] as const) {
+    const f = await fixture(t, { refresh: "build" });
+    await f.prepare();
+    f.edit();
+    if (call === "stop") f.app.wontEnd = true;
+    else f.app.docker = call;
+    // The probe is only asked while the port is closed.
+    if (call === "probe") f.app.hangs = true;
+    await assert.rejects(
+      f.runtime.provePreview("s"),
+      /daemon unreachable|docker failed/,
+      call,
+    );
+    // Only what can't be ended puts the environment to sleep.
+    assert.equal(
+      f.runtime.state("s")!.status,
+      call === "stop" ? "sleeping" : "ready",
+      call,
+    );
+    assert.equal(f.status(), call === "stop" ? "none" : "stopped", call);
+  }
+});
+
+test("stopping a delivery's check ends a hanging start or build at once", async (t) => {
+  for (const hanging of ["start", "build"] as const) {
+    const f = await fixture(t, { refresh: "build" });
+    await f.prepare();
+    f.edit();
+    f.events.length = 0;
+    const release = hanging === "build" ? f.hold() : () => {};
+    f.app.hangs = hanging === "start";
+    const stop = new AbortController();
+    const check = f.runtime.provePreview("s", stop.signal);
+    await until(() => f.events.includes(hanging));
+    const since = Date.now();
+    stop.abort();
+    await assert.rejects(check);
+    assert.ok(Date.now() - since < 5000);
+    release();
+    // The environment stays up: waking it would run the same build again.
+    assert.ok(!f.events.includes("sleep"));
+    assert.equal(f.events.includes("start"), hanging === "start");
+    assert.equal(f.runtime.state("s")!.status, "ready");
+    // Visitors are told too, so they can start it again.
+    assert.equal(f.status(), "stopped");
+    assert.equal(f.events.at(-1), "stopped");
+    f.app.hangs = false;
+    assert.equal(await f.runtime.provePreview("s"), undefined);
+  }
+});
+
+test("a visitor's hanging build never keeps a delivery from stopping, before its tests or its check", async (t) => {
+  for (const step of ["tests", "check"] as const) {
+    const f = await fixture(t, { refresh: "build" });
+    const builds = () => f.events.filter((e) => e === "build").length;
+    await f.prepare();
+    f.edit();
+    f.events.length = 0;
+    const release = f.hold();
+    f.app.hangs = true;
+    // The visitor's build has the session to itself.
+    await f.runtime.openPreview("s");
+    await until(() => builds() === 1);
+    const stop = new AbortController();
+    const work =
+      step === "tests"
+        ? f.runtime.validate("s", {
+            run: "testBeforeMerge",
+            signal: stop.signal,
+          })
+        : f.runtime.provePreview("s", stop.signal);
+    const settled = work.then(
+      () => {},
+      () => {},
+    );
+    // The check ends it by itself and goes on, here to a start that hangs too;
+    // the tests wait for it.
+    if (step === "check") await until(() => f.events.includes("start"));
+    stop.abort();
+    await Promise.race([
+      settled,
+      new Promise((_, fail) =>
+        setTimeout(() => fail(new Error(`${step} never stopped`)), 4000),
+      ),
+    ]);
+    release();
+    assert.equal(builds(), step === "check" ? 2 : 1);
+    await f.runtime.lock("s", async () => {});
+    assert.equal(f.runtime.state("s")!.status, "ready");
+    assert.equal(f.status(), "stopped");
+    assert.equal(f.runtime.state("s")!.previewLaunching, undefined);
+    assert.equal(f.events.at(-1), "stopped");
+    // The next start works again.
+    f.app.hangs = false;
+    assert.equal(await f.runtime.provePreview("s"), undefined);
+  }
+});
+
+test("a delivery stopped before its check begins still ends a visitor's build", async (t) => {
+  const f = await fixture(t, { refresh: "build" });
+  await f.prepare();
+  f.edit();
+  f.events.length = 0;
+  const release = f.hold();
+  await f.runtime.openPreview("s");
+  await until(() => f.events.includes("build"));
+  await assert.rejects(f.runtime.provePreview("s", AbortSignal.abort()));
+  release();
+  assert.equal(f.events.filter((e) => e === "build").length, 1);
+  assert.equal(f.status(), "stopped");
+  assert.equal(f.runtime.state("s")!.previewLaunching, undefined);
+});
+
+test("maintenance or a visitor never repeats a hanging build while a stopped delivery ends it", async (t) => {
+  for (const again of ["maintenance", "visitor"] as const) {
+    const f = await fixture(t, { refresh: "build" });
+    await f.prepare();
+    f.edit();
+    f.events.length = 0;
+    const release = f.hold();
+    await f.runtime.openPreview("s");
+    await until(() => f.events.includes("build"));
+    const stop = new AbortController();
+    const work = f.runtime
+      .validate("s", { run: "testBeforeMerge", signal: stop.signal })
+      .then(
+        () => {},
+        () => {},
+      );
+    let asked = 0;
+    f.during.stop = async () => {
+      asked++;
+      if (again === "maintenance") f.runtime.resumePreviewCheck("s");
+      else void f.runtime.openPreview("s").catch(() => {});
+    };
+    stop.abort();
+    await Promise.race([
+      work,
+      new Promise((_, fail) =>
+        setTimeout(() => fail(new Error(`${again}: never stopped`)), 4000),
+      ),
+    ]);
+    f.during.stop = undefined;
+    release();
+    assert.ok(asked > 0);
+    assert.equal(f.events.filter((e) => e === "build").length, 1, again);
+    assert.equal(f.status(), "stopped");
+    assert.equal(f.runtime.state("s")!.previewLaunching, undefined);
+    // Once that is recorded, the preview can be started again.
+    assert.equal(
+      (await f.runtime.waitForPreview("s")).preview?.status,
+      "ready",
+    );
+  }
+});
+
+test("stopping tests a visitor's start waits for returns only once they ended", async (t) => {
+  const f = await fixture(t, { testBeforeMerge: "tests" });
+  await f.prepare();
+  f.events.length = 0;
+  const release = f.hold();
+  const stop = new AbortController();
+  const work = f.runtime.validate("s", {
+    run: "testBeforeMerge",
+    signal: stop.signal,
+  });
+  await until(() => f.events.includes("tests"));
+  void f.runtime.openPreview("s");
+  // Nothing can be run in a container that is stopping.
+  f.app.wontEnd = true;
+  stop.abort();
+  setTimeout(release, 100);
+  await assert.rejects(work, /tests were stopped/);
+  assert.equal(f.runtime.state("s")!.status, "sleeping");
+  assert.ok(!f.events.includes("start"));
 });

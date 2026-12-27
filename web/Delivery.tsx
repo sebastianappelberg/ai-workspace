@@ -302,7 +302,7 @@ export function StoppedDelivery({
             >
               Resume{" "}
               {recovery.interrupted.kind === "test"
-                ? "tests"
+                ? "checks"
                 : recovery.interrupted.kind}
             </button>
           )}
@@ -577,7 +577,7 @@ export function DeliveryBar({
         </strong>
         <span>
           {delivery.status === "testing"
-            ? "running pre-merge tests"
+            ? "running pre-merge checks"
             : delivery.status.replaceAll("_", " ")}
         </span>
       </div>
@@ -606,7 +606,7 @@ export function DeliveryBar({
       )}
       {delivery.tested &&
         delivery.tested.revision === delivery.reviewedRevision && (
-          <small>Pre-merge tests passed.</small>
+          <small>Pre-merge checks passed.</small>
         )}
       {delivery.prNumber && (
         <PRSummary path={path} delivery={delivery} action={action} />

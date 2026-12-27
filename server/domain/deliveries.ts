@@ -4,6 +4,7 @@ import { redact } from "../../contract/redact.ts";
 import { withFollowUps } from "../../shared/review.ts";
 import {
   baseBranch,
+  hasPreview,
   type Delivery,
   type Execution,
   type Message,
@@ -393,7 +394,7 @@ export function createDeliveries(
     );
   }
 
-  /** The tests a delivery can run, as the session's definition declares them now. */
+  /** What a delivery can check, as the session's definition declares it now. */
   function preMergeTests(sessionId: string): PreMergeTests {
     const { definition, generation, projectId } = store.require(
       "environments",
@@ -403,6 +404,7 @@ export function createDeliveries(
     const { test, testBeforeMerge = "" } = definition;
     return {
       command: testBeforeMerge,
+      preview: hasPreview(definition),
       definition: `${definitionHash(definition)}:${generation}`,
       proveKeptReview:
         !!(test.trim() || testBeforeMerge.trim()) &&

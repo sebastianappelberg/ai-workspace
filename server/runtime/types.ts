@@ -97,8 +97,13 @@ export const projectTmpfs = "/tmp:rw,exec,nosuid,nodev,size=512m";
 // Compiled stacks may build for minutes on a cold cache before listening.
 export const previewStartTimeout = 300_000;
 
+/**
+ * The application's own failure to build, start or open. Any other error of a
+ * preview, such as Docker's, says nothing about the code.
+ */
+export class PreviewFailure extends Error {}
 /** A preview that kept running without opening its port in time. */
-export class PreviewTimeout extends Error {}
+export class PreviewTimeout extends PreviewFailure {}
 
 export type PreparePhase = (title: string, detail?: string) => void;
 
@@ -276,12 +281,15 @@ export interface RuntimeHost {
   hasLock(key: string): boolean;
   docker(args: string[], input?: string): Promise<string>;
   containers(definition: EnvironmentDefinition): string[];
-  /** `mark` names a variable its processes carry, by which they are found. */
+  /**
+   * `mark` names a variable its processes carry, by which they are found.
+   * `ended`: the script itself ended with this code, not `docker exec`.
+   */
   exec(
     id: string,
     script: string,
     mark?: string,
-  ): Promise<{ code: number; output: string }>;
+  ): Promise<{ code: number; output: string; ended: boolean }>;
 
   git(id: string, args: string[], input?: string): Promise<string>;
   gitResult(

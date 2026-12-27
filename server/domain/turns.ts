@@ -304,7 +304,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         result = {
           status: "paused",
           output: "",
-          error: "Pre-merge tests were stopped",
+          error: "Pre-merge checks were stopped",
         };
       // Every text in the verdict is redacted; its shape stays as it was.
       if (result.review) result.review = redactReview(result.review);

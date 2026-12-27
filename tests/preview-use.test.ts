@@ -360,3 +360,52 @@ test("the application records a stop only for the current, unused preview of an 
   );
   assert.equal(f.calls.length, 1);
 });
+
+test("a delivery's pre-merge step stops the unused preview through the same decision, which records it first", async (t) => {
+  const f = setup(t);
+  const job = f.domain.claim()!;
+  const ready = {
+    ...f.store.require("environments", f.session.id),
+    status: "ready" as const,
+    preview: { status: "ready" as const, attempt: "a" },
+    previewUsedAt: undefined,
+  };
+  f.store.put("environments", ready);
+  const kind = (kind: "turn" | "test") =>
+    f.store.put("executions", {
+      ...f.store.require("executions", job.execution.id),
+      kind,
+    });
+  const work = { id: job.execution.id, leaseToken: job.execution.leaseToken! };
+  const ask = async (body: object) => {
+    const response = await f.request(
+      `/api/worker/environments/${f.session.id}/preview-stop`,
+      "POST",
+      { generation: ready.generation, attempt: "a", ...body },
+      { Authorization: "Bearer worker-test-secret" },
+    );
+    return { status: response.status, ...(await response.json()) };
+  };
+  const preview = () =>
+    f.store.require("environments", f.session.id).preview?.status;
+  kind("turn");
+  assert.equal((await ask({ work })).status, 403);
+  kind("test");
+  assert.equal(
+    (await ask({ work: { ...work, leaseToken: "old" } })).status,
+    409,
+  );
+  // Maintenance still leaves a session at work alone.
+  assert.equal((await ask({})).stop, false);
+  // Someone who came meanwhile keeps it.
+  f.store.put("environments", {
+    ...ready,
+    previewUsedAt: new Date().toISOString(),
+  });
+  assert.equal((await ask({ work })).stop, false);
+  assert.equal(preview(), "ready");
+  f.store.put("environments", ready);
+  assert.equal((await ask({ work })).stop, true);
+  // From here a visitor asks for a start instead of meeting a closed port.
+  assert.equal(preview(), "stopped");
+});

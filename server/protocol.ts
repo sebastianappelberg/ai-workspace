@@ -1059,11 +1059,18 @@ export const appCalls = {
   /**
    * Whether a preview may stop now: nobody uses it and the session has no work
    * running. If so, it is recorded as stopped at once, so later visitors ask
-   * for a start.
+   * for a start. A delivery's pre-merge step names itself as `work`: it is
+   * the one running and asks before its tests.
    */
   previewStop: call<{ stop: boolean }>()(
     "/environments/:id/preview-stop",
-    z.object({ generation: z.number().int(), attempt: z.string().max(100) }),
+    z.object({
+      generation: z.number().int(),
+      attempt: z.string().max(100),
+      work: z
+        .object({ id: z.string().max(100), leaseToken: z.string().max(200) })
+        .optional(),
+    }),
   ),
   sleep: call<{ ok: boolean }>()(
     "/environments/:id/sleep",

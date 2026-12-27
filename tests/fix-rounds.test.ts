@@ -81,14 +81,13 @@ test(
 );
 
 test(
-  "a changed turn checks its preview after the tests",
+  "a changed turn leaves a stopped preview stopped",
   { skip: process.platform === "win32", timeout: 60_000 },
   async () => {
     const r = await turn(1, [], true, { start: "serve", ports: [5173] });
     assert.equal(r.completed.status, "succeeded", JSON.stringify(r.completed));
     const steps = r.steps.filter((s, i, all) => s !== all[i - 1]);
-    // Also when the tests failed. It then stays up until the turn ends.
-    assert.deepEqual(steps, ["stopped", "test", "starting", "ready", "test"]);
+    assert.deepEqual(steps, ["stopped", "test"]);
   },
 );
 

@@ -697,10 +697,35 @@ test("a preview starts on request, ends with everything it started, and starts a
       assert.equal(await servers(), 0);
       await refused();
     }
+    // A turn's check leaves it stopped, a delivery's opens it, and either
+    // starts one again that ended by itself.
+    await r.checkPreview(id, { start: false });
+    await refused();
+    assert.equal(await r.provePreview(id), undefined);
+    assert.equal((await fetch(target)).status, 200);
+    // One that already runs is started anew.
+    assert.equal(await r.provePreview(id), undefined);
+    assert.equal(await servers(), 1);
+    await exec(
+      r,
+      id,
+      `python3 -c 'import os,signal
+for n in filter(str.isdigit,os.listdir("/proc")):
+ try: marked=b"WORKBENCH_PREVIEW=1" in open("/proc/"+n+"/environ","rb").read().split(bytes(1))
+ except OSError: continue
+ if marked: os.kill(int(n),signal.SIGKILL)'`,
+    );
+    await refused();
+    await r.checkPreview(id, { start: false });
+    assert.equal((await fetch(target)).status, 200);
+    await r.stopUnusedPreview(id, async () => true);
     assert.equal(await container(), before);
     assert.deepEqual(r.state(id)?.services, state.services);
     assert.deepEqual(r.state(id)?.publicPorts, state.publicPorts);
-    assert.equal(await exec(r, id, "cat /data/starts"), "started\nstarted");
+    assert.equal(
+      await exec(r, id, "cat /data/starts"),
+      Array(5).fill("started").join("\n"),
+    );
     assert.equal(await running("sleep 987654"), 1);
   } finally {
     await r.stopPreviewChecks();
@@ -856,6 +881,96 @@ test("a failed preview port stops sibling probes in the installed runtime", asyn
     const stopped = siblingProbes;
     await new Promise((done) => setTimeout(done, 1100));
     assert.equal(siblingProbes, stopped);
+  } finally {
+    await r.stopPreviewChecks();
+    await cleanup(r, [id], cacheVolumes(project.id));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a delivery's preview check tells the application's failure from a stopped container, and a stop ends its build", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-prove-preview-"));
+  // The build and the application do what the session's files say.
+  const definition: EnvironmentDefinition = {
+    ...defaultDefinition(),
+    image,
+    ports: [4173],
+    refresh: "sh ./build",
+    start: "sh ./serve",
+  };
+  const id = `prove-${Date.now().toString(36)}`;
+  const project = projectFor(`prove-project-${id}`, definition);
+  const r = new Runtime({
+    root,
+    repositoryRoot: root,
+    image,
+    previewPorts: [43500, 43599],
+  });
+  const put = (name: string, content: string) =>
+    exec(r, id, `printf '%s\\n' '${content}' > ${name}`);
+  const f = fixture(id, definition, project);
+  const serve = "exec python3 -m http.server 4173 --bind 0.0.0.0";
+  try {
+    // Without its files the first build fails; the container stays.
+    await r.prepareChecked(f);
+    await put("build", "true");
+    await put("serve", serve);
+    assert.equal((await r.prepareChecked(f)).error, undefined);
+    assert.equal(await r.provePreview(id), undefined);
+    const { target } = r.state(id)!.services[0];
+    assert.equal((await fetch(target)).status, 200);
+    // The server that still answers was started before this change.
+    await put("serve", "echo broken entry; exit 1");
+    assert.match((await r.provePreview(id))!, /exited before[\s\S]*broken/);
+    await put("serve", serve);
+    await put("build", "echo syntax error; exit 2");
+    assert.match((await r.provePreview(id))!, /rebuild failed[\s\S]*syntax/);
+    // A container that goes away during the build says nothing of the code.
+    await put("build", "touch /tmp/building; sleep 300");
+    const building = async () => {
+      while ((await exec(r, id, "ls /tmp")).includes("building") === false)
+        await new Promise((done) => setTimeout(done, 100));
+    };
+    const lost = assert.rejects(r.provePreview(id), /rebuild failed/);
+    await building();
+    await r.docker(["kill", r.name(id)]);
+    await lost;
+    assert.equal(r.state(id)?.status, "sleeping");
+    // Waking builds too, so it first needs a build that ends.
+    writeFileSync(resolve(r.repo(id), "build"), "true\n");
+    assert.equal((await r.prepareChecked(f)).error, undefined);
+    await exec(r, id, "rm -f /tmp/building");
+    await put("build", "touch /tmp/building; sleep 300");
+    const stop = new AbortController();
+    const stopped = assert.rejects(r.provePreview(id, stop.signal));
+    await building();
+    const since = Date.now();
+    stop.abort();
+    await stopped;
+    assert.ok(Date.now() - since < 60_000);
+    assert.equal(r.state(id)?.status, "ready");
+    assert.equal(r.state(id)?.preview?.status, "stopped");
+    assert.equal(
+      await exec(
+        r,
+        id,
+        "cat /proc/[0-9]*/cmdline | tr -d '\\0' | grep -c 'sleep30[0]' || true",
+      ),
+      "0",
+    );
+    // A visitor's build that never ends doesn't keep a delivery either.
+    await exec(r, id, "rm -f /tmp/building");
+    await r.openPreview(id);
+    await building();
+    const again = new AbortController();
+    const waiting = r.validate(id, {
+      run: "testBeforeMerge",
+      signal: again.signal,
+    });
+    again.abort();
+    assert.equal((await waiting).status, "skipped");
+    assert.equal(r.state(id)?.status, "ready");
+    assert.equal(r.state(id)?.preview?.status, "stopped");
   } finally {
     await r.stopPreviewChecks();
     await cleanup(r, [id], cacheVolumes(project.id));

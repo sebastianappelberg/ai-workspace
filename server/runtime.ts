@@ -1,4 +1,5 @@
 // Trusted Docker boundary. No application, worker or GitHub credential is mounted into a development container.
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ensure } from "../contract/errors.ts";
@@ -43,6 +44,7 @@ import {
 import {
   codeFiles,
   confirmTestsEnded,
+  holds,
   files,
   leftTests,
   logs,
@@ -101,6 +103,8 @@ import {
   beginPreviewCheck,
   cancelPreviewCheck,
   checkPreview,
+  provePreview,
+  endingStarts,
   openPreview,
   publicUrl,
   refreshPreview,
@@ -533,8 +537,12 @@ export class Runtime {
   async openPreview(id: string, retry = false) {
     return openPreview(this.host, this.previewChecks, id, retry);
   }
-  async checkPreview(id: string) {
-    return checkPreview(this.host, this.previewChecks, id);
+  async checkPreview(id: string, options: { start: boolean }) {
+    return checkPreview(this.host, this.previewChecks, id, options);
+  }
+  /** Starts the preview anew; the application's own failure, if any. */
+  async provePreview(id: string, signal?: AbortSignal) {
+    return provePreview(this.host, this.previewChecks, id, signal);
   }
   async stopUnusedPreview(
     id: string,
@@ -999,7 +1007,10 @@ export class Runtime {
     id: string,
     options: ValidationOptions = {},
   ): Promise<ValidationRun> {
-    return validate(this.host, id, options);
+    const run = validate(this.host, id, options);
+    return options.signal
+      ? endingStarts(this.host, this.previewChecks, id, options.signal, run)
+      : run;
   }
   /** Pre-merge tests, or ones a stopped worker left, may still be running. */
   testsMayRun(id: string) {
@@ -1018,6 +1029,9 @@ export class Runtime {
   async workTree(id: string) {
     return workTree(this.host, id);
   }
+  async holds(id: string, revision: string) {
+    return holds(this.host, id, revision);
+  }
   private async validationKey(
     id: string,
     d: EnvironmentDefinition,
@@ -1027,17 +1041,28 @@ export class Runtime {
   }
   async exec(id: string, script: string, mark?: string) {
     ensure(!this.testsMayRun(id), leftTests, 409);
+    // Only the script's own end prints this line; Docker's failure doesn't.
+    const line = `workbench-ended-${randomUUID()}:`;
     const r = await this.run("docker", [
       "exec",
       ...(mark ? ["-e", `${mark}=1`] : []),
       this.name(id),
       "sh",
       "-c",
+      ...(mark
+        ? [
+            'sh -c "$2"; c=$?; printf "\\n%s%s\\n" "$1" "$c" >&2; exit "$c"',
+            "exec",
+            line,
+          ]
+        : []),
       script,
     ]);
+    const [stderr, said] = r.stderr.split(line);
     return {
       code: r.code,
-      output: redact(r.stdout + "\n" + r.stderr).slice(-100_000),
+      output: redact(r.stdout + "\n" + stderr).slice(-100_000),
+      ended: said?.trim() === String(r.code),
     };
   }
   async logs(id: string) {

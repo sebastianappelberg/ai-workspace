@@ -1184,7 +1184,7 @@ test("a session that follows main shows where it stands, a quiet timeline line a
   await expect(page.locator(".checkpoints .checkpoint-tag")).toHaveText("main");
 });
 
-test("a delivery shows its running pre-merge tests, resumes stopped ones and shows why failed ones stopped it", async ({
+test("a delivery shows its running pre-merge checks, resumes stopped ones and shows why failed ones stopped it", async ({
   baseURL,
   page,
   request,
@@ -1241,11 +1241,11 @@ test("a delivery shows its running pre-merge tests, resumes stopped ones and sho
     stopped = page.locator(".stopped-delivery");
   await expect(bar).toContainText("integrating");
   await step();
-  await expect(bar).toContainText("running pre-merge tests");
-  await step({ status: "paused", error: "Pre-merge tests were stopped" });
-  await expect(stopped).toContainText("Pre-merge tests were stopped");
-  await page.getByRole("button", { name: "Resume tests" }).click();
-  await expect(bar).toContainText("running pre-merge tests");
+  await expect(bar).toContainText("running pre-merge checks");
+  await step({ status: "paused", error: "Pre-merge checks were stopped" });
+  await expect(stopped).toContainText("Pre-merge checks were stopped");
+  await page.getByRole("button", { name: "Resume checks" }).click();
+  await expect(bar).toContainText("running pre-merge checks");
   const failed = (revision: string) => ({
     revision,
     tests: { status: "failed", failure: "Exit code: 1\nnot ok 3 - merges" },
@@ -1256,17 +1256,17 @@ test("a delivery shows its running pre-merge tests, resumes stopped ones and sho
     await step(failed(code[Math.min(repair, 1)]));
     await expect(bar).toContainText("repairing");
     await step();
-    await expect(bar).toContainText("running pre-merge tests");
+    await expect(bar).toContainText("running pre-merge checks");
   }
   await step(failed(code[1]));
-  await expect(stopped).toContainText("Pre-merge tests failed.");
+  await expect(stopped).toContainText("Pre-merge checks failed.");
   await stopped.getByRole("button", { name: "Details" }).click();
   await expect(stopped).toContainText("not ok 3 - merges");
   await page.getByRole("button", { name: "Retry merge" }).click();
   await step();
   await step({ tests: { status: "passed" } });
   await expect(bar).toContainText("ready");
-  await expect(bar).toContainText("Pre-merge tests passed.");
+  await expect(bar).toContainText("Pre-merge checks passed.");
 });
 
 test("a merge keeps its review on a newer main once the tests pass", async ({
@@ -1338,7 +1338,7 @@ test("a merge keeps its review on a newer main once the tests pass", async ({
   const bar = page.locator(".delivery-bar");
   await expect(bar).toContainText("integrating");
   await step({ reusedReviewId: review.id, reviewCarried: true });
-  await expect(bar).toContainText("running pre-merge tests");
+  await expect(bar).toContainText("running pre-merge checks");
   await expect(bar).toContainText(
     "Independent review kept: the change is the same on the newer main.",
   );
