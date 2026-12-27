@@ -3044,6 +3044,105 @@ class OwnersCaddyTests(InstalledHost):
         self.assertIn("xcaddy", calls)
         self.assertIn("systemctl restart caddy", calls)
 
+    # Docker whose images are files in run/images, with the Go tag's ID in run/go-tag.
+    GO = """
+eval "built_$(declare -f docker)"
+docker() {
+    local run=$FIXTURE_ROOT/run last=${*: -1} id
+    is() { [[ -e $run/is-$1 ]]; }
+    theirs() { echo sha256:theirs > "$run/go-tag"; touch "$run/images/sha256:theirs"; }
+    case "$1 $2" in
+        'image inspect')
+            [[ $last == golang* || $last == sha256:* ]] || { built_docker "$@"; return; }
+            ! is silent || { echo 'Cannot connect to the Docker daemon' >&2; return 1; }
+            if [[ $* == *RepoTags* ]]; then
+                id=; [[ $(cat "$run/go-tag") != "$last" ]] || id="\\"$(cat "$run/go-name")\\""
+                ! is shared || id+=',"mine:1"'
+                ! is untagged || id='"mine:1"'
+                echo "[$id] [\\"golang@sha256:digest\\"]"
+                return
+            fi
+            case $last in golang@sha256:digest) id=sha256:go ;; golang:*) id=$(cat "$run/go-tag" 2>/dev/null) ;; *) id=$last ;; esac
+            [[ -n $id && -e $run/images/$id ]] || { echo "Error response from daemon: No such image: $last" >&2; return 1; }
+            echo "$id" ;;
+        'image ls')
+            [[ $* == 'image ls --all --quiet --no-trunc' ]] || { built_docker "$@"; return; }
+            ls "$run/images" ;;
+        'image rm')
+            [[ $last == golang* || $last == sha256:* ]] || { built_docker "$@"; return; }
+            echo "docker $*" >> "$FIXTURE_ROOT/calls"
+            ! is used || { echo 'conflict: image is in use' >&2; return 1; }
+            [[ $last == sha256:* ]] || last=$(cat "$run/go-tag")
+            command rm "$run/images/$last" ;;
+        pull*)
+            ! is unpullable || { echo 'toomanyrequests' >&2; return 1; }
+            ! is supplied || { theirs; printf 'Digest: sha256:theirs\nStatus: Image is up to date for %s\n' "$last"; return; }
+            echo "$last" > "$run/go-name"; echo sha256:go > "$run/go-tag"; touch "$run/images/sha256:go"
+            printf 'Digest: sha256:digest\nStatus: Downloaded newer image for %s\n' "$last"
+            ! is moved || theirs ;;
+        run*)
+            [[ $* == *xcaddy* ]] || { built_docker "$@"; return; }
+            ! is replaced || theirs
+            ! is failing || { echo "docker $*" >> "$FIXTURE_ROOT/calls"; return 125; }
+            built_docker "$@" ;;
+        *) built_docker "$@" ;;
+    esac
+}
+"""
+
+    def test_the_go_image_goes_after_the_caddy_build_unless_it_was_there(self):
+        """In the installer, where a failure ends it, and in the updater, which goes on with the current Caddy."""
+        images, tag, marker = self.root / "run/images", self.root / "run/go-tag", self.root / "var/lib/ai-workspace-update/caddy-build"
+        def install():
+            return self.install(stubs=self.GO)
+        def update():
+            self.next_version()
+            return self.run_script("update.sh", stubs=self.GO)
+        ours, theirs = "sha256:go", "sha256:theirs"
+        # What happens; images there before and after; whether ours is removed by its ID; whether it builds.
+        cases = [
+            ("", [], [], True, True),
+            ("failing", [], [], True, False),
+            ("unpullable", [], [], False, False),
+            ("used", [], [ours], True, True),
+            # Someone else's: there before, also by another name, or supplied meanwhile.
+            ("tagged", [ours], [ours], False, True),
+            ("", [ours], [ours], False, True),
+            ("silent", [ours], [ours], False, True),
+            ("supplied", [], [theirs], False, True),
+            ("supplied failing", [], [theirs], False, False),
+            # Theirs took the tag, right after the pull or during the build.
+            ("moved", [], [ours, theirs], False, True),
+            ("replaced", [], [ours, theirs], False, True),
+            ("replaced failing", [], [ours, theirs], False, False),
+            # They gave ours a tag of their own, beside the pulled one or alone.
+            ("shared", [], [ours], False, True),
+            ("untagged failing", [], [ours], False, False),
+        ]
+        for run in (install, update):
+            for state, before, after, removes, builds in cases:
+                with self.subTest(run=run.__name__, state=state, before=before):
+                    shutil.rmtree(images, ignore_errors=True)
+                    images.mkdir()
+                    for path in (marker, tag, *(self.root / "run").glob("is-*")):
+                        path.unlink(missing_ok=True)
+                    for name in before:
+                        (images / name).touch()
+                    for word in state.split():
+                        (self.root / "run" / f"is-{word}").touch()
+                    if state == "tagged":
+                        tag.write_text(ours + "\n")
+                    result = run()
+                    output = result.stdout + result.stderr
+                    calls = (self.root / "calls").read_text().splitlines()
+                    self.assertEqual([call for call in calls if call.startswith("docker image rm") and ("golang" in call or "sha256:" in call)],
+                                     [f"docker image rm {ours}"] if removes else [], output)
+                    self.assertEqual(sorted(path.name for path in images.iterdir()), after, output)
+                    self.assertEqual(marker.exists(), builds, output)
+                    self.assertEqual("The Caddy build failed" in output, not builds, output)
+                    self.assertEqual("could not be removed" in output, state == "used", output)
+                    self.assertEqual(result.returncode == 0, builds or run is update, output)
+
     def test_a_failed_look_while_switching_leaves_nothing_that_turns_on_the_owners_caddy(self):
         """F9, as the review reproduced it: the record cannot be found while the switch forgets, and the installer runs again beside the owner's Caddy."""
         self.ok(self.install())

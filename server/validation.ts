@@ -192,6 +192,11 @@ export const engineOf = (d: { engine?: boolean | { preload?: string[] } }) =>
   d.engine
     ? { preload: d.engine === true ? [] : (d.engine.preload ?? []) }
     : undefined;
+/** The images a definition's containers run. */
+export const definitionImages = (d: {
+  image: string;
+  services: { image: string }[];
+}) => [d.image, ...d.services.map((s) => s.image)];
 // Owner settings live outside the definition, which agents may change.
 export const projectPatch = z.object({
   name: z.string().trim().min(1).max(100).optional(),

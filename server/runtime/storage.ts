@@ -411,7 +411,8 @@ export async function releaseOrphans(host: RuntimeHost) {
  * Removes dangling images, such as those a rebuilt agent or session image
  * replaced, unless a container still uses them. Only images this
  * installation built or the agent image's own builds are considered, along
- * with engine images and agent base images the workbench no longer uses.
+ * with engine images a newer one replaced. The agent image's base images stay,
+ * and pulled-images.ts removes images pulled for definitions.
  * With buildx installed, the default builder's cache is kept under
  * BUILD_CACHE_LIMIT. That cache is the whole Docker's, whoever built, so the
  * setting is off where Docker also serves others.

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { entity } from "../server/store.ts";
 import { createApp } from "../server/app.ts";
+import { defaultDefinition } from "../shared/types.ts";
 import { config, model } from "./fixtures.ts";
 import { setup, ownerCookie } from "./api-fixture.ts";
 
@@ -269,6 +270,51 @@ test("the overview reports the launcher's latest update of its checkout", async 
     (await (await request("/api/state")).json()).hostUpdate,
     notice,
   );
+});
+
+test("the worker learns every image in use, also of projects without sessions", async (t) => {
+  const { request, store, project, session } = setup(t);
+  const worker = { Authorization: "Bearer worker-test-secret" };
+  const images = async (): Promise<string[]> =>
+    (await request("/api/worker/images-in-use", "POST", {}, worker)).json();
+  const definition = (name: string) => ({
+    ...defaultDefinition(),
+    image: `${name}:runtime`,
+    services: [
+      { name: "db", image: `${name}:db`, port: 5432, environment: {} },
+    ],
+    engine: { preload: [`${name}:preload`] },
+  });
+  const { id: _, ...rest } = store.require("projects", project.id);
+  const other = store.put("projects", {
+    ...rest,
+    ...entity(),
+    definition: definition("alone"),
+  });
+  store.put("environments", {
+    ...store.require("environments", session.id),
+    definition: definition("session"),
+  });
+  const of = (list: string[], name: string) =>
+    list.filter((x) => x.startsWith(`${name}:`)).sort();
+  const all = (name: string) => [
+    `${name}:db`,
+    `${name}:preload`,
+    `${name}:runtime`,
+  ];
+  let list = await images();
+  assert.deepEqual(of(list, "alone"), all("alone"));
+  assert.deepEqual(of(list, "session"), all("session"));
+  // Restoring them pulls images again, but not preloaded ones.
+  const archivedAt = new Date().toISOString();
+  store.put("projects", { ...other, archivedAt });
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    archivedAt,
+  });
+  list = await images();
+  assert.deepEqual(of(list, "alone"), ["alone:preload"]);
+  assert.deepEqual(of(list, "session"), ["session:preload"]);
 });
 
 test("the worker sees archive state and engine permission, and its storage report reaches diagnostics", async (t) => {

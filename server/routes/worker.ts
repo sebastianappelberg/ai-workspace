@@ -4,6 +4,7 @@ import {
   binaryArtifact,
   previewInUse,
   workspaceVia,
+  type EnvironmentDefinition,
   type Session,
 } from "../../shared/types.ts";
 import { installationOwner } from "../auth.ts";
@@ -22,6 +23,7 @@ import {
 import { publicQuotaFailure } from "../quotas.ts";
 import { signals } from "../signals.ts";
 import { entity, now } from "../store.ts";
+import { definitionImages, engineOf } from "../validation.ts";
 import type { App, AppDeps } from "./context.ts";
 
 export function registerWorkerRoutes(app: App, deps: AppDeps) {
@@ -503,6 +505,24 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
       };
     }),
   );
+  worker("imagesInUse", () => {
+    const images = new Set<string>();
+    const add = (d: EnvironmentDefinition, archived: boolean) => {
+      for (const image of [
+        ...(archived ? [] : definitionImages(d)),
+        ...(engineOf(d)?.preload ?? []),
+      ])
+        images.add(image);
+    };
+    for (const p of store.all("projects")) add(p.definition, !!p.archivedAt);
+    for (const e of store.all("environments"))
+      add(
+        e.definition,
+        !!store.require("sessions", e.sessionId).archivedAt ||
+          !!store.require("projects", e.projectId).archivedAt,
+      );
+    return [...images];
+  });
   // Background readiness may outlive a turn; it can update only its own current start.
   worker("preview", (b, id) => {
     const s = store.require("sessions", id);

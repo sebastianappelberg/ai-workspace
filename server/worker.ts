@@ -200,6 +200,7 @@ const unrecorded = new Set<keyof AppCalls>([
   "status",
   "titles",
   "environments",
+  "imagesInUse",
   "deliveries",
   "retention",
   "session",
@@ -401,7 +402,31 @@ async function maintainStorage(environments: Environments) {
       console.log(`Removed unused Docker resources: ${orphans.join(", ")}`);
     await releaseIdleCaches(environments);
     await runtime.pruneImages();
+    await prunePulledImages();
     storage = await runtime.storageReport();
+  }
+}
+/** Removes images the workbench pulled that nothing has used for a while. */
+async function prunePulledImages() {
+  try {
+    // Without an answer the pass still runs, but removes nothing.
+    const facts = await Promise.all([
+      app("imagesInUse", {}),
+      app("environments"),
+    ]).catch((error) =>
+      console.error(`Images in use: ${redact(String(error))}`),
+    );
+    const [inUse, environments = []] = facts ?? [];
+    const removed = await runtime.prunePulledImages(
+      inUse,
+      environments
+        .filter(({ session: s, project }) => s.archivedAt || project.archived)
+        .map(({ session: s }) => s.id),
+    );
+    if (removed.length)
+      console.log(`Removed unused pulled images: ${removed.join(", ")}`);
+  } catch (error) {
+    console.error(`Unused pulled images: ${redact(String(error))}`);
   }
 }
 /** Removes the shared caches of projects nobody used for `idleRetentionMs`. */

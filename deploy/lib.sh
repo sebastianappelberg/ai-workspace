@@ -308,16 +308,37 @@ install_caddyfile() { # release, cloudflare or on-demand
 caddy_built=/var/lib/ai-workspace-update/caddy-build
 caddy_built_before=/usr/local/lib/caddy-build
 # Caddy with the Cloudflare DNS module, built from source in a pinned Go
-# container; Go verifies every module against its checksum database.
+# container; Go verifies every module against its checksum database. A Go image
+# this build demonstrably downloaded goes again afterwards, by its ID and
+# unforced, if the tag is still all that refers to it. In doubt it stays. Docker
+# has no atomic check-and-remove, so someone can still tag it in between; the
+# worst case is pulling it again.
 build_caddy() {
-    local caddy=$1 dns=$2 xcaddy=$3 image=$4 arch out next built=$caddy_built
+    local caddy=$1 dns=$2 xcaddy=$3 image=$4 arch out next built=$caddy_built found before pulled digest id='' status=0
     local want="caddy $caddy cloudflare $dns"
     claim_caddy || return 1
     [[ ! $caddy_built_before -nt $caddy_built ]] || built=$caddy_built_before
     if [[ -x /usr/local/bin/caddy && $(cat "$built" 2>/dev/null) == "$want" ]]; then return 0; fi
     arch=$(host_arch); out=$(mktemp -d)
-    docker run --rm -v "$out:/out" -e CGO_ENABLED=0 -e GOARCH="$arch" -e GOFLAGS=-trimpath "$image" \
-        sh -c "go install github.com/caddyserver/xcaddy/cmd/xcaddy@$xcaddy && /go/bin/xcaddy build $caddy --with github.com/caddy-dns/cloudflare@$dns --output /out/caddy"
+    if ! found=$(docker image inspect --format '{{.Id}}' "$image" 2>&1) && [[ $found == *[Nn]'o such image'* ]]; then
+        echo "Pulling $image to build Caddy…" >&2
+        before=$(docker image ls --all --quiet --no-trunc) || before=unknown
+        pulled=$(docker pull "$image") || status=$?
+        # The ID of what this pull brought, unless Docker says that someone
+        # else's was first or the image was there by another name.
+        digest=$(sed -n 's/^Digest: //p' <<< "$pulled")
+        if [[ $status == 0 && $before != unknown && -n $digest && $pulled == *'Downloaded newer image'* ]]; then
+            id=$(docker image inspect --format '{{.Id}}' "${image%:*}@$digest" 2>/dev/null) || id=''
+            [[ $before != *"$id"* ]] || id=''
+        fi
+    fi
+    (( status )) || docker run --rm -v "$out:/out" -e CGO_ENABLED=0 -e GOARCH="$arch" -e GOFLAGS=-trimpath "$image" \
+        sh -c "go install github.com/caddyserver/xcaddy/cmd/xcaddy@$xcaddy && /go/bin/xcaddy build $caddy --with github.com/caddy-dns/cloudflare@$dns --output /out/caddy" || status=$?
+    if [[ -n $id && $(docker image inspect --format '{{json .RepoTags}} {{json .RepoDigests}}' "$id" 2>/dev/null) == "[\"$image\"] [\"${image%:*}@$digest\"]" ]] \
+        && ! docker image rm "$id" >/dev/null 2>&1; then
+        echo "The Go image $image, pulled to build Caddy, could not be removed; it can go with: docker image rm $id" >&2
+    fi
+    (( status == 0 )) || { rm -rf "$out"; echo 'The Caddy build failed' >&2; return 1; }
     "$out/caddy" list-modules | grep -x 'dns.providers.cloudflare' >/dev/null \
         || { rm -rf "$out"; echo 'The Caddy build lacks the Cloudflare DNS module' >&2; return 1; }
     next=$(mktemp /usr/local/bin/caddy.XXXXXX) || { rm -rf "$out"; return 1; }

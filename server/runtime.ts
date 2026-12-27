@@ -113,6 +113,7 @@ import {
   waitForPreview,
   type PreviewCheckMap,
 } from "./runtime/preview.ts";
+import { prunePulledImages } from "./runtime/pulled-images.ts";
 import {
   maintainSetupCaches,
   restoreSetupCache,
@@ -708,6 +709,12 @@ export class Runtime {
   }
   async pruneImages() {
     return pruneImages(this.host);
+  }
+  async prunePulledImages(
+    inUse: string[] | undefined,
+    archivedSessions: Iterable<string>,
+  ) {
+    return prunePulledImages(this.host, inUse, archivedSessions);
   }
   async releaseCaches(archivedProjects: Iterable<string>) {
     return releaseCaches(this.host, archivedProjects);

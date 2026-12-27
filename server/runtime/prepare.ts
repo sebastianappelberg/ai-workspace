@@ -25,6 +25,7 @@ import { containerPidsArg } from "../execution.ts";
 import { engineOf } from "../validation.ts";
 import { endLeftTests } from "./files-validation.ts";
 import { rebuild } from "./preview.ts";
+import { ensureImage } from "./pulled-images.ts";
 import {
   PreviewTimeout,
   hash,
@@ -106,6 +107,7 @@ export async function ensureBackingServices(
       const volume = service.volume
         ? host.name(id, `data-${service.volume}`)
         : undefined;
+      await ensureImage(host, service.image);
       await host.docker([
         "run",
         "-d",
@@ -237,6 +239,7 @@ export async function ensureRuntimeContainer(
     );
     state.publicPorts = ports;
     host.save(id, state);
+    if (!definition.build) await ensureImage(host, image);
     await host.docker([
       "run",
       "-d",

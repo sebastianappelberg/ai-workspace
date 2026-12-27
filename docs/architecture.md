@@ -39,7 +39,7 @@ Store observers (`Store.observe`) run inside the transaction, just before it com
 
 Messages, executions, deliveries and sessions carry one provenance, `origin` (`shared/types.ts`): absent for the owner, `workspace` when a Workspace agent started or sent the work (with `reportBack` when it asked to hear how the turn went), `report` for a report-back turn, and `automation` for an automation's run (its automation, run, the grant it started with and its chain depth). A Workspace turn working for an automation's run delegates with that run's `automation` origin, its current grant and depth, plus `via`: the Workspace session, and `reportBack` when it asked to hear how the turn went. So delegated work never gains the Workspace's own say, and report-back reads `via` the same way it reads a `workspace` origin. It is set by the workbench, never inferred from model text, and repairs and system messages inherit it from their parent execution or delivery.
 
-Forward-only migrations (`server/migrations.ts`) keep an installation's data across updates. The worker keeps only what it can rebuild: logs, the context directory it mounts for an agent, and Docker resources.
+Forward-only migrations (`server/migrations.ts`) keep an installation's data across updates. The worker keeps only what it can rebuild: logs, the context directory it mounts for an agent, and Docker resources, with a record of the images it pulled ([when they go](local.md)).
 
 ## Work the worker claims
 

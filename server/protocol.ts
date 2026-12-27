@@ -1042,6 +1042,12 @@ export const appCalls = {
       };
     }[]
   >()("/environments", empty),
+  /**
+   * Images that unarchived sessions and projects name, including projects
+   * without sessions, and every engine preload list, archived ones too:
+   * preparing a restored session does not pull those.
+   */
+  imagesInUse: call<string[]>()("/images-in-use", empty),
   preview: call<{ updated: boolean }>()(
     "/environments/:id/preview",
     z.object({
