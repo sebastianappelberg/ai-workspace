@@ -14,7 +14,12 @@ import { WebSocketServer } from "ws";
 import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { Runtime, hash, type RuntimeState } from "./runtime.ts";
+import {
+  Runtime,
+  hash,
+  idleCacheProjects,
+  type RuntimeState,
+} from "./runtime.ts";
 import { workerHealth } from "./worker-health.ts";
 import { restrictPeers } from "./worker-peers.ts";
 import { saveProjectData } from "./data-snapshots.ts";
@@ -347,10 +352,10 @@ type Environments = Awaited<ReturnType<typeof app<"environments">>>;
 // engines that slept before sleep released them) and archived sessions'
 // installed dependencies, containers, network and data, keeps the shared
 // engine templates and their ready copies current, periodically removes
-// orphaned resources, archived projects' caches and unused images and
+// orphaned resources, archived and idle projects' caches and unused images and
 // refreshes the storage figures shown in diagnostics. Long-idle sessions give
 // back installed dependencies too. Setup snapshots are bounded per project and
-// removed when long unused or with archived projects.
+// removed when long unused or with archived and idle projects.
 async function maintainStorage(environments: Environments) {
   await releaseIdleDependencies({
     environments,
@@ -394,8 +399,32 @@ async function maintainStorage(environments: Environments) {
       console.log(`Removed unused setup snapshots: ${setupCaches.join(", ")}`);
     if (orphans.length)
       console.log(`Removed unused Docker resources: ${orphans.join(", ")}`);
+    await releaseIdleCaches(environments);
     await runtime.pruneImages();
     storage = await runtime.storageReport();
+  }
+}
+/** Removes the shared caches of projects nobody used for `idleRetentionMs`. */
+async function releaseIdleCaches(environments: Environments) {
+  try {
+    const removed = await runtime.releaseIdleCaches(
+      idleCacheProjects(environments).keys(),
+      async (project) => {
+        const sessions = idleCacheProjects(await app("environments")).get(
+          project,
+        );
+        // Checked last, as work may start while the application answers.
+        return stopping ||
+          sessions?.some(busySession) ||
+          [...active.values()].some((x) => x.job.project.id === project)
+          ? undefined
+          : sessions;
+      },
+    );
+    if (removed.length)
+      console.log(`Removed idle projects' caches: ${removed.join(", ")}`);
+  } catch (error) {
+    console.error(`Idle projects' caches: ${redact(String(error))}`);
   }
 }
 /**

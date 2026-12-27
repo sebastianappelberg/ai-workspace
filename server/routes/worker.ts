@@ -498,6 +498,7 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
         project: {
           archived: !!p.archivedAt,
           allowContainerEngine: !!p.allowContainerEngine,
+          lastInteractionAt: p.lastInteractionAt,
         },
       };
     }),

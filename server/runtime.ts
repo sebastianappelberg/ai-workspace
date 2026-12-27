@@ -90,6 +90,11 @@ import {
   withMirror,
   workTree,
 } from "./runtime/git.ts";
+import {
+  cacheLock,
+  idleCacheProjects,
+  releaseIdleCaches,
+} from "./runtime/idle-caches.ts";
 import { prepareSession } from "./runtime/prepare.ts";
 import {
   awaitPreview,
@@ -159,6 +164,7 @@ import {
 } from "./runtime/types.ts";
 
 export {
+  idleCacheProjects,
   defaultEngineImage,
   dependencyChange,
   followLabel,
@@ -576,7 +582,9 @@ export class Runtime {
     return prepareData(this.host, id, definition, project);
   }
   async cacheArgs(projectId: string, declared: string[] = []) {
-    return cacheArgs(this.host, projectId, declared);
+    return this.lock(cacheLock(projectId), () =>
+      cacheArgs(this.host, projectId, declared),
+    );
   }
   publicUrl(id: string, port: number) {
     return publicUrl(id, port);
@@ -703,6 +711,12 @@ export class Runtime {
   }
   async releaseCaches(archivedProjects: Iterable<string>) {
     return releaseCaches(this.host, archivedProjects);
+  }
+  async releaseIdleCaches(
+    projects: Iterable<string>,
+    idleSessions: (project: string) => Promise<string[] | undefined>,
+  ) {
+    return releaseIdleCaches(this.host, projects, idleSessions);
   }
   private sessionStates() {
     return sessionStates(this.host);

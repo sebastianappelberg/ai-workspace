@@ -284,7 +284,12 @@ test("the worker sees archive state and engine permission, and its storage repor
   ).json();
   assert.deepEqual(
     listed.find((x: any) => x.session.id === session.id).project,
-    { archived: true, allowContainerEngine: true },
+    {
+      archived: true,
+      allowContainerEngine: true,
+      lastInteractionAt: store.require("projects", project.id)
+        .lastInteractionAt,
+    },
   );
   const storage = {
     checkedAt: "2026-10-11T12:00:00.000Z",

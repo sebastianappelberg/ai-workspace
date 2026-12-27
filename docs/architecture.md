@@ -238,7 +238,7 @@ Each session has its own checkout, external trusted Git directory (mounted read-
   - unprivileged, with a read-only root, dropped capabilities and resource limits;
   - `/tmp` is an executable 512 MB tmpfs, because toolchains build there.
 - **Credential-only containers:** subscription login and probes keep a noexec `/tmp`.
-- **Caches:** each project has npm, Playwright, Go and pip caches, plus the `caches` its definition declares.
+- **Caches:** each project has npm, Playwright, Go, pip and toolchain caches, plus the `caches` its definition declares. They go when the project is archived or idle for 30 days ([`server/runtime/idle-caches.ts`](../server/runtime/idle-caches.ts)). For an idle project, setup is made due and snapshots are dropped first; nothing is stopped or put to sleep, and the module's comment has the ownership rules and accepted limits. Creating and removing cache volumes share one lock per project, under which the worker asks the application again whether the project is idle.
 - **Container engine:** a project may declare a session-private one only after the owner allows it. It is a privileged `docker:dind` container in the runtime's network namespace; the host socket never enters any container.
 - **Project data:** saving a session's data copies its volumes into an immutable project volume set that new sessions start from.
 

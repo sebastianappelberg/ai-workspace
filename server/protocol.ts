@@ -1035,7 +1035,11 @@ export const appCalls = {
     {
       environment: Environment;
       session: Session;
-      project: { archived: boolean; allowContainerEngine: boolean };
+      project: {
+        archived: boolean;
+        allowContainerEngine: boolean;
+        lastInteractionAt: string;
+      };
     }[]
   >()("/environments", empty),
   preview: call<{ updated: boolean }>()(
