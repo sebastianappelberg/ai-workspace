@@ -578,9 +578,24 @@ export function DeliveryBar({
         <span>
           {delivery.status === "testing"
             ? "running pre-merge checks"
-            : delivery.status.replaceAll("_", " ")}
+            : view.landsAfter
+              ? `${delivery.unreviewed ? "ready" : "approved"}, waiting for “${view.landsAfter.title}” to land`
+              : delivery.status.replaceAll("_", " ")}
         </span>
       </div>
+      {view.landsAfter && delivery.status === "ready" && (
+        <button
+          type="button"
+          title="End this delivery without publishing"
+          onClick={() =>
+            void action(() =>
+              api(path + "/delivery/cancel", "POST", { requestId: uuid() }),
+            )
+          }
+        >
+          Cancel merge
+        </button>
+      )}
       {delivery.prUrl && (
         <a href={delivery.prUrl} target="_blank" rel="noreferrer">
           Draft PR <Icon icon={ArrowUpRight} />

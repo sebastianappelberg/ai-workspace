@@ -94,14 +94,20 @@ test("a detected PR merge archives once, preserves history, and can be restored"
     const archiveEvents = () =>
       store.events(0, 500).filter((e) => e.type === "session.archived");
     assert.equal(archiveEvents().length, 1);
-    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.throws(
+      () => domain.updateDelivery(t.delivery.id, { status: "merged" }),
+      /moved on/,
+    );
     assert.equal(
       store.require("sessions", t.session.id).archivedAt,
       archived.session.archivedAt,
     );
     domain.archive(t.session.id, "owner", false);
     // A repeated observation must not undo an owner's explicit restore.
-    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.throws(
+      () => domain.updateDelivery(t.delivery.id, { status: "merged" }),
+      /moved on/,
+    );
     assert.equal(store.require("sessions", t.session.id).archivedAt, undefined);
     assert.equal(archiveEvents().length, 1);
     domain.message(t.session.id, "owner", {
@@ -172,7 +178,10 @@ test("a merge leaves a session open while it has open sub-sessions", () => {
     assert.ok(store.require("deliveries", t.delivery.id).mergedAt);
     // Repeated reports change nothing, and leave the merge time alone.
     const mergedAt = store.require("deliveries", t.delivery.id).mergedAt;
-    domain.updateDelivery(t.delivery.id, { status: "merged" });
+    assert.throws(
+      () => domain.updateDelivery(t.delivery.id, { status: "merged" }),
+      /moved on/,
+    );
     assert.equal(store.require("deliveries", t.delivery.id).mergedAt, mergedAt);
   } finally {
     store.close();
@@ -668,7 +677,8 @@ test("a feedback repair the old rules queued beside an owner Retry still runs be
       review: { passed: true, findings: [], items: [] },
     });
   }
-  assert.deepEqual(kinds, ["review", "repair", "review"]);
+  // The Retry's review, which the repair replaced, doesn't run beside it.
+  assert.deepEqual(kinds, ["repair", "review"]);
   const ready = store.require("deliveries", t.delivery.id);
   assert.equal(ready.status, "ready");
   assert.equal(ready.lastFeedbackAt, feedback.at);

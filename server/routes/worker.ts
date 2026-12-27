@@ -236,7 +236,15 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
           "Execution does not integrate main",
           409,
         );
-        const value = store.put("deliveries", { ...d, ...b.integration });
+        const value = store.put("deliveries", {
+          ...d,
+          ...b.integration,
+          // Its turn was for the branch it lands on no longer.
+          ...(b.integration.baseBranch &&
+            d.baseBranch !== b.integration.baseBranch && {
+              landing: undefined,
+            }),
+        });
         event(s, "delivery.updated", value);
         if (b.integration.baseBranch)
           learnDefaultBranch(s, b.integration.baseBranch, true);

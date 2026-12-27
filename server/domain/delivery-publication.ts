@@ -3,7 +3,11 @@ import { redact } from "../../contract/redact.ts";
 import { appendFollowUps } from "../../shared/review.ts";
 import type { CiReport, Delivery, Session } from "../../shared/types.ts";
 import { pendingCi } from "../ci.ts";
-import { descriptionOnly, publicationRefusal } from "../delivery-machine.ts";
+import {
+  descriptionOnly,
+  publicationRefusal,
+  workerStatuses,
+} from "../delivery-machine.ts";
 import {
   grantLease,
   leaseHeld,
@@ -15,19 +19,15 @@ import type { Operations } from "../operations.ts";
 import type { DeliveryTarget } from "../protocol.ts";
 import { now, type Store } from "../store.ts";
 import type { Deliveries } from "./deliveries.ts";
-import {
-  lastMerge,
-  ownerControls,
-  publicDelivery,
-  summaryMerged,
-  turnOf,
-} from "./helpers.ts";
+import { lastMerge, publicDelivery, summaryMerged, turnOf } from "./helpers.ts";
+import type { Landing } from "./landing.ts";
 import type { Sessions } from "./sessions.ts";
 import type { DeliveryUpdateInput } from "./types.ts";
 
 export interface DeliveryPublicationDeps {
   sessions: Pick<Sessions, "openSubSessions" | "held">;
   deliveries: Pick<Deliveries, "authorized" | "reintegrateMain" | "queueTests">;
+  landing: Pick<Landing, "publishable" | "land">;
   operations: Pick<Operations, "open">;
 }
 
@@ -44,9 +44,7 @@ export function createDeliveryPublication(
   function deliveryTargets(ownerLogin?: string): DeliveryTarget[] {
     const targets = new Map<string, Delivery>();
     for (const d of [
-      ...store.all("deliveries", {
-        status: ["ready", "draft", "checks", "owner_review"],
-      }),
+      ...store.all("deliveries", { status: [...workerStatuses] }),
       ...store.all("deliveries", { flag: "descriptionUpdateRequested" }),
       ...store.all("deliveries", { flag: "ciWatching" }),
     ])
@@ -130,36 +128,15 @@ export function createDeliveryPublication(
     });
   }
 
-  /**
-   * Whether a reviewed delivery will be published without its owner: only a
-   * worker's writer, a running turn or an environment operation, which all
-   * end, may still delay it. Queued work stops a main merge until it has run.
-   */
-  function publishable(d: Delivery, s: Session) {
-    return (
-      d.status === "ready" &&
-      !!d.reviewedRevision &&
-      deps.deliveries.authorized(d, s) &&
-      !s.readOnly &&
-      !ownerControls(s) &&
-      (d.mode !== "merge_main" ||
-        (!!d.mainRevision &&
-          !store.list("executions", {
-            sessionId: s.id,
-            status: "queued",
-            limit: 1,
-          }).length))
-    );
-  }
-
   /** The worker takes the session's writer to publish a reviewed delivery. */
   function claimDelivery(id: string, ownerLogin?: string) {
+    let refused = "";
     const target = store.transaction(() => {
       host.recover();
       const d = store.require("deliveries", id),
         s = store.require("sessions", d.sessionId);
       ensure(
-        publishable(d, s) &&
+        deps.landing.publishable(d, s) &&
           !d.leaseToken &&
           !s.writer &&
           !s.activeExecutionId &&
@@ -167,14 +144,30 @@ export function createDeliveryPublication(
         "Delivery is not ready",
         409,
       );
-      if (deps.deliveries.queueTests(d, s)) return;
+      // Refused after the transaction, which keeps what this queued.
+      const next =
+        d.mode === "merge_main"
+          ? deps.landing.land(d.id)
+          : deps.deliveries.queueTests(d, s)
+            ? "queued"
+            : "publish";
+      if (next === "waiting") refused = "Another merge lands first";
+      else if (next === "queued")
+        refused =
+          store.require("deliveries", d.id).status === "integrating"
+            ? "Main moved; the merge integrates it before publication"
+            : "The pre-merge tests run before publication";
+      if (refused) return;
       const lease = grantLease();
-      const claimed = store.put("deliveries", { ...d, ...lease });
+      const claimed = store.put("deliveries", {
+        ...store.require("deliveries", d.id),
+        ...lease,
+      });
       store.put("sessions", { ...s, writer: "delivery" });
       store.event("delivery.publishing", { id: d.id }, s.projectId, s.id);
       return { ...deliveryTarget(claimed, ownerLogin), ...lease };
     });
-    ensure(target, "The pre-merge tests run before publication", 409);
+    ensure(target, refused, 409);
     return target;
   }
 
@@ -252,7 +245,10 @@ export function createDeliveryPublication(
               ...fields,
               ...releasedLease,
               ...(b.status === "merged" &&
-                d.status !== "merged" && { mergedAt: now() }),
+                d.status !== "merged" && {
+                  mergedAt: now(),
+                  landing: undefined,
+                }),
               // Follow GitHub Actions on the commit the merge pushed.
               ...(b.status === "merged" &&
                 d.status !== "merged" &&
@@ -317,7 +313,6 @@ export function createDeliveryPublication(
   return {
     deliveryTargets,
     recordCi,
-    publishable,
     claimDelivery,
     renewDelivery,
     recordSquash,

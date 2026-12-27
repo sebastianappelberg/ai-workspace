@@ -715,6 +715,17 @@ app.post("/api/test/main-ci", async (c) => {
     },
   );
 });
+// One attempt of the worker's delivery loop, which a waiting merge refuses.
+app.post("/api/test/land", async (c) => {
+  const { sessionId } = await c.req.json();
+  const [d] = store.list("deliveries", { sessionId, newest: true, limit: 1 });
+  try {
+    domain.claimDelivery(d.id);
+  } catch {
+    /* It waits, or queued its integration or tests first. */
+  }
+  return c.json({ ok: true });
+});
 app.post("/api/test/main-push", async (c) => {
   const { sessionId } = await c.req.json();
   const view = domain.view(sessionId, "local-owner");

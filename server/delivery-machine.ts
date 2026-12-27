@@ -70,6 +70,19 @@ export interface NextStep {
   content: string;
   intent: Message["intent"];
 }
+/**
+ * The status a delivery has while a step of it is queued or running. A queued
+ * step whose delivery has left that status never starts.
+ */
+export const stepStatus = {
+  integration: "integrating",
+  review: "reviewing",
+  repair: "repairing",
+  test: "testing",
+} as const satisfies Partial<Record<Execution["kind"], Delivery["status"]>>;
+/** Whether a delivery still waits for this step of it. */
+export const awaitsStep = (d: Delivery, kind: Execution["kind"]) =>
+  kind !== "turn" && d.status === stepStatus[kind];
 export interface Transition {
   delivery: Delivery;
   next?: NextStep;
@@ -141,7 +154,9 @@ const reviewIntegrated = review(
  * or skipped review), and so does the claim that publishes, so nothing is
  * pushed untested. A review kept on a newer main stands only with a pass of
  * the project's tests, its ordinary test command included; without tests that
- * can show it, the integrated code is reviewed.
+ * can show it, the integrated code is reviewed. A main merge without its
+ * branch's landing slot stays ready instead of testing: it waits its turn
+ * (`landingOrder`), because the main it would test may not be the one it lands on.
  */
 export function testFirst(
   d: Delivery,
@@ -166,10 +181,71 @@ export function testFirst(
   )
     return;
   if (!d.reviewCarried && !tests?.command.trim() && !tests?.preview) return;
+  if (d.mode === "merge_main" && !d.landing) return;
   return {
     delivery: { ...d, status: "testing", error: undefined },
     next: { kind: "test", content: testContent, intent: "review" },
   };
+}
+
+/** An unfinished main merge on one branch, and how its session stands. */
+export interface LandingCandidate {
+  delivery: Delivery;
+  /** It goes on without its owner or other work in its session. */
+  goesOn: boolean;
+  /** Its session is paused or archived: it lands only when no other merge can. */
+  setAside: boolean;
+}
+/** A merge that lost its turn to another before it integrated again. */
+export const overtaken = (d: Delivery) =>
+  d.landing === false && d.status === "integrating";
+/**
+ * Whose turn it is to land on a branch: the merge that took the slot, for as
+ * long as it goes on by itself, else the waiting one requested first.
+ * Everything that gives the slot up (a repair, a question, a stop, a pause)
+ * shows in the candidates, so no merge can keep it by standing still.
+ */
+export function landingOrder(
+  candidates: LandingCandidate[],
+): Delivery | undefined {
+  const able = candidates
+    .filter((c) => c.goesOn)
+    .sort(
+      (a, b) =>
+        Number(a.setAside) - Number(b.setAside) ||
+        a.delivery.createdAt.localeCompare(b.delivery.createdAt) ||
+        a.delivery.id.localeCompare(b.delivery.id),
+    );
+  const holds = ({ delivery: d, setAside }: LandingCandidate) =>
+    !!d.leaseToken ||
+    (!!d.landing &&
+      !setAside &&
+      ["integrating", "reviewing", "testing", "ready"].includes(d.status));
+  const waits = ({ delivery: d }: LandingCandidate) =>
+    d.status === "ready" || overtaken(d);
+  return (able.find(holds) ?? able.find(waits))?.delivery;
+}
+
+/**
+ * The latest delivery that landed on the branch since `d` read its main at
+ * `integratedAt`, unless that is the very main `d` integrated: `d` must
+ * integrate again before its tests, or they run on code that can't be pushed.
+ */
+export function landedSince(
+  d: Delivery,
+  integratedAt: string | undefined,
+  merged: Delivery[],
+): Delivery | undefined {
+  const last = merged
+    .filter((x) => x.mergedAt)
+    .sort((a, b) => a.mergedAt!.localeCompare(b.mergedAt!))
+    .at(-1);
+  if (
+    last &&
+    (!integratedAt || last.mergedAt! >= integratedAt) &&
+    last.revision !== d.mainRevision
+  )
+    return last;
 }
 
 /**
@@ -242,6 +318,14 @@ export const filesChangedAfterReview =
 export const testedOtherCode =
   "The files are no longer the ones that were reviewed, so the pre-merge tests don't cover them";
 
+/** Why a queued step did not run: its delivery no longer waited for it. */
+export const stepSuperseded =
+  "The delivery stopped or moved on before this step started";
+
+/** Why queued pre-merge tests did not run: another merge took the slot. */
+export const landingLost =
+  "Another merge is landing; the tests run when it is this one's turn";
+
 /** The step a retry starts with, and the delivery reset for it. */
 export interface Retry {
   delivery: Delivery;
@@ -267,6 +351,8 @@ export function retryDelivery(d: Delivery, branch: string): Retry {
           ? "repairing"
           : "reviewing",
     ...reviewEnded,
+    // A new request waits its turn again.
+    landing: undefined,
     error: undefined,
     findings,
     // Earlier follow-ups stay for the owner; other notes were the last review's.
@@ -347,6 +433,8 @@ export function automaticRetry(
     delivery: {
       ...retry.delivery,
       autoRetry: "running",
+      // Going on by itself, it keeps its turn to land.
+      landing: d.landing,
       repairs: d.repairs,
       // The request's own budget, not a new one.
       maxRepairs: d.maxRepairs,
@@ -383,6 +471,9 @@ export function afterStep(
   // The mark belongs to the findings the tests left; it goes with them.
   if (t.delivery.testsFailed && !t.delivery.findings.length)
     t.delivery = { ...t.delivery, testsFailed: undefined };
+  // Repairs and questions can take long: the next merge lands meanwhile.
+  if (["repairing", "awaiting_input"].includes(t.delivery.status))
+    t.delivery = { ...t.delivery, landing: undefined };
   return testFirst(t.delivery, tests) ?? t;
 }
 
@@ -763,10 +854,19 @@ export const descriptionOnly = (update: PublicationUpdate) =>
       k,
     ),
   );
+/** The statuses in which a worker is given a delivery to publish or observe. */
+export const workerStatuses = [
+  "ready",
+  "draft",
+  "checks",
+  "owner_review",
+] as const satisfies Delivery["status"][];
 /**
  * Why a worker's report about a delivery is refused, if it is: publishing
  * results need the publication lease and the reviewed revision; observing a
- * published PR and updating its description need neither.
+ * published PR and updating its description need neither. A report without the
+ * lease, such as one after a lost response, is stale once the delivery has
+ * left the statuses in which the worker is given it.
  */
 export function publicationRefusal(
   d: Delivery,
@@ -776,9 +876,15 @@ export function publicationRefusal(
   // A PR description update reports only its own outcome and never changes
   // the delivery's status or writer (its shape is checked by the caller).
   if (!update.status) return;
-  // While a worker publishes, nobody else may report on the delivery.
-  if (d.leaseToken && !holdsLease)
+  // While a worker publishes, nobody else may report on the delivery, and
+  // what a publication reports counts only while it is the current one.
+  if ((d.leaseToken || update.leaseToken) && !holdsLease)
     return "Delivery publication lease is no longer valid";
+  if (
+    !holdsLease &&
+    !(workerStatuses as readonly Delivery["status"][]).includes(d.status)
+  )
+    return "The delivery has moved on since this was observed";
   if (update.status === "integrating" && d.mode !== "merge_main")
     return "Only a main delivery can reintegrate";
   if (

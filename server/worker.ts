@@ -838,9 +838,12 @@ async function deliver(target: DeliveryTarget) {
       try {
         claimed = await app("deliveryClaim", {}, d.id);
       } catch (error) {
-        // The session is briefly busy or the delivery changed; reconsider it on the next pass.
-        if (error instanceof DomainError && error.status === 409) return;
-        throw error;
+        // The session is briefly busy, the merge waits its turn or the delivery
+        // changed; reconsider it on the next pass. A lost response says nothing
+        // about the delivery either: what the claim did stands.
+        if (!(error instanceof DomainError && error.status === 409))
+          console.error(`Delivery claim: ${redact(String(error))}`);
+        return;
       }
       const leaseToken = (lease = claimed.leaseToken);
       const renew = setInterval(

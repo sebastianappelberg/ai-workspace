@@ -9,6 +9,7 @@ import type {
 import { contextSummary } from "../../shared/usage.ts";
 import type { Store } from "../store.ts";
 import { publicDelivery, publicExecution } from "./helpers.ts";
+import type { Landing } from "./landing.ts";
 import type { Sessions } from "./sessions.ts";
 import type { WorkerStatus } from "./worker-status.ts";
 
@@ -16,9 +17,16 @@ export function createViews(
   store: Store,
   sessions: Pick<Sessions, "project" | "session" | "inWorkspace">,
   worker: Pick<WorkerStatus, "workerStatus">,
+  host: Pick<Landing, "landsAfter">,
 ) {
   function view(id: string, owner: string): SessionView {
     const s = sessions.session(id, owner);
+    const [delivery] = store.list("deliveries", {
+      sessionId: id,
+      newest: true,
+      limit: 1,
+    });
+    const landsAfter = host.landsAfter(delivery);
     return {
       session: s,
       environment: store.require("environments", id),
@@ -35,13 +43,8 @@ export function createViews(
         .list("executions", { sessionId: id, newest: true, limit: 500 })
         .reverse()
         .map((e) => publicExecution(e)),
-      delivery: publicDelivery(
-        store.list("deliveries", {
-          sessionId: id,
-          newest: true,
-          limit: 1,
-        })[0],
-      ),
+      delivery: publicDelivery(delivery),
+      ...(landsAfter && { landsAfter }),
       summary: store.latestArtifact(id, "summary"),
       ...(sessions.inWorkspace(s) && {
         actions: store.list("actions", { sessionId: id, limit: 500 }),

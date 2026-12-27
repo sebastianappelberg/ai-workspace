@@ -64,6 +64,7 @@ import type {
   DeliveryUpdateInput,
   MessageInput,
 } from "./domain/types.ts";
+import { createLanding, type Landing } from "./domain/landing.ts";
 import { createMetrics, type MetricsQuery } from "./domain/metrics.ts";
 import { createViews, type Views } from "./domain/views.ts";
 import {
@@ -124,6 +125,7 @@ export class Domain {
   private readonly workMetrics: ReturnType<typeof createMetrics>;
   private readonly conversation: Conversation;
   private readonly deliveries: Deliveries;
+  private readonly landing: Landing;
   private readonly deliveryPublication: DeliveryPublication;
   private readonly turns: Turns;
   private readonly scheduler: Scheduler;
@@ -150,7 +152,9 @@ export class Domain {
     this.reports = createReports(store, this.sessions, {
       enqueue: (s, m, kind) => this.enqueue(s, m, kind),
     });
-    this.views = createViews(store, this.sessions, this.worker);
+    this.views = createViews(store, this.sessions, this.worker, {
+      landsAfter: (d) => this.landing.landsAfter(d),
+    });
     this.workMetrics = createMetrics(store);
     this.conversation = createConversation(store, this.sessions);
     this.deliveries = createDeliveries(
@@ -167,11 +171,17 @@ export class Domain {
     );
     this.operations = createOperations(store, this);
     this.repositoryCreations = createRepositoryOperations(store);
+    this.landing = createLanding(store, {
+      deliveries: this.deliveries,
+      models: this.models,
+      operations: this.operations,
+    });
     this.deliveryPublication = createDeliveryPublication(
       store,
       {
         sessions: this.sessions,
         deliveries: this.deliveries,
+        landing: this.landing,
         operations: this.operations,
       },
       { recover: () => this.recover() },
@@ -186,6 +196,7 @@ export class Domain {
         sessions: this.sessions,
         reports: this.reports,
         deliveries: this.deliveries,
+        landing: this.landing,
       },
       { recover: () => this.recover() },
     );
@@ -195,6 +206,7 @@ export class Domain {
       reports: this.reports,
       conversation: this.conversation,
       deliveries: this.deliveries,
+      landing: this.landing,
       turns: this.turns,
       operations: this.operations,
       repositoryCreations: this.repositoryCreations,
@@ -291,7 +303,11 @@ export class Domain {
   }
   /** Whether a reviewed delivery will be published without its owner. */
   publishable(d: Delivery, s: Session) {
-    return this.deliveryPublication.publishable(d, s);
+    return this.landing.publishable(d, s);
+  }
+  /** The session whose merge lands before this approved one, if any. */
+  landsAfter(d: Delivery | undefined) {
+    return this.landing.landsAfter(d);
   }
   /** Stops a reviewed delivery whose publication isn't claimed yet. */
   stopReadyDelivery(id: string, error: string) {

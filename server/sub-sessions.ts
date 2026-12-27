@@ -18,7 +18,7 @@ import {
   type SessionDelivery,
 } from "./authority.ts";
 import { idSchema, modelSchema, subSessionLimits } from "../shared/types.ts";
-import type { Execution, Origin, Session } from "../shared/types.ts";
+import type { Delivery, Execution, Origin, Session } from "../shared/types.ts";
 
 const clip = (value: string, max: number) =>
   value.length > max
@@ -76,8 +76,33 @@ export const subSessionActions = Object.keys(schemas) as SubSessionAction[];
 type Acting = { s: Session; e: Execution; origin: Origin | undefined };
 
 export function createSubSessions(store: Store, domain: Domain) {
-  /** A sub-session as a parent sees it at a glance. */
-  function view(s: Session) {
+  /**
+   * A merge that waits its turn, so it doesn't look stuck to `reader`, which
+   * learns whom it waits for only if it may read that session.
+   */
+  function landing(d: Delivery, reader: Session) {
+    const first = domain.landsAfter(d);
+    if (!first) return;
+    const readable =
+      first.sessionId === reader.id ||
+      domain.isSubSessionOf(
+        store.require("sessions", first.sessionId),
+        reader.id,
+      );
+    return {
+      waitsToLand: readable
+        ? {
+            note: "It lands by itself after this session's merge.",
+            sessionId: first.sessionId,
+            untrustedTitle: clip(redact(first.title), 200),
+          }
+        : {
+            note: "It lands by itself after the merge of another session, which isn't one of your sub-sessions.",
+          },
+    };
+  }
+  /** A sub-session as the session above it, `reader`, sees it at a glance. */
+  function view(s: Session, reader: Session) {
     const [delivery] = store.list("deliveries", {
       sessionId: s.id,
       newest: true,
@@ -101,6 +126,7 @@ export function createSubSessions(store: Store, domain: Domain) {
           mode: delivery.mode,
           status: delivery.status,
           findings: delivery.findings.length,
+          ...landing(delivery, reader),
         },
       }),
       ...(summary && { summary: clip(redact(summary.content), 600) }),
@@ -148,7 +174,7 @@ export function createSubSessions(store: Store, domain: Domain) {
             .all("sessions", { projectId: a.s.projectId, archived: true })
             .filter((s) => domain.isSubSessionOf(s, a.s.id))
         : [];
-      return { sessions: [...open, ...archived].map(view) };
+      return { sessions: [...open, ...archived].map((s) => view(s, a.s)) };
     }),
     read: readAction("read", (a, b) => {
       const s = subSession(a, b.sessionId);
@@ -167,7 +193,7 @@ export function createSubSessions(store: Store, domain: Domain) {
       const text = reply ? redact(reply.content) : "";
       const offset = b.offset ?? 0;
       return {
-        ...view(s),
+        ...view(s, a.s),
         ...(summary && {
           summary: clip(redact(summary.content), 20_000),
           summaryRevision: summary.revision,
@@ -177,6 +203,7 @@ export function createSubSessions(store: Store, domain: Domain) {
             mode: delivery.mode,
             status: delivery.status,
             findings: delivery.findings.map((f) => clip(redact(f), 2000)),
+            ...landing(delivery, a.s),
             ...(delivery.error && {
               error: clip(redact(delivery.error), 2000),
             }),
@@ -375,7 +402,7 @@ export function createSubSessions(store: Store, domain: Domain) {
       const open = domain.inWorkspace(s) ? [] : domain.openSubSessions(s);
       return {
         ...(parent && { parent: { id: parent.id, title: parent.title } }),
-        ...(open.length && { subSessions: open.map(view) }),
+        ...(open.length && { subSessions: open.map((x) => view(x, s)) }),
       };
     },
     /** One `sessions` tool call from a running turn. */

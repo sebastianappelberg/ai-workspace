@@ -497,6 +497,65 @@ test("publication reports need the lease, the reviewed revision and, for main, t
       true,
     ],
     [
+      "a failure before the claim",
+      { ...ready, leaseToken: undefined },
+      { status: "blocked" },
+      false,
+      true,
+    ],
+    [
+      "a failure while another publication holds the lease",
+      ready,
+      { status: "blocked" },
+      false,
+      false,
+    ],
+    [
+      "a failure of a publication that already reported its PR",
+      delivery({ status: "draft", prUrl: "https://x/1" }),
+      { status: "blocked", leaseToken: "lease" },
+      false,
+      false,
+    ],
+    [
+      "a publication blocked while it still pushes",
+      { ...ready, status: "blocked" },
+      { status: "blocked", leaseToken: "lease" },
+      true,
+      true,
+    ],
+    ...(["draft", "checks", "owner_review"] as const).map(
+      (status): (typeof cases)[number] => [
+        `an observation of a PR in ${status}`,
+        delivery({ status, prUrl: "https://x/1" }),
+        { status: "merged" },
+        false,
+        true,
+      ],
+    ),
+    ...(
+      [
+        "integrating",
+        "reviewing",
+        "repairing",
+        "testing",
+        "awaiting_input",
+        "blocked",
+        "merged",
+        "closed",
+      ] as const
+    ).flatMap((status) =>
+      (["blocked", "closed"] as const).map(
+        (reported): (typeof cases)[number] => [
+          `a stale ${reported} report on a delivery that is ${status}`,
+          delivery({ status, prUrl: "https://x/1" }),
+          { status: reported },
+          false,
+          false,
+        ],
+      ),
+    ),
+    [
       "description outcome during publication",
       ready,
       { descriptionUpdateRequested: false },
@@ -780,7 +839,11 @@ test("failed pre-merge tests repair within the budget; a run without a result bl
     "Title",
     tests,
   );
-  assert.equal(unreviewed.next?.kind, "test");
+  // As a main merge, once it has the landing slot; until then it waits.
+  assert.equal(unreviewed.delivery.status, "ready");
+  assert.equal(unreviewed.next, undefined);
+  const landing = testFirst({ ...unreviewed.delivery, landing: true }, tests);
+  assert.equal(landing?.next?.kind, "test");
   assert.equal(unreviewed.delivery.reviewedRevision, m);
   // A spent budget stops for the owner, whose retry repairs the tests first.
   const spent = { ...testing, repairs: repairBudget };
@@ -804,6 +867,26 @@ test("failed pre-merge tests repair within the budget; a run without a result bl
   assert.equal(again.kind, "test");
   assert.equal(again.delivery.status, "testing");
   assert.equal(again.delivery.reviewedRevision, a);
+  // A merge that retries by itself keeps its turn to land; an owner's retry,
+  // a repair and a question give it up.
+  const landingMerge = delivery({
+    mode: "merge_main",
+    status: "integrating",
+    landing: true,
+  });
+  const crash = step({ kind: "integration", status: "failed" });
+  const crashed = afterStep(landingMerge, crash, "Title", tests).delivery;
+  assert.equal(automaticRetry(crashed, crash, "main")?.delivery.landing, true);
+  assert.equal(retryDelivery(crashed, "main").delivery.landing, undefined);
+  for (const fields of [
+    { kind: "integration", question: true },
+    { kind: "review", review: failingWith("bug"), revision: a },
+  ] as const)
+    assert.equal(
+      afterStep(landingMerge, step(fields as Partial<StepOutcome>), "T", tests)
+        .delivery.landing,
+      undefined,
+    );
   const twice = afterStep(again.delivery, broken, "Title", tests).delivery;
   assert.equal(automaticRetry(twice, broken, "main"), undefined);
   assert.equal(

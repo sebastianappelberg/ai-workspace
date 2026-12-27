@@ -15,6 +15,7 @@ import {
   afterReviewFixStep,
   afterStep,
   automaticRetry,
+  stepStatus,
 } from "../delivery-machine.ts";
 import { releasedLease, renewLease } from "../leases.ts";
 import { turnStateSchema, type TurnState } from "../protocol.ts";
@@ -37,6 +38,7 @@ import {
   systemMessage,
   turnOf,
 } from "./helpers.ts";
+import type { Landing } from "./landing.ts";
 import type { Models } from "./models.ts";
 import type { Reports } from "./reports.ts";
 import type { Sessions } from "./sessions.ts";
@@ -53,6 +55,7 @@ export interface TurnsDeps {
   environment: Pick<EnvironmentDomain, "markDefinition">;
   sessions: Pick<Sessions, "session" | "ensureContinuable" | "touch">;
   reports: Pick<Reports, "awaitedTurn">;
+  landing: Pick<Landing, "land" | "behind" | "catchUp">;
   deliveries: Pick<
     Deliveries,
     | "reconcileDeliveries"
@@ -182,14 +185,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
     if (d) {
       const value = store.put("deliveries", {
         ...d,
-        status:
-          e.kind === "integration"
-            ? "integrating"
-            : e.kind === "review"
-              ? "reviewing"
-              : e.kind === "test"
-                ? "testing"
-                : "repairing",
+        status: stepStatus[e.kind === "turn" ? "repair" : e.kind],
         error: undefined,
       });
       store.event("delivery.updated", value, d.projectId, d.sessionId);
@@ -485,14 +481,20 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       if (asked && !deps.deliveries.authorized(asked, s))
         // Whoever asked may no longer deliver: the cycle stops here.
         deps.deliveries.stopUnauthorized(asked, true);
-      else if (e.deliveryId) {
-        const t = afterStep(
-          store.require("deliveries", e.deliveryId),
+      else if (asked) {
+        const behind =
+          e.kind === "integration" &&
+          deps.landing.behind(asked, step.mainRevision);
+        const after = afterStep(
+          // Without its turn, it can't go on to tests.
+          behind ? { ...asked, landing: undefined } : asked,
           step,
           s.title,
           deps.deliveries.preMergeTests(s.id),
         );
-        if (t.question) store.put("sessions", { ...s, status: "question" });
+        const again = behind && deps.landing.catchUp(after.delivery);
+        const t = again ? { delivery: again } : after;
+        if (after.question) store.put("sessions", { ...s, status: "question" });
         if (t.next)
           enqueue(
             s,
@@ -521,6 +523,9 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         const delivery = retry?.delivery ?? t.delivery;
         store.put("deliveries", delivery);
         store.event("delivery.updated", delivery, s.projectId, s.id);
+        // With nobody ahead it goes on now, not at the worker's next pass.
+        if (delivery.status === "ready" && delivery.mode === "merge_main")
+          deps.landing.land(delivery.id);
       } else if (e.reviewAndFix) {
         const next = afterReviewFixStep(step);
         // Repairs continue only while whoever asked may still review and fix.

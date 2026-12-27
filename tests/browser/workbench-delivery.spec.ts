@@ -1348,3 +1348,96 @@ test("a merge keeps its review on a newer main once the tests pass", async ({
     (await view()).executions.filter((e: any) => e.kind === "review"),
   ).toHaveLength(1);
 });
+
+test("an approved merge waits for the one that is landing, then goes on by itself", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Landing queue" },
+    })
+  ).json();
+  const configured = await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      definition: { ...project.definition, testBeforeMerge: "npm run slow" },
+      sources: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          profile: "git_source",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  expect(configured.ok()).toBe(true);
+  const step = async (sessionId: string, data: object = {}) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId, ...data },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  const passing = { review: { passed: true, findings: [], items: [] } };
+  /** A session whose merge has an approving review. */
+  const approved = async (prompt: string) => {
+    const session = await (
+      await request.post("/api/sessions", {
+        headers,
+        data: {
+          projectId: project.id,
+          sourceId: "repo",
+          prompt,
+          requestId: prompt,
+        },
+      })
+    ).json();
+    await step(session.id);
+    const merge = await request.post(`/api/sessions/${session.id}/merge`, {
+      headers,
+      data: { requestId: `merge ${prompt}` },
+    });
+    expect(merge.ok()).toBe(true);
+    await step(session.id);
+    await step(session.id, passing);
+    return session;
+  };
+  const first = await approved("Land the importer");
+  const second = await approved("Land the exporter");
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: second.title, exact: true })
+    .first()
+    .click();
+  const bar = page.locator(".delivery-bar");
+  await expect(bar).toContainText(
+    "approved, waiting for “Land the importer” to land",
+  );
+  await expect(page.locator(".stopped-delivery")).toHaveCount(0);
+  // A repair gives the first one's turn away at the worker's next pass.
+  await step(first.id, {
+    tests: { status: "failed", failure: "Exit code: 1" },
+  });
+  await request.post("/api/test/land", {
+    headers,
+    data: { sessionId: second.id },
+  });
+  await expect(bar).toContainText("running pre-merge checks");
+  // Now the first one waits, and its owner can call it off.
+  await step(first.id);
+  await step(first.id, { ...passing, revision: "b".repeat(40) });
+  await page
+    .getByRole("button", { name: first.title, exact: true })
+    .first()
+    .click();
+  await expect(bar).toContainText(
+    "approved, waiting for “Land the exporter” to land",
+  );
+  await bar.getByRole("button", { name: "Cancel merge" }).click();
+  await expect(bar).toContainText("closed");
+});

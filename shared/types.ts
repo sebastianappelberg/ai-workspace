@@ -847,6 +847,15 @@ export interface Delivery extends Entity {
   reviewExecutionId?: string;
   /** The code and definition its pre-merge tests last passed for. */
   tested?: TestedCode;
+  /**
+   * This main merge took its branch's landing slot (server/domain/landing.ts).
+   * Stored because the status can't tell a merge integrating or in review
+   * again in its slot from one on its first round. It counts only while the
+   * merge goes on by itself (`landingOrder`), so a leftover mark holds nothing.
+   * False once another merge took the slot from it: it must take it again
+   * before it integrates.
+   */
+  landing?: boolean;
   /** `findings` holds its failed pre-merge tests, not a review's blockers. */
   testsFailed?: boolean;
   findings: string[];
@@ -1218,6 +1227,8 @@ export interface SessionView {
   checkpoints: Checkpoint[];
   executions: Omit<Execution, "leaseToken" | "turn">[];
   delivery?: Delivery;
+  /** The delivery waits its turn, after this session's merge. */
+  landsAfter?: { sessionId: string; title: string };
   /** Latest agent-maintained summary of the session's changes. */
   summary?: Artifact;
   /** Workspace sessions: the actions their agent took. */

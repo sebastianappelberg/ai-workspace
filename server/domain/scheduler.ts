@@ -1,6 +1,11 @@
 import type { Execution, Job, Session } from "../../shared/types.ts";
 import { effectiveOrigin, may } from "../authority.ts";
-import { filesChangedAfterReview } from "../delivery-machine.ts";
+import {
+  awaitsStep,
+  filesChangedAfterReview,
+  landingLost,
+  stepSuperseded,
+} from "../delivery-machine.ts";
 import { grantLease, leaseExpired, releasedLease } from "../leases.ts";
 import type { Operations } from "../operations.ts";
 import { turnStateSchema, type Work } from "../protocol.ts";
@@ -21,8 +26,10 @@ import {
   ownerControls,
   pendingDelivery,
   publicExecution,
+  startsTurns,
   turnOf,
 } from "./helpers.ts";
+import type { Landing } from "./landing.ts";
 import type { Models } from "./models.ts";
 import type { Reports } from "./reports.ts";
 import type { Turns } from "./turns.ts";
@@ -42,6 +49,7 @@ export interface SchedulerDeps {
     | "stopUnauthorized"
     | "invalidate"
   >;
+  landing: Pick<Landing, "mayIntegrate">;
   turns: Pick<Turns, "requeue">;
   operations: Pick<Operations, "open" | "claim" | "recover">;
   repositoryCreations: Pick<
@@ -77,26 +85,12 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
   }
 
   /**
-   * Whether the session's queued turns start without its owner; a worker's
-   * writer or an environment operation, which end, may still delay them.
-   */
-  function startsTurns(s: Session) {
-    return (
-      s.status !== "paused" &&
-      s.status !== "blocked" &&
-      !ownerControls(s) &&
-      !s.archivedAt &&
-      !store.require("projects", s.projectId).archivedAt
-    );
-  }
-
-  /**
    * Whether a queued turn will start in the session by itself. Its status
    * doesn't say: a message sent during a review waits in a "review" session.
    */
   function awaitingTurn(s: Session) {
     return (
-      startsTurns(s) &&
+      startsTurns(store, s) &&
       store.list("executions", {
         sessionId: s.id,
         status: "queued",
@@ -140,20 +134,37 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         s.activeExecutionId ||
         // A turn starts once the owner's environment operation has finished.
         deps.operations.open(s.id) ||
-        !startsTurns(s)
+        !startsTurns(store, s)
       )
         continue;
-      // Pre-merge tests queued behind a turn that changed the code since its
-      // review have nothing left to test: that turn stopped their delivery.
-      if (
+      // A step starts only while its delivery waits for it. Pre-merge tests
+      // queued behind a turn that changed the code since its review have
+      // nothing left to test: that turn stopped their delivery. Those of a
+      // main merge that lost its turn to land, such as one resumed after
+      // another took it, wait for the next one: the delivery is ready again.
+      const target = e.deliveryId
+        ? store.require("deliveries", e.deliveryId)
+        : undefined;
+      const superseded = !!target && !awaitsStep(target, e.kind);
+      const lostTurn =
+        !superseded &&
         e.kind === "test" &&
-        store.require("deliveries", e.deliveryId!).status !== "testing"
-      ) {
+        target?.mode === "merge_main" &&
+        !target.landing;
+      if (superseded || lostTurn) {
         store.put("executions", {
           ...e,
           status: "failed",
-          error: filesChangedAfterReview,
+          error: lostTurn
+            ? landingLost
+            : e.kind === "test"
+              ? filesChangedAfterReview
+              : stepSuperseded,
         });
+        if (target && lostTurn) {
+          const value = store.put("deliveries", { ...target, status: "ready" });
+          store.event("delivery.updated", value, s.projectId, s.id);
+        }
         store.put("messages", {
           ...store.require("messages", e.messageId),
           state: "complete",
@@ -189,6 +200,12 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         if (asked) deps.deliveries.stopUnauthorized(asked, true);
         continue;
       }
+      if (
+        e.kind === "integration" &&
+        e.deliveryId &&
+        !deps.landing.mayIntegrate(e.deliveryId)
+      )
+        continue;
       if (e.editable) deps.deliveries.invalidate(s);
       const { harness, model, effort } = deps.models.runModel(resolved);
       if (e.kind === "review" && !e.model.trim())

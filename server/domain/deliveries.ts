@@ -187,7 +187,10 @@ export function createDeliveries(
       }
   }
 
-  /** Ends a stopped delivery without publishing so a new one can be requested. */
+  /**
+   * Ends a stopped delivery, or an approved main merge that waits its turn to
+   * land, without publishing so a new one can be requested.
+   */
   function cancelDelivery(id: string, owner: string, requestId: string) {
     const s = deps.sessions.session(id, owner);
     return store.dedupe(`delivery-cancel:${id}`, requestId, () => {
@@ -195,7 +198,9 @@ export function createDeliveries(
       const d = openDelivery(store, id);
       ensure(d, "No pending delivery", 409);
       ensure(
-        (d.status === "blocked" || d.status === "awaiting_input") &&
+        (d.status === "blocked" ||
+          d.status === "awaiting_input" ||
+          (d.status === "ready" && d.mode === "merge_main" && !d.leaseToken)) &&
           s.writer !== "delivery" &&
           !stepPending(store, d),
         "Wait for the running delivery step to stop before cancelling",
@@ -215,6 +220,7 @@ export function createDeliveries(
         ...d,
         status: "closed",
         awaitingStep: undefined,
+        landing: undefined,
         error: "Cancelled by the owner; nothing was published",
       });
       const current = store.require("sessions", id);

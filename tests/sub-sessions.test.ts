@@ -221,6 +221,10 @@ test("an await ends on a delivery's outcome or an archive, and Stop cancels it",
     [child],
   );
   f.finish(next);
+  f.store.put("deliveries", {
+    ...f.store.require("deliveries", d.id),
+    status: "ready",
+  });
   f.domain.updateDelivery(d.id, { status: "merged" });
   const [merged] = f.queued(f.parent.id);
   assert.deepEqual(

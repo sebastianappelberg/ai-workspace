@@ -922,7 +922,10 @@ test("a merge pushes a link to the session, once, even when it archives the sess
   assert.equal(sent.length, 1);
   assert.equal(sent[0].message.body, "Merged");
   assert.equal(sent[0].message.url, `/?session=${session.id}`);
-  domain.updateDelivery(d.id, { status: "merged" });
+  assert.throws(
+    () => domain.updateDelivery(d.id, { status: "merged" }),
+    /moved on/,
+  );
   await settle();
   assert.equal(sent.length, 1, "a repeated report stays quiet");
 });

@@ -9,6 +9,7 @@ import {
   automaticRetry,
   repairBudget,
   retryDelivery,
+  testFirst,
   type PreMergeTests,
   type StepOutcome,
 } from "../server/delivery-machine.ts";
@@ -55,15 +56,20 @@ function apply(m: Model, r: Real, step: StepOutcome) {
   if (r.d.status === "ready") {
     assert.equal(r.d.reviewedRevision, r.d.revision);
     assert.equal(r.d.revision, rev(r.code));
+    // Only a main merge without the landing slot is ready before its tests.
+    const waits = r.d.mode === "merge_main" && !r.d.landing;
     // With pre-merge tests, only code they passed on is ready.
-    if (r.tests?.command) assert.equal(r.passed, rev(r.code));
+    if (r.tests?.command && !waits) assert.equal(r.passed, rev(r.code));
     // Reviewed as it is, or a carried review whose tests passed on it.
     if (!r.d.unreviewed && r.approved !== rev(r.code)) {
       assert.ok(r.d.reviewCarried && r.tests?.proveKeptReview);
       assert.equal(r.d.reviewCarried.revision, r.approved);
-      assert.equal(r.passed, rev(r.code));
+      if (!waits) assert.equal(r.passed, rev(r.code));
     }
   }
+  // A repair, a question and an owner's retry give the slot up.
+  if (["repairing", "awaiting_input"].includes(r.d.status))
+    assert.ok(!r.d.landing);
   // At most the budget of automatic repairs per owner request.
   assert.ok(m.repairs <= repairBudget, `${m.repairs} automatic repairs`);
   // No blocker is lost: a new round accounts once for each blocker of the
@@ -195,6 +201,20 @@ class OwnerRetry implements fc.Command<Model, Real> {
   toString = () => "ownerRetry";
 }
 
+/** A ready merge takes the landing slot, which queues its tests. */
+class TakesSlot implements fc.Command<Model, Real> {
+  check = (m: Readonly<Model>) => !m.next;
+  run(m: Model, r: Real) {
+    if (r.d.status !== "ready" || r.d.mode !== "merge_main") return;
+    r.d = { ...r.d, landing: true };
+    const t = testFirst(r.d, r.tests);
+    if (!t) return;
+    r.d = t.delivery;
+    m.next = t.next?.kind;
+  }
+  toString = () => "takesSlot";
+}
+
 /** Main moved before a ready merge was pushed: it integrates again. */
 class MainMoves implements fc.Command<Model, Real> {
   check = (m: Readonly<Model>) => !m.next;
@@ -229,7 +249,12 @@ test("deliveries authorize only reviewed code, bound automatic repairs and lose 
     )
     .map(([n, accounts, found]) => new Next(n === 0, accounts, found));
   const commands = fc.commands(
-    [next, fc.constant(new OwnerRetry()), fc.constant(new MainMoves())],
+    [
+      next,
+      fc.constant(new OwnerRetry()),
+      fc.constant(new TakesSlot()),
+      fc.constant(new MainMoves()),
+    ],
     {
       size: "max",
       maxCommands: 40,

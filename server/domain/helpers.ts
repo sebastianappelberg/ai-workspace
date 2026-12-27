@@ -202,6 +202,17 @@ export function inferIntent(
 export const ownerControls = (s: Pick<Session, "writer">) =>
   s.writer === "owner" || s.writer === "handoff";
 
+/**
+ * Whether the session's queued turns start without its owner; a worker's
+ * writer or an environment operation, which end, may still delay them.
+ */
+export const startsTurns = (store: Store, s: Session) =>
+  s.status !== "paused" &&
+  s.status !== "blocked" &&
+  !ownerControls(s) &&
+  !s.archivedAt &&
+  !store.require("projects", s.projectId).archivedAt;
+
 /** Delivery statuses whose remaining steps still need their authority. */
 export const openDeliveryStatuses = [
   "integrating",
