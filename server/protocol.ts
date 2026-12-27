@@ -390,6 +390,8 @@ const completionSchema = z.object({
   mainRevision: revision.optional(),
   conflictPaths: z.array(z.string().max(1000)).max(1000).optional(),
   reusedReviewId: idSchema.optional(),
+  /** That review judged the same change on an older main (`reusableMainReview`). */
+  reviewCarried: z.boolean().optional(),
   /** What a delivery's pre-merge tests found, when they gave a result. */
   tests: z
     .object({

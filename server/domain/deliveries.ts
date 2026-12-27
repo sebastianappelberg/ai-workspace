@@ -22,14 +22,16 @@ import {
   resolveUpdate,
   resolvesUpdateFirst,
   retryDelivery,
+  reviewEnded,
   testFirst,
   type PreMergeTests,
 } from "../delivery-machine.ts";
-import { definitionHash } from "../follow-machine.ts";
+import { definitionHash, flaggedDefinition } from "../follow-machine.ts";
 import { storedReview } from "../providers.ts";
 import { entity, now, type Store } from "../store.ts";
 import type { Artifacts } from "./artifacts.ts";
 import {
+  agentWorkedSince,
   lastFinished,
   lastStep,
   openDelivery,
@@ -391,21 +393,28 @@ export function createDeliveries(
     );
   }
 
-  /** The pre-merge tests the session's definition declares now, if any. */
-  function preMergeTests(sessionId: string): PreMergeTests | undefined {
-    const { definition, generation } = store.require("environments", sessionId);
-    return definition.testBeforeMerge?.trim()
-      ? {
-          command: definition.testBeforeMerge,
-          definition: `${definitionHash(definition)}:${generation}`,
-        }
-      : undefined;
+  /** The tests a delivery can run, as the session's definition declares them now. */
+  function preMergeTests(sessionId: string): PreMergeTests {
+    const { definition, generation, projectId } = store.require(
+      "environments",
+      sessionId,
+    );
+    const project = store.require("projects", projectId);
+    const { test, testBeforeMerge = "" } = definition;
+    return {
+      command: testBeforeMerge,
+      definition: `${definitionHash(definition)}:${generation}`,
+      proveKeptReview:
+        !!(test.trim() || testBeforeMerge.trim()) &&
+        !flaggedDefinition(project.tuned, definition, project.definition),
+    };
   }
 
   /**
    * Queues the pre-merge tests of a ready delivery that has no pass for its
    * code under the definition and data as they are now, such as ones the
-   * owner changed or reset since. Whether it did.
+   * owner changed or reset since, or the review a kept one needs once no
+   * tests can show it holds. Whether it did.
    */
   function queueTests(d: Delivery, s: Session) {
     const t = testFirst(d, preMergeTests(s.id));
@@ -437,8 +446,7 @@ export function createDeliveries(
       status: "integrating",
       mainRevision,
       // Main moving is not a new request: the repairs counted so far stay.
-      reviewedRevision: undefined,
-      reviewReused: false,
+      ...reviewEnded,
       error: undefined,
     });
     store.put("sessions", { ...s, writer: null, status: "idle" });
@@ -448,7 +456,7 @@ export function createDeliveries(
       systemMessage(
         store,
         s,
-        `GitHub ${branch} advanced. Integrate its latest changes, resolve conflicts, reuse the review only if code is unchanged, and continue the authorized ${branch} push.`,
+        `GitHub ${branch} advanced. Integrate its latest changes, resolve conflicts, keep the review only if the change is the same, and continue the authorized ${branch} push.`,
         "merge",
       ),
       "integration",
@@ -623,7 +631,7 @@ export function createDeliveries(
       if (d.reviewedRevision && !["merged", "closed"].includes(d.status)) {
         store.put("deliveries", {
           ...d,
-          reviewedRevision: undefined,
+          ...reviewEnded,
           status: "blocked",
           error: filesChangedAfterReview,
         });
@@ -670,7 +678,7 @@ export function createDeliveries(
         status: repair ? "repairing" : "blocked",
         repairs: repair ? 1 : d.repairs,
         checks: feedback.checks,
-        reviewedRevision: undefined,
+        ...reviewEnded,
         lastFeedbackAt: feedback.at ?? now(),
         error: repair ? undefined : "Automatic repair limit reached",
       });
@@ -698,8 +706,11 @@ export function createDeliveries(
   /**
    * The passing review the worker found reusable for integrated code, if it
    * really is one: this session's own, from a successful review step, that
-   * recorded a pass when it was saved. A delivery with rounds is never
-   * passed by a reused review: its next review must account for them.
+   * recorded a pass when it was saved. A delivery with rounds reuses only
+   * its last round, which accounted for the ones before; after any other its
+   * next review must. A review is `carried` onto a newer main only if no agent
+   * that could write has started since it ran (`agentWorkedSince`); the
+   * delivery then says what the review saw.
    * The follow-ups the review's own delivery accumulated over its rounds,
    * such as a closed draft PR's, come with it.
    */
@@ -707,8 +718,10 @@ export function createDeliveries(
     s: Session,
     artifactId?: string,
     delivery?: Delivery,
+    carried = false,
   ) {
-    if (delivery?.rounds?.length) return;
+    const last = delivery?.rounds?.at(-1);
+    if (last && last.artifactVersion !== artifactId) return;
     const artifact = artifactId && store.get("artifacts", artifactId);
     const source =
       artifact &&
@@ -720,11 +733,13 @@ export function createDeliveries(
       artifact.sessionId === s.id &&
       artifact.kind === "review" &&
       artifact.revision &&
+      (!carried || artifact.baseRevision) &&
       source &&
       source.sessionId === s.id &&
       source.kind === "review" &&
       source.status === "succeeded" &&
-      verdict
+      verdict &&
+      !(carried && agentWorkedSince(store, source))
     ) {
       const earlier =
         source.deliveryId && store.get("deliveries", source.deliveryId)?.notes;
@@ -733,6 +748,12 @@ export function createDeliveries(
         verdict: earlier
           ? { ...verdict, notes: withFollowUps(earlier, verdict.notes) }
           : verdict,
+        ...(carried && {
+          carried: {
+            revision: artifact.revision,
+            mainRevision: artifact.baseRevision!,
+          },
+        }),
       };
     }
   }

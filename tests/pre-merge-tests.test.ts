@@ -177,6 +177,314 @@ test("a reused review and a project without review still run the tests, and main
   assert.notEqual(f.delivery().status, "ready");
 });
 
+/** A merge whose review passed on one main, integrated again on a newer one that keeps it. */
+function carriedMerge(
+  t: Parameters<typeof closeAfterTest>[0],
+  definition: Partial<EnvironmentDefinition>,
+) {
+  const f = setup(t, definition);
+  const d = f.domain.requestMerge(f.id, owner, "merge");
+  f.step("integration");
+  f.step("review", passing);
+  if (definition.testBeforeMerge) f.step("test", passed);
+  const { leaseToken } = f.domain.claimDelivery(d.id);
+  f.domain.updateDelivery(d.id, {
+    leaseToken,
+    status: "integrating",
+    mainRevision: rev("d"),
+  });
+  const review = f.delivery().rounds!.at(-1)!.artifactVersion!;
+  /** An integration without an agent, whose worker finds the review carried. */
+  const move = (code: string, reusedReviewId = review) =>
+    f.step("integration", {
+      revision: rev(code),
+      mainRevision: rev("d"),
+      reusedReviewId,
+      reviewCarried: true,
+    });
+  /** Claims the next step, whose agent starts. */
+  const agent = (kind: Job["execution"]["kind"]) => {
+    const job = f.domain.claim()!;
+    assert.equal(job?.execution.kind, kind);
+    f.domain.saveTurn(job.execution.id, job.execution.leaseToken!, {
+      context: { messageIds: [], artifactIds: [] },
+    });
+    return job;
+  };
+  const end = (job: Job, result: object) =>
+    f.domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      ...result,
+    });
+  const retry = () =>
+    f.domain.retryDeliveryReview(f.id, owner, crypto.randomUUID());
+  return { ...f, d, review, move, agent, end, retry };
+}
+/** An agent resolved the conflicts, and its run failed after the merge was committed. */
+const resolvedThenFailed = {
+  status: "failed",
+  error: "Provider crashed",
+  revision: rev("b"),
+  conflictPaths: [],
+};
+
+test("a review carried onto a newer main publishes only once the project's tests pass, without another review", (t) => {
+  // The ordinary test command is enough, and needed.
+  for (const definition of [{ test: "unit" }, { testBeforeMerge: "slow" }]) {
+    const f = carriedMerge(t, definition);
+    f.move("e");
+    assert.equal(f.delivery().status, "testing");
+    assert.deepEqual(f.delivery().reviewCarried, {
+      revision: rev("a"),
+      mainRevision: rev("c"),
+    });
+    assert.throws(() => f.domain.claimDelivery(f.d.id), /not ready/);
+    const job = f.step("test", { ...passed, revision: rev("e") });
+    assert.ok(job.delivery!.reviewCarried);
+    assert.equal(f.delivery().status, "ready");
+    assert.equal(f.delivery().rounds!.length, 1);
+    const { leaseToken } = f.domain.claimDelivery(f.d.id);
+    // Main moves again: the same review is kept again.
+    f.domain.updateDelivery(f.d.id, {
+      leaseToken,
+      status: "integrating",
+      mainRevision: rev("d"),
+    });
+    f.move("f");
+    assert.equal(f.delivery().status, "testing");
+  }
+});
+
+test("a review is not carried past an agent that resolved conflicts, whichever execution integrates next", (t) => {
+  // The automatic retry.
+  const f = carriedMerge(t, { test: "unit" });
+  f.end(f.agent("integration"), resolvedThenFailed);
+  assert.equal(f.delivery().status, "integrating");
+  f.move("e");
+  assert.equal(f.delivery().status, "reviewing");
+  assert.equal(f.delivery().reviewReused, false);
+  assert.equal(f.delivery().reviewCarried, undefined);
+  // That review is a new one, which later clean integrations keep.
+  f.step("review", { ...passing, revision: rev("e") });
+  assert.equal(f.delivery().status, "ready");
+  f.domain.reintegrateMain(f.d.id, rev("d"));
+  f.move("f", f.delivery().rounds!.at(-1)!.artifactVersion);
+  assert.equal(f.delivery().status, "testing");
+
+  // The owner's retry, and a new merge after cancelling the first.
+  for (const again of ["retry", "new"]) {
+    const g = carriedMerge(t, { test: "unit" });
+    g.end(g.agent("integration"), resolvedThenFailed);
+    g.step("integration", { status: "failed", error: "GitHub is down" });
+    assert.equal(g.delivery().status, "blocked");
+    if (again === "retry") g.retry();
+    else {
+      g.domain.cancelDelivery(g.id, owner, "cancel");
+      assert.notEqual(g.domain.requestMerge(g.id, owner, "again").id, g.d.id);
+    }
+    g.move("e");
+    assert.equal(g.delivery().status, "reviewing", again);
+  }
+
+  // The integration that ends is no exception.
+  const same = carriedMerge(t, { test: "unit" });
+  same.end(same.agent("integration"), {
+    revision: rev("e"),
+    mainRevision: rev("d"),
+    reusedReviewId: same.review,
+    reviewCarried: true,
+  });
+  assert.equal(same.delivery().status, "reviewing");
+});
+
+test("a review is not carried past a Build turn since, however it ended; a Plan turn doesn't count", (t) => {
+  for (const [label, mode, result, kept] of [
+    ["failed", "build", { status: "failed", error: "Crashed" }, false],
+    ["paused", "build", { status: "paused", error: "Stopped" }, false],
+    ["changed nothing", "build", { revision: rev("a") }, false],
+    ["many runs ago", "build", { revision: rev("a") }, false],
+    ["read only", "plan", { revision: rev("a") }, true],
+  ] as const) {
+    const f = carriedMerge(t, { test: "unit" });
+    f.step("integration", { status: "failed", error: "GitHub is down" });
+    f.step("integration", { status: "failed", error: "GitHub is down" });
+    f.domain.message(f.id, owner, {
+      content: "Look at this",
+      attachments: [],
+      requestId: "turn",
+      mode,
+    });
+    const job = f.agent("turn");
+    f.end(job, result);
+    if (label === "many runs ago")
+      for (let n = 0; n < 501; n++)
+        f.store.put("executions", {
+          ...f.store.require("executions", job.execution.id),
+          id: `later-${n}`,
+          turn: {},
+        });
+    f.retry();
+    f.move("e");
+    assert.equal(f.delivery().status, kept ? "testing" : "reviewing", label);
+  }
+});
+
+test("an agent's start outlives its execution's lease, and counts in the order executions ran", (t) => {
+  // The mark survives the lease, the requeue and later saves.
+  const f = carriedMerge(t, { test: "unit" });
+  const lost = f.agent("integration");
+  f.expire(lost);
+  assert.equal(f.delivery().status, "blocked");
+  f.domain.resume(f.id, owner);
+  const again = f.domain.claim()!;
+  assert.equal(again.execution.id, lost.execution.id);
+  f.domain.saveTurn(again.execution.id, again.execution.leaseToken!, {
+    needsOwner: null,
+    fixRounds: 1,
+  });
+  f.end(again, {
+    revision: rev("e"),
+    mainRevision: rev("d"),
+    reusedReviewId: f.review,
+    reviewCarried: true,
+  });
+  assert.equal(f.delivery().status, "reviewing");
+
+  // An integration queued before the review, whose agent starts after it.
+  const g = setup(t, { test: "unit" });
+  g.domain.requestMerge(g.id, owner, "merge");
+  const first = g.domain.claim()!;
+  g.expire(first);
+  const review = g.store.put("executions", {
+    ...g.store.require("executions", first.execution.id),
+    id: "review",
+    kind: "review",
+    editable: false,
+    status: "succeeded",
+    deliveryId: undefined,
+    runOrder: first.execution.runOrder! + 1,
+  });
+  const artifact = g.store.put("artifacts", {
+    ...review,
+    id: "artifact",
+    artifactId: "artifact",
+    version: 1,
+    kind: "review",
+    name: "Independent review",
+    mime: "application/json",
+    content: JSON.stringify(passing.review),
+    executionId: review.id,
+    revision: rev("a"),
+    baseRevision: rev("c"),
+  } as never);
+  const resumed = g.store.require("executions", first.execution.id);
+  assert.ok(g.domain.requeue(resumed));
+  g.store.put("sessions", {
+    ...g.store.require("sessions", g.id),
+    status: "queued",
+  });
+  const late = g.domain.claim()!;
+  assert.equal(late.execution.id, first.execution.id);
+  g.domain.saveTurn(late.execution.id, late.execution.leaseToken!, {
+    context: { messageIds: [], artifactIds: [] },
+  });
+  g.domain.complete(late.execution.id, late.execution.leaseToken!, {
+    output: "",
+    ...resolvedThenFailed,
+  } as never);
+  g.step("integration", {
+    revision: rev("e"),
+    mainRevision: rev("d"),
+    reusedReviewId: artifact.id,
+    reviewCarried: true,
+  });
+  assert.equal(g.delivery().status, "reviewing");
+});
+
+test("a review from before executions were ordered is not carried", (t) => {
+  const f = carriedMerge(t, { test: "unit" });
+  const { executionId } = f.store.require("artifacts", f.review);
+  f.store.put("executions", {
+    ...f.store.require("executions", executionId!),
+    runOrder: undefined,
+  });
+  f.move("e");
+  assert.equal(f.delivery().status, "reviewing");
+});
+
+test("a carried review whose tests fail is repaired and reviewed as any change", (t) => {
+  const f = carriedMerge(t, { test: "unit" });
+  f.move("e");
+  f.step("test", {
+    revision: rev("e"),
+    tests: { status: "failed", failure },
+  });
+  // The review ended with the failure: no step after it calls it reused.
+  const ended = () => {
+    assert.equal(f.delivery().reviewReused, false);
+    assert.equal(f.delivery().reviewCarried, undefined);
+  };
+  ended();
+  f.step("repair", { status: "failed", error: "Crashed" });
+  ended();
+  f.step("integration", { revision: rev("e"), mainRevision: rev("d") });
+  f.step("repair", { revision: rev("b") });
+  ended();
+  f.step("review", { ...passing, revision: rev("b") });
+  assert.equal(f.delivery().status, "ready");
+  assert.equal(f.delivery().rounds!.length, 2);
+});
+
+test("a carried review no tests can prove is reviewed again", (t) => {
+  const none = carriedMerge(t, {});
+  none.move("e");
+  assert.equal(none.delivery().reviewReused, false);
+  assert.equal(none.delivery().reviewedRevision, undefined);
+  none.step("review", { ...passing, revision: rev("e") });
+  assert.equal(none.delivery().status, "ready");
+
+  // The project's definition is flagged as failing either command: before the
+  // integration, while the tests run, or after they passed.
+  for (const step of ["test", "testBeforeMerge"] as const)
+    for (const when of ["before", "during", "after"]) {
+      const f = carriedMerge(t, { test: "unit", testBeforeMerge: "slow" });
+      const flag = () =>
+        f.store.put("projects", {
+          ...f.store.require("projects", f.delivery().projectId),
+          tuned: {
+            validation: { status: "flagged", step },
+          } as Project["tuned"],
+        });
+      if (when === "before") flag();
+      f.move("e");
+      if (when !== "before") {
+        assert.equal(f.delivery().status, "testing");
+        if (when === "during") flag();
+        f.step("test", { ...passed, revision: rev("e") });
+      }
+      if (when === "after") {
+        assert.equal(f.delivery().status, "ready");
+        flag();
+        assert.throws(() => f.domain.claimDelivery(f.d.id));
+      }
+      assert.equal(f.delivery().status, "reviewing", `${step} ${when}`);
+      assert.equal(f.delivery().reviewCarried, undefined);
+    }
+
+  // The definition lost its tests after they passed.
+  const changed = carriedMerge(t, { test: "unit" });
+  changed.move("e");
+  changed.step("test", { ...passed, revision: rev("e") });
+  const environment = changed.store.require("environments", changed.id);
+  changed.store.put("environments", {
+    ...environment,
+    definition: { ...environment.definition, test: "" },
+  });
+  assert.throws(() => changed.domain.claimDelivery(changed.d.id));
+  assert.equal(changed.delivery().status, "reviewing");
+});
+
 test("a definition that changed after the tests passed is tested before the delivery is published", (t) => {
   const f = setup(t, {});
   const d = f.domain.requestDelivery(f.id, owner);
@@ -460,6 +768,38 @@ test("a pass is reused for the same code only, never between the two commands", 
 // for it to end by itself.
 const escaping = (pids: string) =>
   `env -i setsid sleep 60 >/dev/null 2>&1 & echo $! >>'${pids}'; wait`;
+test("the test command run before a merge must prove its pass, and otherwise ends the containers", async () => {
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "workbench-pre-merge-"));
+  const { r, runs, definition, revision, target } = await localRuntime(
+    dir.path,
+    "echo slow",
+  );
+  const strict = async (at = revision) => {
+    await r.prepareChecked(target);
+    return r.validate("one", { run: "test", beforeMerge: true, revision: at });
+  };
+  assert.equal((await strict()).status, "passed");
+  assert.equal(r.state("one")?.status, "ready");
+  // Its pass is the test command's own, as after a turn.
+  assert.equal((await r.validate("one")).cached, true);
+  assert.deepEqual(runs, ["true"]);
+  // A pass after a turn proves less: that run may have changed the files.
+  const edits = { ...definition, test: "echo change >>b" };
+  await r.configure("one", edits);
+  assert.equal((await r.validate("one")).status, "passed");
+  rmSync(resolve(r.repo("one"), "b"));
+  assert.equal((await r.validate("one")).cached, true);
+  const edited = await strict();
+  assert.equal(edited.status, "failed");
+  assert.match(edited.output, /left tracked or unignored files changed/);
+  rmSync(resolve(r.repo("one"), "b"));
+  await r.configure("one", { ...definition, test: "exit 3" });
+  assert.equal((await strict()).status, "failed");
+  assert.equal(r.state("one")?.status, "sleeping");
+  writeFileSync(resolve(r.repo("one"), "a.txt"), "edit");
+  assert.equal((await strict()).status, "superseded");
+});
+
 const linux = { skip: process.platform !== "linux" && "needs /proc" };
 
 test(
@@ -981,6 +1321,68 @@ test("the step keeps the output as evidence and blames the code only for a resul
   const stopped = await run({ status: "failed", code: 143 }, { stopped: true });
   assert.match(String(stopped.completion), /were stopped/);
   assert.equal(stopped.evidence.length, 0);
+});
+
+test("a carried review runs the test command and then the pre-merge tests, stopping at the first that fails", async () => {
+  const run = async (
+    ends: Record<string, string>,
+    reviewCarried: object | undefined = {},
+  ) => {
+    const ran: string[] = [];
+    const completion = await testBeforeMerge(
+      {
+        validate: async (_id, options) => {
+          assert.equal(options?.beforeMerge, true);
+          assert.equal(options?.revision, rev("a"));
+          ran.push(options!.run!);
+          return {
+            status: (ends[options!.run!] ?? "passed") as "passed",
+            code: 0,
+            output: "",
+            durationMs: 1000,
+          };
+        },
+        state: () =>
+          ({ definition: { test: "unit", testBeforeMerge: "slow" } }) as never,
+      },
+      {
+        session: { id: "one" },
+        delivery: { reviewedRevision: rev("a"), reviewCarried },
+      } as unknown as Job,
+      {
+        stopped: () => false,
+        progress: () => {},
+        evidence: async () => undefined,
+      },
+    ).catch((error: Error) => error);
+    return {
+      ran,
+      status:
+        completion instanceof Error
+          ? completion.message
+          : completion.tests?.status,
+    };
+  };
+  const both = ["test", "testBeforeMerge"];
+  assert.deepEqual(await run({}), { ran: both, status: "passed" });
+  assert.deepEqual(await run({ test: "failed" }), {
+    ran: ["test"],
+    status: "failed",
+  });
+  assert.deepEqual(await run({ testBeforeMerge: "failed" }), {
+    ran: both,
+    status: "failed",
+  });
+  assert.deepEqual(await run({ test: "skipped" }), {
+    ran: both,
+    status: "passed",
+  });
+  // Nothing ran, so nothing shows that the review still holds.
+  assert.match(
+    (await run({ test: "skipped", testBeforeMerge: "skipped" })).status!,
+    /declares no tests/,
+  );
+  assert.deepEqual((await run({}, null as never)).ran, ["testBeforeMerge"]);
 });
 
 test(

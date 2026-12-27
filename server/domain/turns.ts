@@ -470,6 +470,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
           s,
           result.reusedReviewId,
           delivery,
+          result.reviewCarried,
         ),
         ...(e.kind === "repair" &&
           store.require("environments", s.id).upstream?.status ===

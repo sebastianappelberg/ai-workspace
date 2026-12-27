@@ -11,6 +11,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { Store, entity } from "../server/store.ts";
 import { migrate } from "../server/migrations.ts";
+import { nextRun } from "../server/domain/helpers.ts";
 import { Domain } from "../server/domain.ts";
 import { startLeaseRecovery } from "../server/recovery.ts";
 import { createApp } from "../server/app.ts";
@@ -562,6 +563,7 @@ app.post("/api/test/review-step", async (c) => {
     question,
     conflictPaths,
     reusedReviewId,
+    reviewCarried,
     tests,
     revision,
     checkpoints,
@@ -577,6 +579,7 @@ app.post("/api/test/review-step", async (c) => {
   store.put("executions", {
     ...execution,
     status: "running",
+    runOrder: nextRun(store, sessionId),
     leaseToken: "fixture-review-lease",
     leaseExpiresAt: new Date(Date.now() + 90_000).toISOString(),
   });
@@ -609,6 +612,7 @@ app.post("/api/test/review-step", async (c) => {
     question,
     conflictPaths,
     reusedReviewId,
+    reviewCarried,
     tests,
     ...(execution.kind === "integration"
       ? { mainRevision: "c".repeat(40) }
@@ -639,6 +643,7 @@ app.post("/api/test/lease", async (c) => {
   const leased = store.put("executions", {
     ...execution,
     status: "running",
+    runOrder: nextRun(store, sessionId),
     leaseToken: "fixture-activity-lease",
     leaseExpiresAt: new Date(Date.now() + 90_000).toISOString(),
   });

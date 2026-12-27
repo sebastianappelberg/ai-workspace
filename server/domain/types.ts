@@ -113,6 +113,7 @@ export interface CompleteResult {
   mainRevision?: string;
   conflictPaths?: string[];
   reusedReviewId?: string;
+  reviewCarried?: boolean;
   tests?: Completion["tests"];
   usage?: TokenUsage;
   context?: ExecutionContext;

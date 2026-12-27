@@ -495,6 +495,11 @@ export interface Execution extends Entity {
   attempt: number;
   /** When it last ran; unlike `updatedAt`, re-saving the record leaves it. */
   ranAt?: string;
+  /**
+   * The order in which the session's executions ran, set at every claim: a
+   * resumed older one runs after what ran meanwhile. Times can tie.
+   */
+  runOrder?: number;
   leaseToken?: string;
   leaseExpiresAt?: string;
   interruptRequested?: boolean;
@@ -807,6 +812,12 @@ export interface Delivery extends Entity {
   rounds?: ReviewRound[];
   awaitingStep?: "integration" | "repair";
   reviewReused?: boolean;
+  /**
+   * The reused review judged this same change on an older main: the code and
+   * main it saw. The project's tests must pass on the integrated code before
+   * it is published.
+   */
+  reviewCarried?: { revision: string; mainRevision: string };
   /**
    * A main merge requested while its project merged without independent
    * review: integration goes straight to the push.

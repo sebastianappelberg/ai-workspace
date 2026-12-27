@@ -213,7 +213,13 @@ async function runValidation(
   host: RuntimeHost,
   id: string,
   timeoutMs: number,
-  { run = "test", definition: expected, revision, signal }: ValidationOptions,
+  {
+    run = "test",
+    beforeMerge = run === "testBeforeMerge",
+    definition: expected,
+    revision,
+    signal,
+  }: ValidationOptions,
 ): Promise<ValidationRun> {
   const state = host.state(id);
   ensure(state, "Prepare the environment before validating it");
@@ -230,7 +236,6 @@ async function runValidation(
         "The session's environment definition changed before its test command ran; nothing was validated.",
       durationMs: 0,
     };
-  const beforeMerge = run === "testBeforeMerge";
   const test = state.definition[run] ?? "";
   if (!test.trim())
     return { status: "skipped", code: 0, output: "", durationMs: 0 };
@@ -250,11 +255,14 @@ async function runValidation(
   const key = await host.validationKey(id, state.definition, run);
   const file = resolve(
     host.directory(id),
-    beforeMerge ? "validation-before-merge.json" : "validation.json",
+    run === "testBeforeMerge"
+      ? "validation-before-merge.json"
+      : "validation.json",
   );
   try {
     const last = JSON.parse(readFileSync(file, "utf8"));
-    if (key && last.key === key)
+    // A pass after a turn was not held to the pre-merge rules.
+    if (key && last.key === key && (!beforeMerge || last.beforeMerge))
       return {
         status: "passed",
         code: 0,
@@ -329,14 +337,16 @@ async function runValidation(
       resolve(
         host.directory(id),
         "logs",
-        beforeMerge ? "validation-before-merge.log" : "validation.log",
+        run === "testBeforeMerge"
+          ? "validation-before-merge.log"
+          : "validation.log",
       ),
       `$ ${test}\n${output}\nExit code: ${code}${status === "timed_out" ? ` (timed out after ${seconds}s)` : ""}\n`,
     );
     if (status === "passed" && key)
       writeFileSync(
         file,
-        JSON.stringify({ key, output: output.slice(-20_000) }),
+        JSON.stringify({ key, beforeMerge, output: output.slice(-20_000) }),
         { mode: 0o600 },
       );
     else rmSync(file, { force: true });

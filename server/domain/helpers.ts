@@ -255,6 +255,33 @@ export function lastFinished(store: Store, sessionId: string) {
     .find((e) => e.status !== "queued");
 }
 
+/** The next `runOrder` of a session's executions, which run one at a time. */
+export function nextRun(store: Store, sessionId: string) {
+  const { last } = store.db
+    .prepare(
+      "SELECT MAX(json_extract(data,'$.runOrder')) last FROM records WHERE kind='executions' AND json_extract(data,'$.sessionId')=?",
+    )
+    .get(sessionId)!;
+  return Number(last ?? 0) + 1;
+}
+
+/**
+ * Whether an agent that could write started in the session since `review`
+ * ran, however its run ended and whichever delivery it was for. The worker
+ * saves what a run's agent is given (`TurnState.context`) before starting it,
+ * and nothing clears that. A review from before runs were ordered can't tell;
+ * against a later one, an unordered run is an earlier one.
+ */
+export function agentWorkedSince(store: Store, review: Execution) {
+  const since = review.runOrder;
+  return (
+    since === undefined ||
+    store
+      .all("executions", { sessionId: review.sessionId })
+      .some((e) => e.editable && e.turn?.context && (e.runOrder ?? 0) > since)
+  );
+}
+
 /**
  * When a turn last ran. A record from before `ranAt` goes by its reply, which
  * only a run saves, since its own update time may be a later re-save.

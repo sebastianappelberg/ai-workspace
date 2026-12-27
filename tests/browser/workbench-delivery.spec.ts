@@ -1268,3 +1268,83 @@ test("a delivery shows its running pre-merge tests, resumes stopped ones and sho
   await expect(bar).toContainText("ready");
   await expect(bar).toContainText("Pre-merge tests passed.");
 });
+
+test("a merge keeps its review on a newer main once the tests pass", async ({
+  baseURL,
+  page,
+  request,
+}) => {
+  const headers = { origin: baseURL! };
+  const project = await (
+    await request.post("/api/projects", {
+      headers,
+      data: { name: "Kept review" },
+    })
+  ).json();
+  const configured = await request.patch(`/api/projects/${project.id}`, {
+    headers,
+    data: {
+      definition: { ...project.definition, test: "npm test" },
+      sources: [
+        {
+          id: "repo",
+          name: "fixture/app",
+          profile: "git_source",
+          remote: "https://github.com/fixture/app",
+        },
+      ],
+    },
+  });
+  expect(configured.ok()).toBe(true);
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        sourceId: "repo",
+        prompt: "Deliver on a newer main",
+        requestId: "kept-review",
+      },
+    })
+  ).json();
+  const step = async (data: object = {}) => {
+    const response = await request.post("/api/test/review-step", {
+      headers,
+      data: { sessionId: session.id, ...data },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  const view = async () =>
+    (await request.get(`/api/sessions/${session.id}`)).json();
+  await step();
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: session.title, exact: true })
+    .first()
+    .click();
+  await page.getByLabel("Review actions", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "Review and fix", exact: true })
+    .click();
+  // It judges an older main than the one the integration reports.
+  await step({
+    review: { passed: true, findings: [], items: [] },
+    baseRevision: "d".repeat(40),
+  });
+  const review = (await view()).artifacts
+    .filter((a: any) => a.kind === "review")
+    .at(-1);
+  await page.getByRole("button", { name: /^Merge to/ }).click();
+  const bar = page.locator(".delivery-bar");
+  await expect(bar).toContainText("integrating");
+  await step({ reusedReviewId: review.id, reviewCarried: true });
+  await expect(bar).toContainText("running pre-merge tests");
+  await expect(bar).toContainText(
+    "Independent review kept: the change is the same on the newer main.",
+  );
+  await step({ tests: { status: "passed" } });
+  await expect(bar).toContainText("ready");
+  expect(
+    (await view()).executions.filter((e: any) => e.kind === "review"),
+  ).toHaveLength(1);
+});

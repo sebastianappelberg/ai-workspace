@@ -70,6 +70,7 @@ import {
   checkpoint,
   checkpointLocked,
   count,
+  change,
   diff,
   git,
   gitResult,
@@ -962,6 +963,10 @@ export class Runtime {
   }
   async resolveMergeConflicts(id: string, paths: string[]) {
     return resolveMergeConflicts(this.host, id, paths);
+  }
+  /** What one commit changes against another, comparable across bases. */
+  async change(id: string, base: string, revision: string) {
+    return change(this.host, id, base, revision);
   }
   async diff(id: string, delivered?: { from: string; to: string }) {
     return diff(this.host, id, delivered);

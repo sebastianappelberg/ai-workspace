@@ -13,6 +13,7 @@ import type { EnvironmentDomain } from "./environment.ts";
 import {
   lastFinished,
   lastMerge,
+  nextRun,
   summaryMerged,
   latestCi,
   openDelivery,
@@ -201,6 +202,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         attempt: e.attempt + 1,
         ...grantLease(),
         ranAt: now(),
+        runOrder: nextRun(store, s.id),
         progress: "Preparing session",
       };
       store.put("executions", e);

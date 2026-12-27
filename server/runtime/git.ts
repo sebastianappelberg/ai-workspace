@@ -4,7 +4,9 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -680,6 +682,48 @@ export async function diff(
   return merged.code || !merged.stdout.trim()
     ? live
     : { ...live, content: merged.stdout.trimEnd(), merged: to };
+}
+
+/**
+ * What `revision` changes against `base`, byte for byte with three lines of
+ * context, without where each hunk stands. Two of them are equal when the
+ * same lines change in the same surroundings, whatever else the files hold.
+ * Git writes it to a file, because a command's captured output is bounded and
+ * decoded as text. Empty when nothing changed.
+ */
+export async function change(
+  host: RuntimeHost,
+  id: string,
+  base: string,
+  revision: string,
+) {
+  const dir = mkdtempSync(resolve(host.directory(id), "change-"));
+  try {
+    const file = resolve(dir, "diff");
+    await host.git(id, [
+      "diff-tree",
+      "-r",
+      "-p",
+      "-U3",
+      "--inter-hunk-context=0",
+      "--binary",
+      "--full-index",
+      "--no-renames",
+      "--no-color",
+      ...safeDiff,
+      `--output=${file}`,
+      base,
+      revision,
+    ]);
+    // Changed lines and context start with a space, + or -, so only headers
+    // match. Git's lines end at \n alone; with /m, ^ would also match after a
+    // carriage return inside one.
+    return readFileSync(file, "latin1")
+      .replace(/(^|\n)index [^\n]*/g, "$1index")
+      .replace(/(^|\n)@@ [^\n]*/g, "$1@@");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /**

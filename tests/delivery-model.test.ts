@@ -31,6 +31,8 @@ interface Real {
   /** The project's pre-merge tests, and the code they last passed on. */
   tests?: PreMergeTests;
   passed?: string;
+  /** The code a passing review last judged. */
+  approved?: string;
   ids: number;
   steps: number;
 }
@@ -54,7 +56,13 @@ function apply(m: Model, r: Real, step: StepOutcome) {
     assert.equal(r.d.reviewedRevision, r.d.revision);
     assert.equal(r.d.revision, rev(r.code));
     // With pre-merge tests, only code they passed on is ready.
-    if (r.tests) assert.equal(r.passed, rev(r.code));
+    if (r.tests?.command) assert.equal(r.passed, rev(r.code));
+    // Reviewed as it is, or a carried review whose tests passed on it.
+    if (!r.d.unreviewed && r.approved !== rev(r.code)) {
+      assert.ok(r.d.reviewCarried && r.tests?.proveKeptReview);
+      assert.equal(r.d.reviewCarried.revision, r.approved);
+      assert.equal(r.passed, rev(r.code));
+    }
   }
   // At most the budget of automatic repairs per owner request.
   assert.ok(m.repairs <= repairBudget, `${m.repairs} automatic repairs`);
@@ -108,6 +116,13 @@ class Next implements fc.Command<Model, Real> {
     if (kind !== "review") {
       r.code++;
       const mainRevision = "c".repeat(40);
+      // As the domain finds one: the last round, when it passed.
+      const last = r.d.rounds?.at(-1);
+      const carries =
+        kind === "integration" &&
+        last &&
+        !open(last).length &&
+        this.found !== 1;
       const revision = rev(r.code);
       return apply(m, r, {
         executionId,
@@ -115,6 +130,13 @@ class Next implements fc.Command<Model, Real> {
         status: "succeeded",
         revision,
         mainRevision,
+        ...(carries && {
+          reusableReview: {
+            executionId: last.reviewExecutionId,
+            verdict: { passed: true, findings: [], items: [] },
+            carried: { revision: last.revision, mainRevision },
+          },
+        }),
       });
     }
     // A reviewer accounts for each open blocker as chosen ("omit" leaves an
@@ -144,6 +166,7 @@ class Next implements fc.Command<Model, Real> {
       },
       r.d.rounds,
     );
+    if (!("incomplete" in v)) r.approved = v.passed ? rev(r.code) : undefined;
     // An account of every open blocker always settles.
     if (!this.accounts.slice(0, prior.length).includes("omit"))
       assert.ok(!("incomplete" in v), JSON.stringify(v));
@@ -172,6 +195,22 @@ class OwnerRetry implements fc.Command<Model, Real> {
   toString = () => "ownerRetry";
 }
 
+/** Main moved before a ready merge was pushed: it integrates again. */
+class MainMoves implements fc.Command<Model, Real> {
+  check = (m: Readonly<Model>) => !m.next;
+  run(m: Model, r: Real) {
+    if (r.d.status !== "ready" || r.d.mode !== "merge_main") return;
+    r.d = {
+      ...r.d,
+      status: "integrating",
+      reviewedRevision: undefined,
+      reviewReused: false,
+    };
+    m.next = "integration";
+  }
+  toString = () => "mainMoves";
+}
+
 test("deliveries authorize only reviewed code, bound automatic repairs and lose no blocker", () => {
   const account = fc.constantFrom<Account>(
     "fixed",
@@ -182,19 +221,32 @@ test("deliveries authorize only reviewed code, bound automatic repairs and lose 
     "omit",
   );
   const next = fc
-    .tuple(fc.nat(9), fc.array(account, { maxLength: 8 }), fc.nat(5))
+    .tuple(
+      fc.nat(9),
+      fc.array(account, { maxLength: 8 }),
+      // Often nothing, so that cycles also get as far as a push.
+      fc.oneof(fc.constant(0), fc.nat(5)),
+    )
     .map(([n, accounts, found]) => new Next(n === 0, accounts, found));
-  const commands = fc.commands([next, fc.constant(new OwnerRetry())], {
-    size: "max",
-    maxCommands: 40,
-  });
+  const commands = fc.commands(
+    [next, fc.constant(new OwnerRetry()), fc.constant(new MainMoves())],
+    {
+      size: "max",
+      maxCommands: 40,
+    },
+  );
   fc.assert(
     fc.property(
       fc.constantFrom("draft_pr", "merge_main" as const),
-      fc.boolean(),
+      fc.constantFrom<PreMergeTests | undefined>(
+        undefined,
+        { command: "slow", definition: "hash" },
+        { command: "slow", definition: "hash", proveKeptReview: true },
+        { command: "", definition: "hash", proveKeptReview: true },
+      ),
       fc.boolean(),
       commands,
-      (mode, tested, unreviewed, cmds) => {
+      (mode, tests, unreviewed, cmds) => {
         const d: Delivery = {
           id: "d",
           createdAt: "",
@@ -221,9 +273,7 @@ test("deliveries authorize only reviewed code, bound automatic repairs and lose 
               code: 1,
               ids: 0,
               steps: 0,
-              ...(tested && {
-                tests: { command: "slow", definition: "hash" },
-              }),
+              tests,
             },
           }),
           cmds,

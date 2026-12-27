@@ -10,6 +10,7 @@ On a fresh clone, follow [the setup guide](docs/setup.md) for local or hosted in
 
 - SQLite owns durable work state; workers keep only rebuildable state. Use forward-only `server/migrations.ts` for stored-data changes, preserving transactional steps, pre-migration backups and refusal of newer data.
 - Long work uses the fenced leases in `server/leases.ts`; persist progress between steps in `server/turn.ts`. Keep delivery transitions in `server/delivery-machine.ts` and default-branch following at safe claim points in `server/follow-machine.ts`.
+- A main merge publishes only reviewed code, or a reviewed change that merged cleanly and unchanged onto a newer main and passed the project's tests there ([keeping a review](docs/architecture.md#keeping-a-review)); the owner accepted this instead of a second review.
 - Define application/worker calls and agent tools in `server/protocol.ts`. Operations' external calls and platform credentials belong to `runner/`, through `contract/runner-protocol.ts`.
 - Each integration is one folder, `integrations/<id>/`, with a description and an adapter; the runner imports only `contract/` and the adapters' registry. Core code reads descriptions and asks for integrations by profile or capability, never by id (`tests/integrations.test.ts`).
 - Preserve module boundaries in `tests/boundaries.test.ts`; register new modules rather than bypassing checks. Shared contracts stay independent of application code. Access connections through `server/connections/index.ts` and their host through `ports.ts`.

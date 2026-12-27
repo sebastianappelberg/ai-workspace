@@ -71,6 +71,11 @@ export interface ValidationOptions {
   timeoutMs?: number;
   /** The definition the result must belong to, checked under the lock. */
   definition?: EnvironmentDefinition;
+  /**
+   * Runs `test` as strictly as pre-merge tests: a pass must be proven, and
+   * anything else ends the containers. `testBeforeMerge` always runs so.
+   */
+  beforeMerge?: boolean;
   /** The commit whose files the result must describe, checked likewise. */
   revision?: string;
   /** Pre-merge tests: ends them, and the environment goes to sleep. */

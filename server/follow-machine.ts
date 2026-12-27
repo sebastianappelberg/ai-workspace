@@ -22,6 +22,27 @@ import type {
 export const definitionHash = (d: EnvironmentDefinition) =>
   createHash("sha256").update(canonicalJson(d)).digest("hex");
 
+/** The session still has the project's definition, saved flagged as failing. */
+export function flaggedDefinition(
+  tuned: Project["tuned"],
+  definition: EnvironmentDefinition,
+  projectDefinition: EnvironmentDefinition,
+) {
+  return (
+    tuned?.validation?.status === "flagged" &&
+    canonicalJson(definition) === canonicalJson(projectDefinition)
+  );
+}
+
+/**
+ * The project's flagged definition is still the session's: its failing test
+ * is the known failure the flag records, not one this turn introduced. A flag
+ * for failing pre-merge tests says the test command passed.
+ */
+export const knownFailure: typeof flaggedDefinition = (tuned, ...definitions) =>
+  tuned?.validation?.step !== "testBeforeMerge" &&
+  flaggedDefinition(tuned, ...definitions);
+
 /** After this many failed updates to one main commit, wait for main to move. */
 export const maxFollowFailures = 3;
 

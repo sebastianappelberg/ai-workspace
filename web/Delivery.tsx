@@ -598,7 +598,11 @@ export function DeliveryBar({
         <small>This project merges without independent review.</small>
       )}
       {delivery.reviewReused && (
-        <small>Previous independent review reused; code is unchanged.</small>
+        <small>
+          {delivery.reviewCarried
+            ? "Independent review kept: the change is the same on the newer main."
+            : "Previous independent review reused; code is unchanged."}
+        </small>
       )}
       {delivery.tested &&
         delivery.tested.revision === delivery.reviewedRevision && (

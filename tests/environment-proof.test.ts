@@ -5,7 +5,6 @@ import {
   fixPrompt,
   flaggable,
   flagsUnsaved,
-  knownFailure,
   maxFailedProofs,
   maxFixRounds,
   pendingAttempt,
@@ -18,6 +17,7 @@ import {
   type Proof,
   type ProofRuntime,
 } from "../server/environment-proof.ts";
+import { flaggedDefinition, knownFailure } from "../server/follow-machine.ts";
 import type { ValidationRun } from "../server/runtime.ts";
 import { defaultDefinition, type Project } from "../shared/types.ts";
 
@@ -167,6 +167,7 @@ test("a definition's pre-merge tests are proven after its test command, and both
     validation: validationRecord(broken, "agent", undefined, "Needs a fix"),
   } as Project["tuned"];
   assert.equal(knownFailure(tuned, definition, definition), false);
+  assert.equal(flaggedDefinition(tuned, definition, definition), true);
 });
 
 test("a proof belongs to the definition it was asked about: a session configured differently meanwhile supersedes it", async () => {

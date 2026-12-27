@@ -132,6 +132,10 @@ export function createMetrics(store: Store) {
       ...(d.rounds?.length && {
         blockersByRound: d.rounds.map((r) => roundBlockers(r).length),
       }),
+      // The last integration kept a review instead of asking for another.
+      ...(d.reviewReused && {
+        reviewKept: d.reviewCarried ? "newer_main" : "same_code",
+      }),
       ...(d.ci && { ci: d.ci.status }),
     }));
   const row = (s: Session) => ({

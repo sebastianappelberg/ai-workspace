@@ -121,9 +121,17 @@ export async function syncMain(
 }
 
 /**
- * Reuse only the latest independent verdict, only for byte-identical code,
- * and only when it judged the change against this same main: one that
- * doesn't record its base is never reused.
+ * The latest independent review, when its pass still covers `revision` on
+ * `mainRevision`; one that doesn't record its base never does.
+ *
+ * - The same files against the same main: the review judged exactly this.
+ * - On a main that moved on since: the review is `carried` when the change is
+ *   the very one it judged, and the files are what Git alone makes of merging
+ *   the reviewed code with that main (the owner's own edits may differ and
+ *   still leave the same change). The application then decides whether it
+ *   counts (`reusableReview`). The combined code is new, so the delivery runs
+ *   the project's tests on it before publication (`testFirst`). The same
+ *   files on a newer main are no such change: they undo what main brought.
  */
 export async function reusableMainReview(
   runtime: Runtime,
@@ -131,17 +139,47 @@ export async function reusableMainReview(
   artifacts: Artifact[],
   revision: string,
   mainRevision?: string,
-) {
+): Promise<{ id: string; carried: boolean } | undefined> {
   const review = artifacts.filter((a) => a.kind === "review").at(-1);
   if (
     !review?.revision ||
     !review.executionId ||
     !mainRevision ||
-    review.baseRevision !== mainRevision ||
+    !review.baseRevision ||
     !storedReview(review.content)
   )
     return;
   try {
+    if (review.baseRevision !== mainRevision) {
+      // Fails when main was rewritten: the review judged another history.
+      await runtime.git(id, [
+        "merge-base",
+        "--is-ancestor",
+        review.baseRevision,
+        mainRevision,
+      ]);
+      // Fails when they conflict.
+      const merged = await runtime.git(id, [
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        review.revision,
+        mainRevision,
+      ]);
+      if (
+        merged !== (await runtime.git(id, ["rev-parse", `${revision}^{tree}`]))
+      )
+        return;
+      const reviewed = await runtime.change(
+        id,
+        review.baseRevision,
+        review.revision,
+      );
+      return reviewed &&
+        reviewed === (await runtime.change(id, mainRevision, revision))
+        ? { id: review.id, carried: true }
+        : undefined;
+    }
     const [reviewedTree, tree] = (
       await runtime.git(id, [
         "rev-parse",
@@ -149,7 +187,7 @@ export async function reusableMainReview(
         `${revision}^{tree}`,
       ])
     ).split("\n");
-    if (reviewedTree === tree) return review.id;
+    if (reviewedTree === tree) return { id: review.id, carried: false };
   } catch {
     /* Missing immutable review evidence requires a fresh review. */
   }

@@ -221,22 +221,6 @@ export function flagsUnsaved(project: Project, attempt: Attempt) {
     (!project.tuned || project.tuned.validation?.status === "flagged")
   );
 }
-/**
- * The project's flagged definition is still the session's: its failing test
- * is the known failure the flag records, not one this turn introduced. A flag
- * for failing pre-merge tests says the test command passed.
- */
-export function knownFailure(
-  tuned: Project["tuned"],
-  definition: EnvironmentDefinition,
-  projectDefinition: EnvironmentDefinition,
-) {
-  return (
-    tuned?.validation?.status === "flagged" &&
-    tuned.validation.step !== "testBeforeMerge" &&
-    canonicalJson(definition) === canonicalJson(projectDefinition)
-  );
-}
 /** A post-turn check that failed. */
 export interface CheckFailure {
   step: "environment" | "definition" | "preview" | "test";

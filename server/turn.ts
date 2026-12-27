@@ -45,7 +45,6 @@ import {
   failureLine,
   fixPrompt,
   flagsUnsaved,
-  knownFailure,
   maxFixRounds,
   pendingAttempt,
   validationRecord,
@@ -54,6 +53,7 @@ import {
 } from "./environment-proof.ts";
 import { openWork, testedOtherCode } from "./delivery-machine.ts";
 import { integrateMain, reusableMainReview } from "./main-delivery.ts";
+import { knownFailure } from "./follow-machine.ts";
 import {
   followLine,
   followMain,
@@ -345,6 +345,8 @@ async function prepareTurnContext(o: {
     freshStart: FreshReason | undefined,
     context: ExecutionContext | undefined;
   if (!o.hasSavedProvider) {
+    // Saved before any agent starts, and never cleared: the application reads
+    // from it that one worked here (`agentWorkedSince`).
     await turn.save({
       context: {
         messageIds: job.messages.map((m) => m.id),
@@ -733,7 +735,7 @@ async function runTurn(
         // Findings the last review left open are repaired before any review.
         const open =
           !job.delivery.unreviewed && !!job.delivery.findings?.length;
-        const reusedReviewId = open
+        const reused = open
           ? undefined
           : await reusableMainReview(
               runtime,
@@ -748,13 +750,18 @@ async function runTurn(
             ? `Integrated the latest ${integration.baseBranch}. Repairing ${openWork(job.delivery)}, then reviewing before pushing.`
             : job.delivery.unreviewed
               ? `Integrated the latest ${integration.baseBranch}. This project merges without independent review; proceeding to push.`
-              : reusedReviewId
-                ? `Integrated ${integration.baseBranch}. The code matches the passing independent review; reusing it and proceeding to push.`
-                : `Integrated the latest ${integration.baseBranch}. Proceeding to independent review before pushing.`,
+              : reused?.carried
+                ? `Integrated the latest ${integration.baseBranch}. The change is the one the independent review passed. The review stands if no agent has worked here since and the project's tests pass on the integrated code; otherwise it is reviewed again.`
+                : reused
+                  ? `Integrated ${integration.baseBranch}. The code matches the passing independent review; reusing it and proceeding to push.`
+                  : `Integrated the latest ${integration.baseBranch}. Proceeding to independent review before pushing.`,
           revision: checkpoint.revision,
           mainRevision: integration.mainRevision,
           conflictPaths: [],
-          reusedReviewId,
+          ...(reused && {
+            reusedReviewId: reused.id,
+            ...(reused.carried && { reviewCarried: true }),
+          }),
         });
         return;
       }
@@ -1426,7 +1433,7 @@ async function checkAndFix(
   }
   const validationFailed = failures.length > 0;
   const review = e.kind === "review" ? reviewVerdict(parsed.output) : undefined;
-  const reusedReviewId =
+  const reused =
     e.kind === "integration" && !question && !parsed.failed && !validationFailed
       ? await reusableMainReview(
           runtime,
@@ -1473,7 +1480,10 @@ async function checkAndFix(
       ...(e.kind === "integration"
         ? { mainRevision: job.delivery?.mainRevision, conflictPaths }
         : {}),
-      ...(reusedReviewId ? { reusedReviewId } : {}),
+      ...(reused && {
+        reusedReviewId: reused.id,
+        ...(reused.carried && { reviewCarried: true }),
+      }),
     },
   };
 }
@@ -1506,61 +1516,70 @@ export async function testBeforeMerge(
   });
   if (!revision) return superseded(testedOtherCode);
   s.progress("Running the pre-merge tests");
-  const run = await runtime
-    .validate(id, {
-      run: "testBeforeMerge",
-      revision,
-      signal: s.signal,
-    })
-    // Before anything else: a stop ends the command with a failure of its own.
-    .finally(() => ensure(!s.stopped(), "Pre-merge tests were stopped"));
-  if (run.status === "superseded") return superseded(run.output);
-  const passed: Completion = {
-    status: "succeeded",
-    output: "",
-    revision,
-    tests: { status: "passed" },
-  };
-  if (run.status === "skipped")
+  // A review kept on a newer main never saw the integrated code: the test
+  // command, which otherwise runs after turns, runs on it too.
+  const carried = !!job.delivery?.reviewCarried;
+  const results: string[] = [];
+  for (const command of carried
+    ? (["test", "testBeforeMerge"] as const)
+    : (["testBeforeMerge"] as const)) {
+    const run = await runtime
+      .validate(id, {
+        run: command,
+        beforeMerge: true,
+        revision,
+        signal: s.signal,
+      })
+      // Before anything else: a stop ends the command with a failure of its own.
+      .finally(() => ensure(!s.stopped(), "Pre-merge tests were stopped"));
+    if (run.status === "superseded") return superseded(run.output);
+    if (run.status === "skipped") continue;
+    const test = runtime.state(id)!.definition[command]!;
+    const ended = `Exit code: ${run.code}${run.cached ? " (reused passing result)" : ""}${run.status === "timed_out" ? " (timed out)" : ""}`;
+    await s.evidence({
+      systemArtifact: {
+        stream: artifactStream("test-before-merge:", test),
+        kind: "test",
+        name: artifactName(test, {
+          prefix: "Pre-merge tests: ",
+          fallback: "test command",
+        }),
+        mime: "text/plain",
+        content: `${ended}\n${run.output}`,
+        revision,
+      },
+    });
+    if (run.status === "passed") {
+      results.push(
+        run.cached
+          ? "The pre-merge tests already passed for this exact code; reusing that result."
+          : `The pre-merge tests passed in ${Math.max(1, Math.round(run.durationMs / 1000))} s.`,
+      );
+      continue;
+    }
+    ensure(
+      run.status === "failed" || run.status === "timed_out",
+      "The pre-merge tests were killed, usually because the session's container ran out of memory. Their output is in the test artifact.",
+    );
     return {
-      ...passed,
-      output:
-        "The environment definition no longer declares pre-merge tests. Proceeding to publish.",
-    };
-  const test = runtime.state(id)!.definition.testBeforeMerge!;
-  const ended = `Exit code: ${run.code}${run.cached ? " (reused passing result)" : ""}${run.status === "timed_out" ? " (timed out)" : ""}`;
-  await s.evidence({
-    systemArtifact: {
-      stream: artifactStream("test-before-merge:", test),
-      kind: "test",
-      name: artifactName(test, {
-        prefix: "Pre-merge tests: ",
-        fallback: "test command",
-      }),
-      mime: "text/plain",
-      content: `${ended}\n${run.output}`,
+      status: "succeeded",
+      output: `The pre-merge tests ${run.status === "timed_out" ? "timed out" : `failed with exit code ${run.code}`}, so nothing was published. Their output is in the test artifact.`,
       revision,
-    },
-  });
-  if (run.status === "passed")
-    return {
-      ...passed,
-      output: run.cached
-        ? "The pre-merge tests already passed for this exact code; reusing that result and proceeding to publish."
-        : `The pre-merge tests passed in ${Math.max(1, Math.round(run.durationMs / 1000))} s. Proceeding to publish.`,
+      tests: {
+        status: "failed",
+        failure: `Pre-merge tests ${run.status === "timed_out" ? "timed out" : "failed"}: ${artifactName(test, { fallback: "test command" })}\n${ended}\n${run.output.slice(-4000)}`,
+      },
     };
+  }
   ensure(
-    run.status === "failed" || run.status === "timed_out",
-    "The pre-merge tests were killed, usually because the session's container ran out of memory. Their output is in the test artifact.",
+    results.length || !carried,
+    "The environment definition declares no tests to run, so nothing shows that the kept review still holds",
   );
   return {
     status: "succeeded",
-    output: `The pre-merge tests ${run.status === "timed_out" ? "timed out" : `failed with exit code ${run.code}`}, so nothing was published. Their output is in the test artifact.`,
+    output: `${results.at(-1) ?? "The environment definition no longer declares pre-merge tests."} Proceeding to publish.`,
     revision,
-    tests: {
-      status: "failed",
-      failure: `Pre-merge tests ${run.status === "timed_out" ? "timed out" : "failed"}: ${artifactName(test, { fallback: "test command" })}\n${ended}\n${run.output.slice(-4000)}`,
-    },
+    tests: { status: "passed" },
   };
 }
 
