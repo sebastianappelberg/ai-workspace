@@ -182,11 +182,16 @@ export async function pathArgs(
 
 /**
  * Removes the dependency directories setup installed in a sleeping
- * session's checkout, so an archived session keeps only its source; setup
- * runs again when it wakes. Only whole directories Git ignores are removed,
- * and a session without a completed setup keeps everything.
+ * session's checkout, so an archived or long-idle session keeps only its
+ * source; setup runs again when it wakes. Only whole directories Git ignores
+ * are removed, and a session without a completed setup keeps everything.
+ * `permit` is asked under the session's lock right before removal.
  */
-export async function releaseDependencies(host: RuntimeHost, id: string) {
+export async function releaseDependencies(
+  host: RuntimeHost,
+  id: string,
+  permit?: () => Promise<boolean>,
+) {
   return host.lock(id, async () => {
     const done = resolve(host.directory(id), "setup.done");
     if (host.state(id)?.status !== "sleeping" || !existsSync(done)) return [];
@@ -200,8 +205,14 @@ export async function releaseDependencies(host: RuntimeHost, id: string) {
     ]);
     if (listed.code) return [];
     const repo = host.repo(id);
-    const removable = listed.stdout.split("\0").filter((path) => {
-      if (!path.endsWith("/")) return false;
+    const paths = listed.stdout.split("\0");
+    // A cut listing starts inside a path, whose rest could name another,
+    // tracked directory; the entries after it are whole.
+    if (listed.truncated) paths.shift();
+    const removable = paths.filter((path) => {
+      // A replacement character stands for bytes that were not decoded, so the
+      // path could name another, tracked directory.
+      if (!path.endsWith("/") || path.includes("\ufffd")) return false;
       const target = resolve(repo, path);
       const inside = relative(repo, target);
       return (
@@ -211,6 +222,7 @@ export async function releaseDependencies(host: RuntimeHost, id: string) {
         lstatSync(target, { throwIfNoEntry: false })?.isDirectory()
       );
     });
+    if (permit && !(await permit())) return [];
     // Setup is due again even if removal is interrupted.
     rmSync(done, { force: true });
     for (const path of removable)

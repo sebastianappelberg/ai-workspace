@@ -299,6 +299,15 @@ const modules: Record<string, Module> = {
     ],
     exposes: ["server/runtime.ts"],
   },
+  // Which long-idle sessions give back dependencies: a decision over records,
+  // whose work and removal the worker supplies.
+  idleDependencies: {
+    files: ["server/idle-dependencies.ts"],
+    imports: ["contract/redact.ts", "server/runtime.ts", "shared/types.ts"],
+    packages: [],
+    builtins: [],
+    exposes: "all",
+  },
   // Shared runtime types and pure helpers: strict leaf with no sibling or I/O imports.
   "runtime/types": {
     files: ["server/runtime/types.ts"],

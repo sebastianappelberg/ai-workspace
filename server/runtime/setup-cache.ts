@@ -14,7 +14,12 @@ import { basename, dirname, resolve } from "node:path";
 import { ensure } from "../../contract/errors.ts";
 import { redact } from "../../contract/redact.ts";
 import { idSchema, type EnvironmentDefinition } from "../../shared/types.ts";
-import { hash, setupCacheSnapshots, type RuntimeHost } from "./types.ts";
+import {
+  hash,
+  idleRetentionMs,
+  setupCacheSnapshots,
+  type RuntimeHost,
+} from "./types.ts";
 
 const setupCacheSnapshot = /^[a-f0-9]{64}$/;
 /** A snapshot being copied: `<key>-<uuid>`. */
@@ -22,17 +27,28 @@ const setupCacheCopy = /^[a-f0-9]{64}-[0-9a-f-]{36}$/;
 
 /**
  * Removes a project's least recently used completed snapshots beyond
- * `setupCacheSnapshots`, never `current`. Callers hold the project's lock.
+ * `setupCacheSnapshots` and those unused for `idleRetentionMs`, never
+ * `current`. Callers hold the project's lock.
  */
 async function pruneSetupSnapshots(directory: string, current?: string) {
   const completed = readdirSync(directory, { withFileTypes: true })
     .filter((e) => e.isDirectory() && setupCacheSnapshot.test(e.name))
     .map((e) => resolve(directory, e.name))
     .sort((a, b) => lstatSync(b).mtimeMs - lstatSync(a).mtimeMs);
+  const keep = current ? setupCacheSnapshots - 1 : setupCacheSnapshots;
   const obsolete = completed
     .filter((path) => path !== current)
-    .slice(current ? setupCacheSnapshots - 1 : setupCacheSnapshots);
-  for (const path of obsolete) await rm(path, { recursive: true, force: true });
+    .filter(
+      (path, i) =>
+        i >= keep || Date.now() - lstatSync(path).mtimeMs >= idleRetentionMs,
+    );
+  for (const path of obsolete) {
+    // Renamed to a copy first: an interrupted removal must not leave a
+    // partial snapshot to restore, and maintenance removes old copies.
+    const copy = `${path}-${randomUUID()}`;
+    renameSync(path, copy);
+    await rm(copy, { recursive: true, force: true });
+  }
   return obsolete;
 }
 
@@ -114,7 +130,8 @@ export async function restoreSetupCache(
         await rm(target, { recursive: true, force: true });
         renameSync(resolve(temporary, directory), target);
       }
-      // Pruning keeps the snapshots used most recently.
+      // Pruning keeps the snapshots used most recently. Saving needs no
+      // touch: writing the snapshot sets its time.
       const used = new Date();
       try {
         utimesSync(cache, used, used);
@@ -169,8 +186,9 @@ export async function saveSetupCache(
 
 /**
  * Keeps the setup cache bounded: removes archived projects' snapshots and
- * the copies an interrupted save left behind, and keeps each project's
- * most recently used snapshots. Restoring a project builds them again.
+ * the copies an interrupted save or removal left behind, and keeps each
+ * project's most recently used snapshots while they are in use. Setup builds
+ * them again.
  */
 export async function maintainSetupCaches(
   host: RuntimeHost,

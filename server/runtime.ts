@@ -136,6 +136,7 @@ import {
   dependencyChange,
   followLabel,
   hash,
+  idleRetentionMs,
   previewStartTimeout,
   projectTmpfs,
   projectVolume,
@@ -162,6 +163,7 @@ export {
   followLabel,
   gitSubcommand,
   hash,
+  idleRetentionMs,
   mainRef,
   nestedHead,
   projectTmpfs,
@@ -683,8 +685,8 @@ export class Runtime {
   async releaseEngine(id: string) {
     return releaseEngine(this.host, id);
   }
-  async releaseDependencies(id: string) {
-    return releaseDependencies(this.host, id);
+  async releaseDependencies(id: string, permit?: () => Promise<boolean>) {
+    return releaseDependencies(this.host, id, permit);
   }
   async releaseArchive(id: string) {
     return releaseArchive(this.host, id);

@@ -109,7 +109,14 @@ export function command(
     detached?: boolean;
     onSpawn?: (child: ChildProcess) => void;
   } = {},
-): Promise<{ code: number; stdout: string; stderr: string; timedOut?: true }> {
+): Promise<{
+  code: number;
+  stdout: string;
+  stderr: string;
+  timedOut?: true;
+  /** Only the end of stdout was kept, so its first entry may be partial. */
+  truncated?: true;
+}> {
   return new Promise((done, reject) => {
     const proc = spawn(command, args, {
       cwd: options.cwd,
@@ -119,6 +126,7 @@ export function command(
     });
     options.onSpawn?.(proc);
     let stdout = "";
+    let truncated = false;
     let stderr = "";
     let inputError: Error | undefined;
     // A child can exit before consuming its input (Docker does this on errors).
@@ -128,7 +136,11 @@ export function command(
       proc.kill("SIGKILL");
     });
     proc.stdout.on("data", (data) => {
-      stdout = (stdout + data).slice(-1_000_000);
+      stdout += data;
+      if (stdout.length > 1_000_000) {
+        stdout = stdout.slice(-1_000_000);
+        truncated = true;
+      }
     });
     proc.stderr.on("data", (data) => {
       stderr = (stderr + data).slice(-100_000);
@@ -146,6 +158,7 @@ export function command(
         stdout,
         stderr: stderr || inputError?.message || "",
         ...(timedOut && { timedOut: true as const }),
+        ...(truncated && { truncated: true as const }),
       });
     });
     proc.stdin.end(options.input);

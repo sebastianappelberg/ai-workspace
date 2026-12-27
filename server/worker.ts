@@ -72,6 +72,7 @@ import {
 } from "./protocol.ts";
 import { startTurn, type ActiveTurn, type TurnDeps } from "./turn.ts";
 import { executionFolders, releaseSessionFiles } from "./retention.ts";
+import { releaseIdleDependencies } from "./idle-dependencies.ts";
 import { runTool } from "./agent-tools.ts";
 import {
   operate,
@@ -196,6 +197,7 @@ const unrecorded = new Set<keyof AppCalls>([
   "environments",
   "deliveries",
   "retention",
+  "session",
   "quotas",
 ]);
 /** Running turns, by execution. */
@@ -346,9 +348,17 @@ type Environments = Awaited<ReturnType<typeof app<"environments">>>;
 // installed dependencies, containers, network and data, keeps the shared
 // engine templates and their ready copies current, periodically removes
 // orphaned resources, archived projects' caches and unused images and
-// refreshes the storage figures shown in diagnostics. Setup snapshots are
-// bounded per project and removed with archived projects.
+// refreshes the storage figures shown in diagnostics. Long-idle sessions give
+// back installed dependencies too. Setup snapshots are bounded per project and
+// removed when long unused or with archived projects.
 async function maintainStorage(environments: Environments) {
+  await releaseIdleDependencies({
+    environments,
+    busy: (s, e) => working(s, e) || busySession(s.id),
+    current: (id) => app("session", {}, id),
+    release: (id, permit) => runtime.releaseDependencies(id, permit),
+    stopping: () => stopping,
+  });
   for (const id of await runtime.releasableEngines())
     await runtime.releaseEngine(id);
   // Archived sessions keep their source, but not installed dependencies,

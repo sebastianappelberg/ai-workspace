@@ -23,6 +23,7 @@ import {
   Runtime,
   defaultEngineImage,
   hash,
+  idleRetentionMs,
   projectTmpfs,
   setupCacheSnapshots,
 } from "../server/runtime.ts";
@@ -2245,6 +2246,30 @@ test("setup snapshots reuse ignored dependencies only for the same project, imag
       undefined,
     );
     assert.deepEqual(installed, ["one"]);
+    // Saving and restoring both date the snapshot; an unused one goes, and
+    // the next preparation runs setup.
+    const snapshots = resolve(root, "setup-cache", "project-1");
+    const [saved] = readdirSync(snapshots);
+    const snapshot = resolve(snapshots, saved);
+    assert.ok(Date.now() - lstatSync(snapshot).mtimeMs < 60_000);
+    const old = new Date(Date.now() - idleRetentionMs - 60_000);
+    const again = async () => {
+      await r.sleep("two");
+      assert.deepEqual(await r.releaseDependencies("two"), ["node_modules/"]);
+      const target = fixtureSession("two", definition);
+      assert.equal((await r.prepareChecked(target)).error, undefined);
+      assert.ok(existsSync(resolve(r.repo("two"), "node_modules/installed")));
+    };
+    utimesSync(snapshot, old, old);
+    await again();
+    assert.deepEqual(installed, ["one"]);
+    assert.ok(Date.now() - lstatSync(snapshot).mtimeMs < 60_000);
+    utimesSync(snapshot, old, old);
+    assert.deepEqual(await r.maintainSetupCaches([]), [
+      `setup-cache/project-1/${saved}`,
+    ]);
+    await again();
+    assert.deepEqual(installed.splice(1), ["two"]);
     assert.equal(
       readFileSync(resolve(r.repo("two"), "node_modules", "installed"), "utf8"),
       "cached package",
@@ -2328,6 +2353,17 @@ test("setup cache maintenance keeps recent snapshots and drops leftovers and arc
       [key(2), key(3), copy(5), "unrelated"].sort(),
     );
     assert.deepEqual(await r.maintainSetupCaches([]), []);
+    // Unused for 30 days, even one of the two most recent goes.
+    const days = 24 * 60;
+    at(`live/${key(2)}`, 30 * days + 1);
+    at(`live/${key(3)}`, 30 * days - 1);
+    assert.deepEqual(await r.maintainSetupCaches([]), [
+      `setup-cache/live/${key(2)}`,
+    ]);
+    assert.deepEqual(
+      readdirSync(resolve(root, "setup-cache", "live")).sort(),
+      [key(3), copy(5), "unrelated"].sort(),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
