@@ -162,7 +162,6 @@ export const signalSchema = z.discriminatedUnion("kind", kinds);
 export type Signal = z.infer<typeof signalSchema>;
 export type SignalKind = Signal["kind"];
 export type SignalOf<K extends SignalKind> = Extract<Signal, { kind: K }>;
-export const signalKinds = kinds.map((k) => k.shape.kind.value) as SignalKind[];
 /** What the owner reads for each kind, in the automation editor and Runs view. */
 export const signalLabels: Record<SignalKind, string> = {
   "turn.finished": "A turn finished",

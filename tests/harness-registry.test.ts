@@ -7,7 +7,7 @@ import {
   harnessEnvArgs,
   harnesses,
 } from "../server/harness/index.ts";
-import { harnessArgs, harnessCommands } from "../server/execution.ts";
+import { harnessArgs } from "../server/execution.ts";
 
 test("every listed harness has one consistent adapter", () => {
   assert.deepEqual(
@@ -32,7 +32,6 @@ test("every listed harness has one consistent adapter", () => {
     assert.ok(adapter.login.hosts.length);
     // Harnesses start from absolute, read-only image paths.
     assert.ok(adapter.command[0].startsWith("/"));
-    assert.deepEqual(harnessCommands[adapter.id], adapter.command);
   }
 });
 

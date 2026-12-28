@@ -110,7 +110,6 @@ export const internalOutputs = {
  * `read` or `apply`, so a name is only unique within its integration.
  */
 export const jobOutputs = { ...profileOutputs, ...internalOutputs };
-export type InternalOperation = keyof typeof internalOutputs;
 export type JobOperation = keyof typeof jobOutputs;
 export type JobOutput<O extends JobOperation = JobOperation> = z.infer<
   (typeof jobOutputs)[O]

@@ -10,7 +10,8 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Runtime } from "../../server/runtime.ts";
-import { command, harnessCommands } from "../../server/execution.ts";
+import { command } from "../../server/execution.ts";
+import { harnesses } from "../../server/harness/index.ts";
 import { harnessIds } from "../../shared/harnesses.ts";
 import { builtinCaches } from "../../server/validation.ts";
 import { credentialHelper } from "../../server/git-credentials.ts";
@@ -419,7 +420,7 @@ test("executables planted in the toolchains cache replace neither the harness no
     const path = await r.pathArgs(image);
     for (const harness of harnessIds) {
       const version = await run(
-        [...harnessCommands[harness], "--version"],
+        [...harnesses[harness].command, "--version"],
         ...path,
       );
       assert.equal(version.code, 0, version.stderr);

@@ -4,14 +4,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { harnessArgs } from "../server/execution.ts";
-import { executionContextSchema } from "../shared/types.ts";
+import { executionContextSchema, type Provider } from "../shared/types.ts";
 import {
   activityEvents,
   claudeConversation,
   codexConversation,
   codexRolloutUsage,
+  parseJsonLine,
   parseProvider,
-  progressEvent,
+  progressFromEvent,
   ProviderStream,
   reviewOutputSchema,
   reviewVerdict,
@@ -37,6 +38,14 @@ import {
   conversationBreakdown,
   usageLine,
 } from "../shared/usage.ts";
+
+/** What one line of a harness's stream reports, parsed as a turn does. */
+const lineProgress = (harness: Provider, line: string) => {
+  const parsed = parseJsonLine(line);
+  return parsed.ok && parsed.event
+    ? progressFromEvent(harness, parsed.event)
+    : {};
+};
 
 const log = (...events: unknown[]) =>
   events.map((e) => JSON.stringify(e)).join("\n");
@@ -516,21 +525,21 @@ test("only the current run's log decides a resumed Codex thread's outcome", () =
 
 test("live provider events expose native identity before completion for crash recovery", () => {
   assert.deepEqual(
-    progressEvent(
+    lineProgress(
       "claude",
       log({ type: "system", session_id: "claude-native" }),
     ),
     { nativeId: "claude-native" },
   );
   assert.deepEqual(
-    progressEvent(
+    lineProgress(
       "codex",
       log({ type: "thread.started", thread_id: "codex-native" }),
     ),
     { nativeId: "codex-native" },
   );
   assert.deepEqual(
-    progressEvent(
+    lineProgress(
       "claude",
       log({
         type: "assistant",
@@ -541,7 +550,7 @@ test("live provider events expose native identity before completion for crash re
     { nativeId: "native", progress: "Using Bash" },
   );
   assert.deepEqual(
-    progressEvent(
+    lineProgress(
       "claude",
       log({
         type: "stream_event",
@@ -1235,12 +1244,12 @@ test("long commands get bounded names that completion accepts", () => {
   assert.match(claude.largest[0].name, /^Bash · cd \/repo && npm test.*…$/);
 });
 
-test("progressEvent, reviewVerdict, and entries narrow catch blocks to JSON parsing only", () => {
-  assert.deepEqual(progressEvent("claude", "not-json"), {});
-  assert.deepEqual(progressEvent("claude", "null"), {});
-  assert.deepEqual(progressEvent("claude", "[]"), {});
+test("progressFromEvent, reviewVerdict, and entries narrow catch blocks to JSON parsing only", () => {
+  assert.deepEqual(lineProgress("claude", "not-json"), {});
+  assert.deepEqual(lineProgress("claude", "null"), {});
+  assert.deepEqual(lineProgress("claude", "[]"), {});
   assert.deepEqual(
-    progressEvent(
+    lineProgress(
       "claude",
       JSON.stringify({
         session_id: "s-1",

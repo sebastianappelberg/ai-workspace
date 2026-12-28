@@ -14,9 +14,10 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import {
   activityReader,
+  parseJsonLine,
   parseProvider,
   preInferenceAuthFailure,
-  progressEvent,
+  progressFromEvent,
   reviewVerdict,
 } from "../server/providers.ts";
 import {
@@ -137,7 +138,11 @@ test("the streamed reply, progress and activity follow agy's steps", () => {
   const progress: string[] = [];
   const read = activityReader("antigravity");
   const activity = lines.flatMap((line) => {
-    const p = progressEvent("antigravity", line);
+    const parsed = parseJsonLine(line);
+    const p =
+      parsed.ok && parsed.event
+        ? progressFromEvent("antigravity", parsed.event)
+        : {};
     nativeId ??= p.nativeId;
     if (p.reply !== undefined)
       reply = reply ? reply + p.reply : p.reply.trimStart();

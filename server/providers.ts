@@ -270,14 +270,6 @@ export function progressFromEvent(
   const native = typeof nativeId === "string" && nativeId ? { nativeId } : {};
   return { ...native, ...stream.progress(e) };
 }
-export function progressEvent(
-  harness: Provider,
-  line: string,
-): { reply?: string; progress?: string; nativeId?: string } {
-  const parsed = parseJsonLine(line);
-  if (!parsed.ok || !parsed.event) return {};
-  return progressFromEvent(harness, parsed.event);
-}
 /**
  * Everything the harness reports while working, one entry per stream event.
  * Only per-token deltas are left out; the assembled message follows them.

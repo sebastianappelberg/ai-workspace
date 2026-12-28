@@ -79,7 +79,6 @@ const auth = z.discriminatedUnion("type", [
     }),
   }),
 ]);
-export type AuthDescription = z.infer<typeof auth>;
 const resourceType = z.object({
   type: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/),
   /** Its name, as the service calls it: "Pages project". */

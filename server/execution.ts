@@ -995,7 +995,6 @@ export function isolationArgs(
 // Agent and review containers mount the project-writable toolchains cache, and
 // repository code runs in them. The harness and its interpreter therefore
 // start from the image's read-only paths and are never looked up on PATH.
-export const harnessCommands = perHarness((id) => harnesses[id].command);
 export function harnessArgs(
   run: RunSpec & { harness: Provider },
   prompt: string,
