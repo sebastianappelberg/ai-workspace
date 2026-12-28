@@ -54,7 +54,7 @@ export interface TurnsDeps {
   artifacts: Pick<Artifacts, "systemArtifact">;
   environment: Pick<EnvironmentDomain, "markDefinition">;
   sessions: Pick<Sessions, "session" | "ensureContinuable" | "touch">;
-  reports: Pick<Reports, "awaitedTurn">;
+  reports: Pick<Reports, "awaitedTurn" | "wakeParent">;
   landing: Pick<Landing, "land" | "behind" | "catchUp">;
   deliveries: Pick<
     Deliveries,
@@ -88,6 +88,18 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       kind,
     );
     if (kind === "review") s = deps.models.persistResolvedReviewModel(s, model);
+    const editable =
+      !s.readOnly &&
+      !s.orchestrate &&
+      (kind === "repair" || kind === "integration" || m.intent === "edit");
+    const mode =
+      kind !== "turn"
+        ? undefined
+        : editable
+          ? "build"
+          : s.orchestrate && m.mode === "orchestrate"
+            ? "orchestrate"
+            : "plan";
     const execution = store.put("executions", {
       ...entity(),
       projectId: s.projectId,
@@ -96,9 +108,8 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       ...model,
       status: "queued",
       kind,
-      editable:
-        !s.readOnly &&
-        (kind === "repair" || kind === "integration" || m.intent === "edit"),
+      editable,
+      ...(mode && { mode }),
       deliveryId: delivery?.id,
       parentExecutionId: parent?.id,
       origin:
@@ -531,6 +542,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         // Repairs continue only while whoever asked may still review and fix.
         if (
           next &&
+          !s.orchestrate &&
           may(undefined, effectiveOrigin(store, e.origin), {
             deliver: "review_fix",
           }) === true
@@ -582,6 +594,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         s.writer = "handoff";
       }
       deps.sessions.touch(s);
+      deps.reports.wakeParent(s.id);
       store.event("session.pausing", { id, handoff }, s.projectId, id);
       return s;
     });

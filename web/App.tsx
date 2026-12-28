@@ -266,7 +266,7 @@ export default function App() {
         !project ||
         dialog ||
         composing ||
-        (merging && project.scope) ||
+        (merging && (project.scope || open.session.orchestrate)) ||
         (e.target instanceof HTMLElement && e.target.closest(".xterm"))
       )
         return;
@@ -482,7 +482,11 @@ export default function App() {
       }
       localStorage.setItem(
         `session:${sessionId}`,
-        JSON.stringify({ ...defaults, mode: b.mode }),
+        JSON.stringify({
+          ...defaults,
+          panel: b.mode === "orchestrate" ? "artifacts" : defaults.panel,
+          mode: b.mode,
+        }),
       );
       // Open the new session with its prompt showing, not a loading screen.
       setView(await load(sessionId));

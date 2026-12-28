@@ -371,6 +371,14 @@ test("afterTurn and afterDelivery: what follows a run's turn", () => {
     }),
     { kind: "finish", status: "succeeded" },
   );
+  // An orchestration run awaiting sub-sessions waits instead of finishing.
+  assert.deepEqual(
+    afterTurn(fresh, { outcome: "succeeded", status: "idle" }, "merge_main", {
+      coordinates: true,
+      awaiting: true,
+    }),
+    { kind: "wait" },
+  );
   // A provider limit's pause ends by itself.
   assert.deepEqual(
     afterTurn(fresh, { outcome: "paused", status: "paused" }, "read", {

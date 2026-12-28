@@ -437,8 +437,24 @@ test("manual modes persist from session creation, Shift+Tab keeps draft focus, a
     dialog.getByRole("button", { name: "Turn mode: Build" }),
   ).toBeVisible();
   await expect(prompt).toBeFocused();
-  // A mode the owner picks stays when the target changes.
+  // Second Shift+Tab on a project target cycles to Orchestrate; Workspace falls back to Build.
   await prompt.press("Shift+Tab");
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Orchestrate" }),
+  ).toBeVisible();
+  await target.selectOption({ label: "Workspace" });
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Build" }),
+  ).toBeVisible();
+  await target.selectOption({ label: "Garden" });
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Orchestrate" }),
+  ).toBeVisible();
+  // Third Shift+Tab cycles back to Plan, which stays when switching to Workspace.
+  await prompt.press("Shift+Tab");
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
   await target.selectOption({ label: "Workspace" });
   await expect(
     dialog.getByRole("button", { name: "Turn mode: Plan" }),
@@ -732,4 +748,79 @@ test("sub-sessions sit under their parent in the sidebar and link back to it", a
   await expect(
     page.getByRole("heading", { name: "Step one: parse the files" }),
   ).toBeVisible();
+});
+
+test("orchestrate sessions default to Artifacts, toggle only Orchestrate and Plan, and hide edit/runtime controls", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: "Garden" });
+  const prompt = dialog.getByLabel(LAUNCHER, { exact: true });
+  await prompt.fill("Orchestrate the garden redesign");
+  await prompt.press("Shift+Tab");
+  await prompt.press("Shift+Tab");
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Orchestrate" }),
+  ).toBeVisible();
+  await prompt.press("Enter");
+  await expect(
+    page.getByRole("heading", {
+      name: "Orchestrate the garden redesign",
+      exact: true,
+    }),
+  ).toBeVisible();
+  const id = await page.evaluate(() =>
+    localStorage.getItem("selected-session"),
+  );
+  const view = await (await request.get(`/api/sessions/${id}`)).json();
+  expect(view.session.orchestrate).toBe(true);
+  expect(view.executions[0].editable).toBe(false);
+  expect(view.executions[0].mode).toBe("orchestrate");
+
+  await expect(page.locator(".orchestrate-badge")).toHaveText("Orchestrate");
+  await expect(
+    page.getByRole("tab", { name: "Artifacts", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  for (const hidden of ["Preview", "Changes", "Terminal"])
+    await expect(
+      page.getByRole("tab", { name: hidden, exact: true }),
+    ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Merge/ })).toHaveCount(0);
+
+  // Mode toggle cycles strictly between Orchestrate and Plan.
+  await page.getByRole("button", { name: "Turn mode: Orchestrate" }).click();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Turn mode: Plan" }).click();
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Orchestrate" }),
+  ).toBeVisible();
+
+  // Files is read-only (no Take control or New file buttons).
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Take control", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "New file", exact: true }),
+  ).toHaveCount(0);
+
+  // Context hides runtime environment and project data.
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  const context = page.locator(".context-panel");
+  await expect(
+    context.getByText("Session environment", { exact: true }),
+  ).toHaveCount(0);
+  await expect(context.getByText("Project data", { exact: true })).toHaveCount(
+    0,
+  );
 });

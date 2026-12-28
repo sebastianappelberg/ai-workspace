@@ -176,6 +176,7 @@ export function inferIntent(
   text: string,
   mode?: Message["mode"],
 ): Message["intent"] {
+  if (mode === "orchestrate") return "discuss";
   const command = wholeCommand(text);
   if (mode === "plan")
     return command === "review" || command === "review_fix"

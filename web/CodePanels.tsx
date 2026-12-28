@@ -431,35 +431,43 @@ export function Files({
           onShowIgnored={(showIgnored) => update({ showIgnored })}
           onPick={(file) => update({ file })}
         />
-        <button
-          aria-label="New file"
-          onClick={() => {
-            const name = window.prompt("New file path");
-            if (name) {
-              setFiles([...files, name]);
-              setFile({ path: name, content: "", version: "missing" });
-              setContent("");
-              update({ file: name });
-            }
-          }}
-          disabled={s.writer !== "owner"}
-        >
-          <Icon icon={Plus} />
-        </button>
-        {s.writer === "owner" ? (
-          <button
-            disabled={reviewModelSaving}
-            onClick={() => void action(() => api(path + "/control", "DELETE"))}
-          >
-            Release
-          </button>
-        ) : (
-          <button
-            disabled={s.readOnly}
-            onClick={() => void action(() => api(path + "/control", "POST"))}
-          >
-            Take control
-          </button>
+        {!s.orchestrate && (
+          <>
+            <button
+              aria-label="New file"
+              onClick={() => {
+                const name = window.prompt("New file path");
+                if (name) {
+                  setFiles([...files, name]);
+                  setFile({ path: name, content: "", version: "missing" });
+                  setContent("");
+                  update({ file: name });
+                }
+              }}
+              disabled={s.writer !== "owner"}
+            >
+              <Icon icon={Plus} />
+            </button>
+            {s.writer === "owner" ? (
+              <button
+                disabled={reviewModelSaving}
+                onClick={() =>
+                  void action(() => api(path + "/control", "DELETE"))
+                }
+              >
+                Release
+              </button>
+            ) : (
+              <button
+                disabled={s.readOnly}
+                onClick={() =>
+                  void action(() => api(path + "/control", "POST"))
+                }
+              >
+                Take control
+              </button>
+            )}
+          </>
         )}
       </div>
       {fileError && <p className="error-text">{fileError}</p>}
@@ -476,32 +484,35 @@ export function Files({
           />
           <div className="panel-toolbar">
             <span>
-              {content !== file.content ? "Unsaved draft" : "Saved"} ·{" "}
-              {file.path}
+              {s.orchestrate
+                ? file.path
+                : `${content !== file.content ? "Unsaved draft" : "Saved"} · ${file.path}`}
             </span>
-            <button
-              disabled={s.writer !== "owner"}
-              onClick={() =>
-                void action(async () => {
-                  const v = await api<{
-                    path: string;
-                    content: string;
-                    version: string;
-                  }>(path + "/file", "PUT", {
-                    path: file.path,
-                    content,
-                    version: file.version,
-                  });
-                  setFile(v);
-                  // An edit typed during the save stays stored and unsaved.
-                  const key = `file:${s.id}:${file.path}`;
-                  if (localStorage.getItem(key) === content)
-                    localStorage.removeItem(key);
-                })
-              }
-            >
-              Save file
-            </button>
+            {!s.orchestrate && (
+              <button
+                disabled={s.writer !== "owner"}
+                onClick={() =>
+                  void action(async () => {
+                    const v = await api<{
+                      path: string;
+                      content: string;
+                      version: string;
+                    }>(path + "/file", "PUT", {
+                      path: file.path,
+                      content,
+                      version: file.version,
+                    });
+                    setFile(v);
+                    // An edit typed during the save stays stored and unsaved.
+                    const key = `file:${s.id}:${file.path}`;
+                    if (localStorage.getItem(key) === content)
+                      localStorage.removeItem(key);
+                  })
+                }
+              >
+                Save file
+              </button>
+            )}
             <button
               onClick={() =>
                 void action(async () => {
@@ -527,7 +538,11 @@ export function Files({
       ) : (
         <div className="empty">
           <h3>Source, when you need it.</h3>
-          <p>Find a file above to inspect it. Take control to edit.</p>
+          <p>
+            {s.orchestrate
+              ? "Find a file above to inspect it."
+              : "Find a file above to inspect it. Take control to edit."}
+          </p>
         </div>
       )}
     </div>

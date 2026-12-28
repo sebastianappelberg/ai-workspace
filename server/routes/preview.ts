@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { previewOpen } from "../../shared/types.ts";
+import { previewOpen, type Session } from "../../shared/types.ts";
 import { ensure } from "../domain.ts";
 import { now } from "../store.ts";
 import {
@@ -13,11 +13,18 @@ import { session, type App, type AppDeps } from "./context.ts";
 export function registerPreviewRoutes(app: App, deps: AppDeps) {
   const { store, config, doorOpen, actions, previews } = deps;
   const { env } = actions;
+  const ensurePreviewSession = (s: Session) =>
+    ensure(
+      !s.orchestrate,
+      "Orchestration sessions have no preview; use a sub-session",
+      409,
+    );
 
   // The owner has the preview in view: that counts as use, and starts it if it
   // stopped. One that failed starts again only when they ask with `retry`.
   app.post("/api/sessions/:id/preview/use", async (c) => {
     const s = session(deps, c);
+    ensurePreviewSession(s);
     const { retry } = z
       .object({ retry: z.boolean().optional() })
       .parse(await c.req.json());
@@ -26,6 +33,7 @@ export function registerPreviewRoutes(app: App, deps: AppDeps) {
   });
   app.post("/api/sessions/:id/preview", async (c) => {
     const s = session(deps, c);
+    ensurePreviewSession(s);
     ensure(config.previewOrigin, "Configure a separate preview origin");
     const port = z
       .number()
@@ -53,6 +61,7 @@ export function registerPreviewRoutes(app: App, deps: AppDeps) {
   // owner never handles a sign-in link.
   app.get("/api/sessions/:id/preview/open", (c) => {
     const s = session(deps, c);
+    ensurePreviewSession(s);
     const port = z.coerce.number().int().parse(c.req.query("port"));
     const e = env(s);
     const service = e.services.find((x) => x.port === port);
@@ -92,6 +101,7 @@ export function registerPreviewRoutes(app: App, deps: AppDeps) {
   // owner's identity.
   app.post("/api/sessions/:id/preview/share", async (c) => {
     const s = session(deps, c);
+    ensurePreviewSession(s);
     const port = z
       .number()
       .int()

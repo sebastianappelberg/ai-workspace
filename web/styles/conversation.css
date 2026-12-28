@@ -38,6 +38,14 @@
   color: var(--ink);
   text-decoration: underline;
 }
+.orchestrate-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 500;
+}
 .session-heading h1 {
   font-size: 15px;
   font-weight: 600;

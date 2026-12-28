@@ -8,11 +8,11 @@ import {
   type ReactNode,
 } from "react";
 import { ArrowRight, ArrowUp, Orbit, Plus, X } from "lucide-react";
-import type { Project, Session } from "../shared/types.ts";
+import type { Project, Session, TurnMode } from "../shared/types.ts";
 import { ModelFields, ModelSummary } from "./Models.tsx";
 import { Modal } from "./Primitives.tsx";
 import { useSnippetCompletion } from "./Snippets.tsx";
-import { ModeToggle, StatusDot } from "./Status.tsx";
+import { ModeToggle, StatusDot, nextMode } from "./Status.tsx";
 import {
   defaultMode,
   draftKey,
@@ -55,7 +55,13 @@ function useNewSessionDraft(state: State, projectId?: string) {
       draft.reviewModel || state.settings.review,
     );
   const target = known(pid);
-  const mode = chosenMode ?? defaultMode(!!target?.scope);
+  const modes: readonly TurnMode[] = target?.scope
+    ? ["plan", "build"]
+    : ["plan", "build", "orchestrate"];
+  const mode =
+    chosenMode && modes.includes(chosenMode)
+      ? chosenMode
+      : defaultMode(!!target?.scope);
   const repositories = target?.sources || [];
   // A project with several repositories starts where the owner last started
   // (saved as last-repository before sources were named so).
@@ -101,6 +107,7 @@ function useNewSessionDraft(state: State, projectId?: string) {
     setText,
     chosenMode,
     mode,
+    modes,
     setMode,
     model,
     setModel,
@@ -143,6 +150,7 @@ export function Launcher({
     setText,
     chosenMode,
     mode,
+    modes,
     setMode,
     model,
     setModel,
@@ -218,11 +226,15 @@ export function Launcher({
     if (busy || !query) return;
     setBusy(true);
     try {
+      const projectMode =
+        chosenMode && (!project.scope || chosenMode !== "orchestrate")
+          ? chosenMode
+          : defaultMode(!!project.scope);
       await start({
         projectId: project.id,
         workspace: !!project.scope,
         prompt: query,
-        mode: chosenMode ?? defaultMode(!!project.scope),
+        mode: projectMode,
         model,
         reviewModel: project.scope ? undefined : reviewModel,
         sourceId: project.id === pid ? sourceId : undefined,
@@ -270,7 +282,7 @@ export function Launcher({
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Tab" && e.shiftKey) {
             e.preventDefault();
-            setMode(mode === "plan" ? "build" : "plan");
+            setMode(nextMode(mode, modes));
           } else if (
             (e.key === "ArrowDown" || e.key === "ArrowUp") &&
             rows.length &&
@@ -319,7 +331,7 @@ export function Launcher({
             ))}
           </Select>
         )}
-        <ModeToggle mode={mode} onChange={setMode} />
+        <ModeToggle mode={mode} modes={modes} onChange={setMode} />
         <ModelSummary
           model={model}
           catalogs={state.harnesses}
@@ -416,7 +428,11 @@ export function Launcher({
                     {p.scope
                       ? "Workspace sees every project and the session you’re viewing."
                       : [
-                          mode === "plan" ? "Plan" : "Build",
+                          mode === "plan"
+                            ? "Plan"
+                            : mode === "orchestrate"
+                              ? "Orchestrate"
+                              : "Build",
                           repositories.find((r) => r.id === sourceId)?.name,
                         ]
                           .filter(Boolean)
@@ -479,6 +495,7 @@ export function NewSession({
     text,
     setText,
     mode,
+    modes,
     setMode,
     model,
     setModel,
@@ -624,7 +641,7 @@ export function NewSession({
                   if (complete.keyDown(ev)) return;
                   messageKey(
                     ev,
-                    () => setMode(mode === "plan" ? "build" : "plan"),
+                    () => setMode(nextMode(mode, modes)),
                     (draft, caret) => {
                       nextCaret.current = caret;
                       setText(draft);
@@ -636,7 +653,7 @@ export function NewSession({
             </div>
             <div className="composer-footer">
               <div>
-                <ModeToggle mode={mode} onChange={setMode} />
+                <ModeToggle mode={mode} modes={modes} onChange={setMode} />
                 <ModelSummary
                   model={model}
                   catalogs={state.harnesses}

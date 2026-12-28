@@ -1,3 +1,4 @@
+import { turnNotification } from "../../shared/notifications.ts";
 import type { Execution, Job, Session } from "../../shared/types.ts";
 import { effectiveOrigin, may } from "../authority.ts";
 import {
@@ -10,6 +11,7 @@ import { grantLease, leaseExpired, releasedLease } from "../leases.ts";
 import type { Operations } from "../operations.ts";
 import { turnStateSchema, type Work } from "../protocol.ts";
 import type { createRepositoryOperations } from "../repository-operations.ts";
+import { causeOf, signals } from "../signals.ts";
 import { fill as withSnippets } from "../snippets.ts";
 import { now, type Store } from "../store.ts";
 import type { Conversation } from "./conversation.ts";
@@ -40,7 +42,7 @@ export interface SchedulerDeps {
     "resolveModel" | "runModel" | "reviewModel" | "persistResolvedReviewModel"
   >;
   environment: Pick<EnvironmentDomain, "followFor">;
-  reports: Pick<Reports, "awaitedTurn">;
+  reports: Pick<Reports, "awaitedTurn" | "wakeParent">;
   conversation: Pick<Conversation, "conversation">;
   deliveries: Pick<
     Deliveries,
@@ -51,7 +53,7 @@ export interface SchedulerDeps {
   >;
   landing: Pick<Landing, "mayIntegrate">;
   turns: Pick<Turns, "requeue">;
-  operations: Pick<Operations, "open" | "claim" | "recover">;
+  operations: Pick<Operations, "open" | "isConfiguring" | "claim" | "recover">;
   repositoryCreations: Pick<
     ReturnType<typeof createRepositoryOperations>,
     "claim" | "recover"
@@ -134,6 +136,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         s.activeExecutionId ||
         // A turn starts once the owner's environment operation has finished.
         deps.operations.open(s.id) ||
+        deps.operations.isConfiguring(s.id) ||
         !startsTurns(store, s)
       )
         continue;
@@ -169,11 +172,11 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
           ...store.require("messages", e.messageId),
           state: "complete",
         });
-        if (
-          s.status === "queued" &&
-          !queue.some((x) => x.id !== e.id && x.sessionId === s.id)
-        )
-          store.put("sessions", { ...s, status: "idle" });
+        if (!queue.some((x) => x.id !== e.id && x.sessionId === s.id)) {
+          if (s.status === "queued")
+            store.put("sessions", { ...s, status: "idle" });
+          else deps.reports.wakeParent(s.id);
+        }
         store.event(
           "execution.completed",
           { id: e.id, status: "failed" },
@@ -184,20 +187,50 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
       }
       // A queued edit starts only while whoever asked may still edit: the
       // read-only lock, or an automation lowered or disabled since it queued.
-      const held = !e.editable
-        ? undefined
-        : s.readOnly
-          ? "Read-only lock prevents this queued edit"
-          : may(e, effectiveOrigin(store, e.origin), "edit");
+      const orchestrating = e.kind === "turn" && e.mode === "orchestrate";
+      const held =
+        !e.editable && !orchestrating
+          ? undefined
+          : s.readOnly
+            ? orchestrating
+              ? "Read-only lock prevents this queued orchestration turn"
+              : "Read-only lock prevents this queued edit"
+            : may(
+                e,
+                effectiveOrigin(store, e.origin),
+                orchestrating ? "start_session" : "edit",
+              );
       if (held && held !== true) {
         store.put("executions", { ...e, status: "paused", error: held });
-        store.put("sessions", { ...s, status: "paused" });
+        const was = s.status;
+        const askedMessage = store.get("messages", e.messageId);
+        const paused = store.put("sessions", {
+          ...s,
+          status: "paused",
+          reportTurn: askedMessage?.origin?.kind === "report" || undefined,
+        });
         store.event("execution.paused", { id: e.id }, s.projectId, s.id);
         // A delivery step that never ran ends its cycle here.
         const asked = e.deliveryId
           ? store.get("deliveries", e.deliveryId)
           : undefined;
         if (asked) deps.deliveries.stopUnauthorized(asked, true);
+        // When a queued turn waited behind an idle, review or question session,
+        // sessionSignals won't derive a busy→paused transition on its own.
+        if (was !== "queued" && was !== "working") {
+          const summary = turnNotification("queued", paused);
+          const cause = causeOf(e.origin);
+          signals(store).emit({
+            kind: "turn.needs_owner",
+            ownerId: paused.ownerId,
+            projectId: paused.projectId,
+            sessionId: paused.id,
+            dedupeKey: `turn:${e.id}:paused`,
+            ...(summary && { summary }),
+            facts: { status: "paused", was },
+            ...(cause && { cause }),
+          });
+        }
         continue;
       }
       if (
@@ -304,7 +337,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         e?.status === "paused" &&
         !!e.retryAt &&
         !e.resumeHeld &&
-        !(s.readOnly && e.editable),
+        !(s.readOnly && (e.editable || e.mode === "orchestrate")),
     );
   }
 
@@ -451,7 +484,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
       !e.interruptRequested &&
       (e.autoResumes ?? 0) < 1 &&
       s.writer !== "handoff" &&
-      !(s.readOnly && e.editable) &&
+      !(s.readOnly && (e.editable || e.mode === "orchestrate")) &&
       !s.archivedAt &&
       !store.require("projects", s.projectId).archivedAt
     );

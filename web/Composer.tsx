@@ -8,7 +8,7 @@ import {
 import { ArrowUp, Plus, Square, X } from "lucide-react";
 import type { Session, TurnMode, ViewArtifact } from "../shared/types.ts";
 import { useSnippetCompletion } from "./Snippets.tsx";
-import { ModeToggle } from "./Status.tsx";
+import { ModeToggle, nextMode } from "./Status.tsx";
 import {
   defaultMode,
   readMemory,
@@ -19,10 +19,13 @@ import {
 import { desktop, fitMessage, messageKey, narrowScreen } from "./platform.ts";
 import { Icon, api } from "./ui.tsx";
 
+const defaultComposerModes: readonly TurnMode[] = ["plan", "build"];
+
 export function Composer({
   session: s,
   action,
   workspace = false,
+  modes = defaultComposerModes,
   reviewModelSaving = false,
   onAccepted,
   onSent,
@@ -30,6 +33,7 @@ export function Composer({
   session: Session;
   action: ActionRunner;
   workspace?: boolean;
+  modes?: readonly TurnMode[];
   reviewModelSaving?: boolean;
   /** The server took the message, which may already be showing or not yet. */
   onAccepted?: () => void;
@@ -38,8 +42,16 @@ export function Composer({
 }) {
   const [memory, setMemory] = useState<ComposerMemory>(() => {
     const { draft, mode } = readMemory(s.id);
-    return { draft, mode: mode ?? defaultMode(workspace) };
+    const fallback = s.orchestrate ? "orchestrate" : defaultMode(workspace);
+    return { draft, mode: mode && modes.includes(mode) ? mode : fallback };
   });
+  const activeMode: TurnMode = s.readOnly
+    ? "plan"
+    : modes.includes(memory.mode)
+      ? memory.mode
+      : s.orchestrate
+        ? "orchestrate"
+        : defaultMode(workspace);
   const [attachments, setAttachments] = useState<ViewArtifact[]>([]),
     [sending, setSending] = useState(false);
   // Phones give the conversation more room: while the owner is not typing,
@@ -124,9 +136,11 @@ export function Composer({
   }, []);
   const placeholder = s.activeExecutionId
     ? "Add a follow-up while work continues…"
-    : workspace
-      ? "Ask about any project, or ask for something to be done…"
-      : "Discuss an idea or ask for a change…";
+    : s.orchestrate
+      ? "Coordinate sub-sessions, or plan the next steps…"
+      : workspace
+        ? "Ask about any project, or ask for something to be done…"
+        : "Discuss an idea or ask for a change…";
   useLayoutEffect(() => {
     // Grow with the draft from one line up to the CSS max-height, then scroll.
     const node = composer.current;
@@ -151,7 +165,7 @@ export function Composer({
     setSending(true);
     const draft = memory.draft;
     const key = `pending-message:${s.id}`;
-    const mode = s.readOnly ? "plan" : memory.mode;
+    const mode = activeMode;
     let saved:
       { draft: string; mode?: TurnMode; requestId: string } | undefined;
     try {
@@ -285,8 +299,7 @@ export function Composer({
               ev,
               s.readOnly
                 ? undefined
-                : () =>
-                    update({ mode: memory.mode === "plan" ? "build" : "plan" }),
+                : () => update({ mode: nextMode(activeMode, modes) }),
               (draft, caret) => {
                 nextCaret.current = caret;
                 update({ draft });
@@ -328,7 +341,8 @@ export function Composer({
             <Icon icon={Plus} />
           </button>
           <ModeToggle
-            mode={s.readOnly ? "plan" : memory.mode}
+            mode={activeMode}
+            modes={modes}
             locked={s.readOnly}
             onChange={(mode) => update({ mode })}
           />

@@ -97,6 +97,7 @@ export const sessionSummary = (s: Session) => ({
   status: s.status,
   writer: s.writer,
   readOnly: s.readOnly,
+  ...(s.orchestrate && { orchestrate: true }),
   model: s.model,
   ...(s.reviewModel && { reviewModel: s.reviewModel }),
   lastInteractionAt: s.lastInteractionAt,

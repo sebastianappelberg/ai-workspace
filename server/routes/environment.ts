@@ -7,9 +7,16 @@ import { owner, session, type App, type AppDeps } from "./context.ts";
 export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
   const { store, domain, actions } = deps;
   const { env, call, event } = actions;
+  const ensureEditableSession = (s: Session) =>
+    ensure(
+      !s.orchestrate,
+      "Orchestration sessions have no runtime or editable files; use a sub-session",
+      409,
+    );
 
   app.patch("/api/sessions/:id/environment", async (c) => {
     const s = session(deps, c);
+    ensureEditableSession(s);
     ensure(
       !s.activeExecutionId && s.writer !== "delivery" && s.writer !== "handoff",
       "Stop active work before changing environment configuration",
@@ -27,27 +34,56 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
       })
       .parse(await c.req.json());
     domain.project(s.projectId, owner(c));
-    const r = await call(s, "configure", { definition: b.definition });
-    const value = store.transaction(() => {
-      store.put("environments", {
-        ...env(s),
-        ...r,
+    const currentBefore = session(deps, c);
+    ensureEditableSession(currentBefore);
+    ensure(
+      !currentBefore.activeExecutionId &&
+        currentBefore.writer !== "delivery" &&
+        currentBefore.writer !== "handoff",
+      "Stop active work before changing environment configuration",
+      409,
+    );
+    domain.ensureNotProving(currentBefore);
+    domain.project(currentBefore.projectId, owner(c));
+    const release = domain.operations.beginConfigure(currentBefore.id);
+    try {
+      const r = await call(currentBefore, "configure", {
         definition: b.definition,
       });
-      domain.markDefinition(s, b.definition, "owner");
-      domain.invalidate(s);
-      event(s, "environment.configured", { id: s.id });
-      return env(s);
-    });
-    if (!b.saveProject) return c.json(value);
-    if (b.flag) {
-      const flagged = actions.flagForProject(s, b.flag.reason);
-      domain.markDefinition(s, b.definition, "owner");
-      return c.json(flagged);
+      const result = store.transaction(() => {
+        release();
+        const current = store.require("sessions", currentBefore.id);
+        ensureEditableSession(current);
+        ensure(
+          !current.activeExecutionId &&
+            current.writer !== "delivery" &&
+            current.writer !== "handoff",
+          "Stop active work before changing environment configuration",
+          409,
+        );
+        domain.ensureNotProving(current);
+        store.put("environments", {
+          ...env(current),
+          ...r,
+          definition: b.definition,
+        });
+        domain.markDefinition(current, b.definition, "owner");
+        domain.invalidate(current);
+        event(current, "environment.configured", { id: current.id });
+        if (!b.saveProject) return { body: env(current), status: 200 as const };
+        if (b.flag) {
+          const flagged = actions.flagForProject(current, b.flag.reason);
+          domain.markDefinition(current, b.definition, "owner");
+          return { body: flagged, status: 200 as const };
+        }
+        // The project changes only once the definition proves itself.
+        actions.proveForProject(current);
+        return { body: env(current), status: 202 as const };
+      });
+      return c.json(result.body, result.status);
+    } finally {
+      release();
     }
-    // The project changes only once the definition proves itself.
-    actions.proveForProject(s);
-    return c.json(env(s), 202);
   });
   app.get("/api/sessions/:id/environment", (c) =>
     c.json(env(session(deps, c))),
@@ -108,6 +144,7 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
   );
   app.put("/api/sessions/:id/file", async (c) => {
     const s = session(deps, c);
+    ensureEditableSession(s);
     // Nothing changes the session while its definition is being proven.
     domain.ensureNotProving(s);
     ensure(
@@ -138,6 +175,7 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
   });
   app.post("/api/sessions/:id/control", async (c) => {
     let s = session(deps, c);
+    ensureEditableSession(s);
     ensure(
       !s.readOnly,
       "Disable the read-only lock before taking manual control",
@@ -148,6 +186,7 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
     domain.interrupt(s.id, owner(c), true);
     await call(s, "interrupt");
     s = store.require("sessions", s.id);
+    ensureEditableSession(s);
     ensure(
       !s.activeExecutionId,
       "Agent is stopping; retry manual control once it pauses",
@@ -215,6 +254,7 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
   });
   app.post("/api/sessions/:id/commands", async (c) => {
     const s = session(deps, c);
+    ensureEditableSession(s);
     // Nothing changes the session while its definition is being proven.
     domain.ensureNotProving(s);
     ensure(
@@ -237,6 +277,7 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
   );
   app.post("/api/sessions/:id/checkpoints", async (c) => {
     const s = session(deps, c);
+    ensureEditableSession(s);
     // Nothing changes the session while its definition is being proven.
     domain.ensureNotProving(s);
     ensure(
@@ -252,6 +293,7 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
   });
   app.post("/api/sessions/:id/checkpoints/:checkpoint/restore", async (c) => {
     const s = session(deps, c);
+    ensureEditableSession(s);
     // Nothing changes the session while its definition is being proven.
     domain.ensureNotProving(s);
     ensure(

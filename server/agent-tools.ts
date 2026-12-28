@@ -45,6 +45,11 @@ export async function runTool(
     case "diagnostics":
       return { body: state };
     case "wait_preview":
+      ensure(
+        !s.orchestrate,
+        "Orchestration sessions have no preview; use a sub-session",
+        409,
+      );
       return {
         body: environmentReport(await runtime.waitForPreview(s.id)),
       };

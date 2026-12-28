@@ -728,3 +728,359 @@ test("taking manual control preserves a concurrent reviewModel PATCH during chec
   assert.deepEqual(controlled.reviewModel, codex);
   assert.deepEqual(store.require("sessions", session.id).reviewModel, codex);
 });
+
+test("orchestration sessions refuse runtime, file edit, control, and data endpoints", async (t) => {
+  const { request, project, store } = setup(t);
+  const res = await request("/api/sessions", "POST", {
+    projectId: project.id,
+    prompt: "Coordinate changes",
+    mode: "orchestrate",
+    requestId: "orch-api-guard",
+  });
+  assert.equal(res.status, 201);
+  const orch = await res.json();
+  assert.equal(orch.orchestrate, true);
+  const definition = store.require("environments", orch.id).definition;
+  for (const [path, method, body] of [
+    [`/api/sessions/${orch.id}/environment`, "PATCH", { definition }],
+    [`/api/sessions/${orch.id}/control`, "POST", {}],
+    [
+      `/api/sessions/${orch.id}/file`,
+      "PUT",
+      { path: "a.ts", content: "x", version: "v" },
+    ],
+    [`/api/sessions/${orch.id}/environment/prepare`, "POST", {}],
+    [`/api/sessions/${orch.id}/environment/refresh`, "POST", {}],
+    [`/api/sessions/${orch.id}/data/save-default`, "POST", {}],
+  ] as const) {
+    const r = await request(path, method, body);
+    assert.equal(r.status, 409, `${method} ${path}`);
+  }
+});
+
+test("orchestration sessions refuse preview endpoints and Plan sessions with ready environments or open operations refuse conversion", async (t) => {
+  const { request, project, store, domain } = setup(t);
+  const res = await request("/api/sessions", "POST", {
+    projectId: project.id,
+    prompt: "Coordinate changes",
+    mode: "orchestrate",
+    requestId: "orch-preview-guard",
+  });
+  assert.equal(res.status, 201);
+  const orch = await res.json();
+  store.put("environments", {
+    ...store.require("environments", orch.id),
+    status: "ready",
+    preview: { status: "stopped" },
+    services: [{ port: 3080, target: "http://127.0.0.1:3080" }],
+  });
+  for (const [path, method, body] of [
+    [`/api/sessions/${orch.id}/preview/use`, "POST", {}],
+    [`/api/sessions/${orch.id}/preview/use`, "POST", { retry: true }],
+    [`/api/sessions/${orch.id}/preview`, "POST", { port: 3080 }],
+    [`/api/sessions/${orch.id}/preview/open?port=3080`, "GET", undefined],
+    [`/api/sessions/${orch.id}/preview/share`, "POST", { port: 3080 }],
+  ] as const) {
+    const r = await request(path, method, body);
+    assert.equal(r.status, 409, `${method} ${path}`);
+  }
+
+  // Plan session with ready environment (stopped preview) refuses conversion.
+  const planReady = await (
+    await request("/api/sessions", "POST", {
+      projectId: project.id,
+      prompt: "Plan with ready env",
+      mode: "plan",
+      requestId: "plan-ready-convert",
+    })
+  ).json();
+  store.put("environments", {
+    ...store.require("environments", planReady.id),
+    status: "ready",
+    preview: { status: "stopped" },
+    services: [{ port: 3080, target: "http://127.0.0.1:3080" }],
+  });
+  assert.equal(
+    (
+      await request(`/api/sessions/${planReady.id}/messages`, "POST", {
+        content: "Convert to orchestrate",
+        mode: "orchestrate",
+        requestId: "convert-ready-env",
+      })
+    ).status,
+    409,
+  );
+
+  // Plan session with queued environment operation refuses conversion.
+  const planOp = await (
+    await request("/api/sessions", "POST", {
+      projectId: project.id,
+      prompt: "Plan with op",
+      mode: "plan",
+      requestId: "plan-op-convert",
+    })
+  ).json();
+  const job = domain.claim()!;
+  if (job.session.id === planOp.id)
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Planned",
+    });
+  else {
+    // Drain earlier queued turns so planOp is idle before requesting prepare.
+    let next = job;
+    while (next) {
+      domain.complete(next.execution.id, next.execution.leaseToken!, {
+        status: "succeeded",
+        output: "Done",
+      });
+      next = domain.claim()!;
+    }
+  }
+  domain.operations.request(store.require("sessions", planOp.id), "prepare");
+  assert.equal(
+    (
+      await request(`/api/sessions/${planOp.id}/messages`, "POST", {
+        content: "Convert to orchestrate",
+        mode: "orchestrate",
+        requestId: "convert-op-env",
+      })
+    ).status,
+    409,
+  );
+});
+
+test("in-flight PATCH environment fences conversion and releases lock on failure without inconsistent state", async (t) => {
+  const { request, project, store, domain, gateway, calls } = setup(t);
+  const drain = () => {
+    let next = domain.claim();
+    while (next) {
+      domain.complete(next.execution.id, next.execution.leaseToken!, {
+        status: "succeeded",
+        output: "Done",
+      });
+      next = domain.claim();
+    }
+  };
+
+  // 1. Conversion during in-flight configure is refused, and PATCH completes consistently.
+  const plan = await (
+    await request("/api/sessions", "POST", {
+      projectId: project.id,
+      prompt: "Plan sleeping before configure",
+      mode: "plan",
+      requestId: "plan-configure-race",
+    })
+  ).json();
+  drain();
+  const initialDef = {
+    ...store.require("environments", plan.id).definition,
+    volumes: [{ name: "data", mount: "/data" }],
+  };
+  const updatedDef = { ...initialDef, volumes: [] };
+  store.put("environments", {
+    ...store.require("environments", plan.id),
+    definition: initialDef,
+    status: "sleeping",
+    services: [],
+  });
+
+  let configureEntered!: () => void;
+  const waitConfigure = new Promise<void>((resolve) => {
+    configureEntered = resolve;
+  });
+  let releaseConfigure!: () => void;
+  const holdConfigure = new Promise<void>((resolve) => {
+    releaseConfigure = resolve;
+  });
+  const baseCall = gateway.call.bind(gateway);
+  gateway.call = async (op, s, execution, input) => {
+    if (op === "configure" && s.id === plan.id) {
+      configureEntered();
+      await holdConfigure;
+    }
+    return baseCall(op, s, execution, input);
+  };
+
+  const patchPromise = request(
+    `/api/sessions/${plan.id}/environment`,
+    "PATCH",
+    {
+      definition: updatedDef,
+      saveProject: true,
+    },
+  );
+  await waitConfigure;
+
+  // Both conversion and a concurrent PATCH are rejected while configure is in flight.
+  const convert = await request(`/api/sessions/${plan.id}/messages`, "POST", {
+    content: "Become orchestrator",
+    mode: "orchestrate",
+    requestId: "convert-during-configure",
+  });
+  assert.equal(convert.status, 409);
+  assert.equal(store.require("sessions", plan.id).orchestrate, undefined);
+
+  const overlappingPatch = await request(
+    `/api/sessions/${plan.id}/environment`,
+    "PATCH",
+    { definition: initialDef },
+  );
+  assert.equal(overlappingPatch.status, 409);
+
+  releaseConfigure();
+  const patchResponse = await patchPromise;
+  assert.equal(patchResponse.status, 202);
+  assert.deepEqual(
+    store.require("environments", plan.id).definition,
+    updatedDef,
+  );
+  assert.equal(
+    store
+      .all("operations", { sessionId: plan.id })
+      .filter((op) => op.kind === "prove").length,
+    1,
+  );
+  assert.equal(
+    (
+      await request(`/api/sessions/${plan.id}/messages`, "POST", {
+        content: "Become orchestrator after proof queued",
+        mode: "orchestrate",
+        requestId: "convert-after-configure",
+      })
+    ).status,
+    409,
+  );
+
+  // 2. Conversion before configure refuses PATCH without calling the worker.
+  const orch = await (
+    await request("/api/sessions", "POST", {
+      projectId: project.id,
+      prompt: "Orchestrate before configure",
+      mode: "orchestrate",
+      requestId: "orch-before-configure",
+    })
+  ).json();
+  const orchPatch = await request(
+    `/api/sessions/${orch.id}/environment`,
+    "PATCH",
+    { definition: updatedDef },
+  );
+  assert.equal(orchPatch.status, 409);
+  assert.equal(
+    calls.filter((c) => c.op === "configure" && c.id === orch.id).length,
+    0,
+  );
+
+  // 3. A worker configure failure releases the lock so later conversion succeeds.
+  const failing = await (
+    await request("/api/sessions", "POST", {
+      projectId: project.id,
+      prompt: "Plan with failing configure",
+      mode: "plan",
+      requestId: "plan-failing-configure",
+    })
+  ).json();
+  drain();
+  store.put("environments", {
+    ...store.require("environments", failing.id),
+    status: "sleeping",
+    services: [],
+  });
+  gateway.call = async (op, s, execution, input) => {
+    if (op === "configure" && s.id === failing.id)
+      throw new Error("Worker configure failed");
+    return baseCall(op, s, execution, input);
+  };
+  const failedPatch = await request(
+    `/api/sessions/${failing.id}/environment`,
+    "PATCH",
+    { definition: updatedDef },
+  );
+  assert.ok(failedPatch.status >= 400);
+  const convertAfterFail = await request(
+    `/api/sessions/${failing.id}/messages`,
+    "POST",
+    {
+      content: "Convert after failed configure",
+      mode: "orchestrate",
+      requestId: "convert-after-failed-configure",
+    },
+  );
+  assert.equal(convertAfterFail.status, 201);
+  assert.equal(store.require("sessions", failing.id).orchestrate, true);
+});
+
+test("sleeping Plan session with manual code changes cannot convert to Orchestrate", async (t) => {
+  const { request, project, store, domain, gateway } = setup(t);
+  const plan = await (
+    await request("/api/sessions", "POST", {
+      projectId: project.id,
+      prompt: "Plan before manual edits",
+      mode: "plan",
+      requestId: "plan-manual-edits",
+    })
+  ).json();
+  let next = domain.claim();
+  while (next) {
+    domain.complete(next.execution.id, next.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+    });
+    next = domain.claim();
+  }
+  const base = "a".repeat(40);
+  store.put("environments", {
+    ...store.require("environments", plan.id),
+    baseRevision: base,
+    revision: base,
+  });
+  const baseCall = gateway.call.bind(gateway);
+  gateway.call = async (op, s, execution, input) => {
+    if (op === "sleep")
+      return { status: "sleeping", services: [], preview: { status: "none" } };
+    return baseCall(op, s, execution, input);
+  };
+
+  assert.equal(
+    (await request(`/api/sessions/${plan.id}/control`, "POST")).status,
+    200,
+  );
+  assert.equal(
+    (
+      await request(`/api/sessions/${plan.id}/file`, "PUT", {
+        path: "README.md",
+        content: "manual change",
+        version: "v",
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (await request(`/api/sessions/${plan.id}/control`, "DELETE")).status,
+    200,
+  );
+  assert.equal(
+    (await request(`/api/sessions/${plan.id}/environment/sleep`, "POST"))
+      .status,
+    200,
+  );
+  const sleeping = store.require("environments", plan.id);
+  assert.equal(sleeping.status, "sleeping");
+  assert.deepEqual(sleeping.services, []);
+
+  const convert = await request(`/api/sessions/${plan.id}/messages`, "POST", {
+    content: "Become orchestrator",
+    mode: "orchestrate",
+    requestId: "convert-after-manual-edit",
+  });
+  assert.equal(convert.status, 409);
+  assert.match((await convert.json()).error, /without code changes/);
+  assert.equal(store.require("sessions", plan.id).orchestrate, undefined);
+
+  // Manual control remains usable after the refused conversion.
+  assert.equal(
+    (await request(`/api/sessions/${plan.id}/control`, "POST")).status,
+    200,
+  );
+});

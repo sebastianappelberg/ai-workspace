@@ -68,7 +68,7 @@ const fields = {
   action: z
     .object({
       prompt: z.string().trim().min(1).max(20_000),
-      mode: z.enum(["plan", "build"]),
+      mode: z.enum(["plan", "build", "orchestrate"]),
       model: modelSchema.optional(),
     })
     .strict(),
@@ -118,8 +118,11 @@ function checked(a: Automation): Automation {
     ensure(validTimeZone(a.schedule.tz), `Unknown time zone: ${a.schedule.tz}`);
   }
   // The grant decides the mode: a run that may only read discusses in Plan,
-  // and one allowed to build or more works in Build, which edits need.
-  return { ...a, action: { ...a.action, mode: modeFor(a.grant) } };
+  // and one allowed to build or more works in Build or Orchestrate.
+  return {
+    ...a,
+    action: { ...a.action, mode: modeFor(a.grant, a.action.mode) },
+  };
 }
 /** A Workspace automation starts only from `workspaceTriggers`. */
 function fitsWorkspace(a: Pick<Automation, "trigger" | "builtIn">) {
@@ -129,14 +132,22 @@ function fitsWorkspace(a: Pick<Automation, "trigger" | "builtIn">) {
     "A Workspace automation runs on a schedule or with Run now: other signals belong to a project and never reach the Workspace",
   );
 }
-/** The mode a run works in, by its automation's grant. */
-export const modeFor = (grant: Grant): TurnMode =>
-  grant === "read" ? "plan" : "build";
-/** Refuses asking for Plan runs that may build: they could never edit. */
-function consistent(grant: Grant, mode?: TurnMode) {
+/** The mode a run works in, by its automation's grant and requested mode. */
+export const modeFor = (grant: Grant, mode?: TurnMode): TurnMode =>
+  grant === "read" ? "plan" : mode === "orchestrate" ? "orchestrate" : "build";
+/** Refuses mismatched grants and modes. */
+function consistent(grant: Grant, mode?: TurnMode, workspace = false) {
   ensure(
     mode !== "plan" || grant === "read",
-    "A run that may build works in Build mode; use the read grant for Plan runs",
+    "A run that may build or orchestrate works in Build or Orchestrate mode; use the read grant for Plan runs",
+  );
+  ensure(
+    !(mode === "orchestrate" && grant === "read"),
+    "An orchestration run needs a grant of at least build; use Plan mode for read-only runs",
+  );
+  ensure(
+    !(mode === "orchestrate" && workspace),
+    "Workspace automations run in Plan or Build mode",
   );
 }
 
@@ -338,8 +349,7 @@ export function createAutomations(store: Store, domain: Domain) {
         : []),
       ...(signal.untrusted ?? []),
     ];
-    const reading = a.grant === "read";
-    const mode = modeFor(a.grant);
+    const mode = modeFor(a.grant, a.action.mode);
     const model = automationModel(a.action, domain.defaultAutomationModel());
     const where = target(a, signal);
     const intro = describeSignal(signal, a);
@@ -381,7 +391,7 @@ export function createAutomations(store: Store, domain: Domain) {
               model,
               mode,
               // Explicit, so no wording in the prompt becomes a delivery.
-              intent: reading ? "discuss" : "edit",
+              intent: mode === "build" ? "edit" : "discuss",
               requestId,
               origin,
               untrusted,
@@ -509,7 +519,10 @@ export function createAutomations(store: Store, domain: Domain) {
         release(run, s, "manual control");
         continue;
       }
-      if (domain.awaitingTurn(s)) continue;
+      if (s.awaiting)
+        for (const childId of s.awaiting.sessionIds) domain.wakeParent(childId);
+      const current = store.require("sessions", s.id);
+      if (domain.awaitingTurn(current) || current.awaiting) continue;
       const resumes = goesOn(run, s);
       const grant = effectiveOrigin(store, s.origin).grant;
       const next = afterTurn(run, { status: s.status }, grant, {
@@ -545,7 +558,10 @@ export function createAutomations(store: Store, domain: Domain) {
       next = afterTurn(run, signal.facts, grant, {
         lowered: grant !== origin.grant,
         resumes: goesOn(run, s),
-        coordinates: store.get("projects", s.projectId)?.scope === "workspace",
+        coordinates:
+          store.get("projects", s.projectId)?.scope === "workspace" ||
+          !!s.orchestrate,
+        awaiting: !!s.awaiting || domain.awaitingTurn(s),
       });
     } else if (
       (signal.kind === "delivery.merged" ||
@@ -840,8 +856,8 @@ export function createAutomations(store: Store, domain: Domain) {
     );
   function create(owner: string, input: AutomationCreate) {
     const b = automationCreateSchema.parse(input);
-    consistent(b.grant, b.action.mode);
     const p = domain.project(b.projectId, owner);
+    consistent(b.grant, b.action.mode, !!p.scope);
     ensure(!p.archivedAt, "Restore this project to add automations to it", 409);
     if (p.scope) fitsWorkspace(b);
     fitsWithSnippets(owner, b.action.prompt);
@@ -872,7 +888,11 @@ export function createAutomations(store: Store, domain: Domain) {
   function update(owner: string, id: string, input: AutomationPatch) {
     const b = automationPatchSchema.parse(input);
     const a = automation(owner, id);
-    consistent(b.grant ?? a.grant, b.action?.mode);
+    consistent(
+      b.grant ?? a.grant,
+      b.action?.mode,
+      !!store.get("projects", a.projectId)?.scope,
+    );
     if (b.action?.prompt !== undefined)
       fitsWithSnippets(owner, b.action.prompt);
     ensure(

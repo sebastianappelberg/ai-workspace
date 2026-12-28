@@ -5,6 +5,7 @@ import {
   type Delivery,
   type Execution,
   type Message,
+  type Operation,
   type Project,
   type Session,
   type TokenUsage,
@@ -15,13 +16,15 @@ import { entity, now, type Store } from "../store.ts";
 import { fencedParts } from "../untrusted.ts";
 import { ensureWorkspace } from "../workspace-project.ts";
 import type { Artifacts } from "./artifacts.ts";
-import { inferIntent } from "./helpers.ts";
+import { inferIntent, openDelivery, ownerControls } from "./helpers.ts";
 import type { Models } from "./models.ts";
 import type { CreateSessionInput, MessageInput } from "./types.ts";
 
 export interface SessionsHost {
   wakeParent(sessionId: string): void;
   pendingMerge(sessionId: string): Delivery | undefined;
+  openOperation(sessionId: string): Operation | undefined;
+  configuringEnvironment(sessionId: string): boolean;
   requestDelivery(
     id: string,
     owner: string,
@@ -287,6 +290,11 @@ export function createSessions(
       "Workspace sessions do not run independent reviews",
     );
     ensure(
+      !(p.scope && input.mode === "orchestrate"),
+      "Workspace sessions use Plan or Build mode",
+      409,
+    );
+    ensure(
       !p.repositoryCreation || p.repositoryCreation.status === "succeeded",
       "Finish repository setup in Project setup before starting a session",
       409,
@@ -320,6 +328,7 @@ export function createSessions(
         lastInteractionAt: now(),
         panelRevision: 0,
         contextDocumentIds: p.documents.map((d) => d.id),
+        ...(input.mode === "orchestrate" && { orchestrate: true as const }),
         ...(input.origin && { origin: input.origin }),
         ...(parent && { parentId: parent.id }),
       });
@@ -372,14 +381,89 @@ export function createSessions(
     );
     // A Workspace session has no code of its own to review or deliver: wording
     // like "merge X to main" is a request its agent carries out on X.
-    const intent: Message["intent"] = inWorkspace(s)
+    const workspaceSession = inWorkspace(s);
+    ensure(
+      !(workspaceSession && input.mode === "orchestrate"),
+      "Workspace sessions use Plan or Build mode",
+      409,
+    );
+    if (!s.orchestrate && input.mode === "orchestrate") {
+      ensure(!s.readOnly, "Disable the read-only lock to orchestrate", 409);
+      ensure(
+        !ownerControls(s),
+        "Release manual control before switching to Orchestrate mode",
+        409,
+      );
+      ensure(
+        !openDelivery(store, id),
+        "A session with an open delivery can't become an orchestration session",
+        409,
+      );
+      ensure(
+        !store
+          .all("executions", { sessionId: id })
+          .some((e) => e.editable || e.kind !== "turn" || e.reviewAndFix),
+        "Only a session without Build turns or reviews can become an orchestration session",
+        409,
+      );
+      const environment = store.get("environments", id);
+      ensure(
+        !host.openOperation(id) &&
+          !host.configuringEnvironment(id) &&
+          environment?.status !== "ready" &&
+          environment?.status !== "preparing" &&
+          !environment?.services.length,
+        "A session with a prepared environment or pending environment operation can't become an orchestration session",
+        409,
+      );
+      const hasCodeChanges =
+        (!!environment?.revision &&
+          environment.revision !== environment.baseRevision) ||
+        store
+          .all("checkpoints", { sessionId: id })
+          .some((cp) =>
+            cp.baseRevision
+              ? cp.revision !== cp.baseRevision
+              : cp.revision !== environment?.baseRevision,
+          );
+      ensure(
+        !hasCodeChanges,
+        "Only a session without code changes can become an orchestration session",
+        409,
+      );
+      ensure(
+        !input.intent || input.intent === "discuss",
+        "Orchestration sessions make code changes through sub-sessions; use Orchestrate or Plan mode",
+        409,
+      );
+    }
+    const orchestrating = !!s.orchestrate || input.mode === "orchestrate";
+    const effectiveMode = orchestrating
+      ? (input.mode ?? "orchestrate")
+      : input.mode;
+    if (orchestrating) {
+      ensure(
+        effectiveMode !== "build" &&
+          (!input.intent || input.intent === "discuss"),
+        "Orchestration sessions make code changes through sub-sessions; use Orchestrate or Plan mode",
+        409,
+      );
+      ensure(
+        !(effectiveMode === "orchestrate" && s.readOnly),
+        "Disable the read-only lock to orchestrate",
+        409,
+      );
+    }
+    const intent: Message["intent"] = workspaceSession
       ? input.intent === "discuss" || input.mode === "plan" || s.readOnly
         ? "discuss"
         : "edit"
-      : (input.intent ?? inferIntent(input.content, input.mode));
+      : orchestrating
+        ? "discuss"
+        : (input.intent ?? inferIntent(input.content, effectiveMode));
     ensure(
       !(
-        input.mode === "plan" &&
+        effectiveMode === "plan" &&
         ["edit", "deliver", "merge", "review_fix"].includes(intent)
       ),
       "Switch to Build mode to edit or deliver",
@@ -404,6 +488,10 @@ export function createSessions(
     );
     return store.dedupe(`message:${id}`, input.requestId, () => {
       if (input.restore && s.archivedAt) s = archive(id, owner, false);
+      if (!s.orchestrate && input.mode === "orchestrate") {
+        s = store.put("sessions", { ...s, orchestrate: true });
+        store.event("session.updated", { id: s.id }, s.projectId, s.id);
+      }
       const m = store.put("messages", {
         ...entity(),
         projectId: s.projectId,
@@ -414,7 +502,7 @@ export function createSessions(
         requestId: input.requestId,
         state: "queued",
         intent,
-        mode: input.mode,
+        mode: effectiveMode,
         ...(input.origin && { origin: input.origin }),
         ...(input.typed &&
           !input.origin &&

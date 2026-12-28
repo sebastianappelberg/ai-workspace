@@ -158,6 +158,7 @@ export function previewGateway(
     const role =
       env &&
       env.status === "ready" &&
+      !store.get("sessions", id)?.orchestrate &&
       previewAccess(store, id, port, cookies(req)[previewCookie(config)]);
     if (!env || !role) return;
     const service = env.services.find((x) => x.port === port);

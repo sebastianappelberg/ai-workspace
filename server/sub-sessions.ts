@@ -18,14 +18,20 @@ import {
   type SessionDelivery,
 } from "./authority.ts";
 import { idSchema, modelSchema, subSessionLimits } from "../shared/types.ts";
-import type { Delivery, Execution, Origin, Session } from "../shared/types.ts";
+import type {
+  Delivery,
+  Execution,
+  Origin,
+  Session,
+  TurnMode,
+} from "../shared/types.ts";
 
 const clip = (value: string, max: number) =>
   value.length > max
     ? `${value.slice(0, max)}… [${value.length - max} more characters]`
     : value;
 const target = z.object({ sessionId: idSchema }).strict();
-const mode = z.enum(["plan", "build"]);
+const mode = z.enum(["plan", "build", "orchestrate"]);
 /** How much of a reply one read returns; `offset` pages through the rest. */
 const replyPage = 50_000;
 const schemas = {
@@ -55,6 +61,7 @@ const schemas = {
   open_draft_pr: target,
   review_fix: target,
   retry_review: target,
+  cancel_delivery: target,
   await: z
     .object({
       sessionIds: z.array(idSchema).min(1).max(subSessionLimits.open),
@@ -74,6 +81,8 @@ export const subSessionActions = Object.keys(schemas) as SubSessionAction[];
 
 /** The acting turn, its session and who it acts for as that stands now. */
 type Acting = { s: Session; e: Execution; origin: Origin | undefined };
+const canCoordinate = (e: Execution) =>
+  e.editable || (e.kind === "turn" && e.mode === "orchestrate");
 
 export function createSubSessions(store: Store, domain: Domain) {
   /**
@@ -112,6 +121,7 @@ export function createSubSessions(store: Store, domain: Domain) {
     return {
       id: s.id,
       ...(s.parentId && { parentId: s.parentId }),
+      ...(s.orchestrate && { orchestrate: true }),
       title: s.title,
       status: s.status,
       ...(s.archivedAt && { archived: true }),
@@ -143,17 +153,26 @@ export function createSubSessions(store: Store, domain: Domain) {
     return s;
   }
   /**
-   * Whether the request builds: Build unless asked otherwise, or in a Plan
-   * turn plan unless asked otherwise, and a Plan turn only plans.
+   * Resolves the mode for starting or messaging a sub-session: Plan turns
+   * only plan; Build and Orchestrate turns default to orchestrate when
+   * targeting an orchestration sub-session, otherwise build.
    */
-  function builds(a: Acting, mode: "plan" | "build" | undefined) {
-    const build = (mode ?? (a.e.editable ? "build" : "plan")) === "build";
-    ensure(
-      a.e.editable || !build,
-      "A Plan turn starts and messages sub-sessions only in plan mode; building needs a Build turn",
-      409,
-    );
-    return build;
+  function resolveMode(
+    a: Acting,
+    requested: TurnMode | undefined,
+    target?: Session,
+  ): TurnMode {
+    if (!canCoordinate(a.e)) {
+      ensure(
+        !requested || requested === "plan",
+        "A Plan turn starts and messages sub-sessions only in plan mode; building or orchestrating needs a Build or Orchestrate turn",
+        409,
+      );
+      return "plan";
+    }
+    if (requested) return requested;
+    if (target?.orchestrate) return "orchestrate";
+    return "build";
   }
   function allow(a: Acting, action: Action) {
     const allowed = may(a.e, a.origin, action);
@@ -192,8 +211,18 @@ export function createSubSessions(store: Store, domain: Domain) {
         .at(-1);
       const text = reply ? redact(reply.content) : "";
       const offset = b.offset ?? 0;
+      const latestError =
+        s.status === "blocked" || s.status === "paused"
+          ? store
+              .list("executions", { sessionId: s.id, newest: true, limit: 20 })
+              .find(
+                (x) =>
+                  (x.status === "failed" || x.status === "paused") && x.error,
+              )?.error
+          : undefined;
       return {
         ...view(s, a.s),
+        ...(latestError && { error: clip(redact(latestError), 2000) }),
         ...(summary && {
           summary: clip(redact(summary.content), 20_000),
           summaryRevision: summary.revision,
@@ -253,7 +282,7 @@ export function createSubSessions(store: Store, domain: Domain) {
   > = {
     start: writeAction("start", (a, b) => {
       allow(a, "start_session");
-      const build = builds(a, b.mode);
+      const childMode = resolveMode(a, b.mode);
       const s = domain.createSession(a.s.ownerId, {
         projectId: a.s.projectId,
         prompt: b.prompt,
@@ -264,8 +293,8 @@ export function createSubSessions(store: Store, domain: Domain) {
           ...(a.e.effort && { effort: a.e.effort }),
         },
         reviewModel: b.reviewModel ?? a.s.reviewModel,
-        mode: build ? "build" : "plan",
-        intent: build ? "edit" : "discuss",
+        mode: childMode,
+        intent: childMode === "build" ? "edit" : "discuss",
         requestId: randomUUID(),
         origin: authorityOf(a.origin),
         parentId: a.s.id,
@@ -279,13 +308,14 @@ export function createSubSessions(store: Store, domain: Domain) {
     message: writeAction("message", (a, b) => {
       allow(a, "start_session");
       const s = subSession(a, b.sessionId);
-      const build = builds(a, b.mode);
+      const targetMode = resolveMode(a, b.mode, s);
+      const build = targetMode === "build";
       // A Build reply continues a merge waiting for an answer, and any message
       // wakes a held delivery: that is resuming it, which a Plan turn can't.
       if (domain.resumesDelivery(s.id, { build })) {
         ensure(
-          a.e.editable,
-          "This message would resume the sub-session's delivery, which needs a Build turn",
+          canCoordinate(a.e),
+          "This message would resume the sub-session's delivery, which needs a Build or Orchestrate turn",
           409,
         );
         allow(a, "resume_delivery");
@@ -295,13 +325,13 @@ export function createSubSessions(store: Store, domain: Domain) {
         attachments: [],
         requestId: randomUUID(),
         intent: build ? "edit" : "discuss",
-        mode: build ? "build" : "plan",
+        mode: targetMode,
         origin: authorityOf(a.origin),
         fromSession: { sessionId: a.s.id },
       });
       return {
         result: { sessionId: s.id, messageId: m.id },
-        title: `Sent ${build ? "a Build request" : "a message"} to sub-session “${s.title}”`,
+        title: `Sent ${targetMode === "orchestrate" ? "an Orchestrate request" : build ? "a Build request" : "a message"} to sub-session “${s.title}”`,
       };
     }),
     stop: writeAction("stop", (a, b) => {
@@ -366,6 +396,19 @@ export function createSubSessions(store: Store, domain: Domain) {
     retry_review: writeAction("retry_review", (a, b) =>
       deliver(a, b.sessionId, "retry_review"),
     ),
+    cancel_delivery: writeAction("cancel_delivery", (a, b) => {
+      const s = subSession(a, b.sessionId);
+      allow(a, "resume_delivery");
+      const delivery = domain.cancelDelivery(s.id, a.s.ownerId, randomUUID());
+      return {
+        result: {
+          sessionId: s.id,
+          deliveryId: delivery.id,
+          status: delivery.status,
+        },
+        title: `Cancelled the delivery of sub-session “${s.title}”`,
+      };
+    }),
   };
   function deliver(a: Acting, id: string, action: SessionDelivery) {
     const s = subSession(a, id);
@@ -434,11 +477,11 @@ export function createSubSessions(store: Store, domain: Domain) {
       // stop, archive and await them.
       const planning = e.kind === "turn" && planActions.has(action);
       ensure(
-        (e.editable || planning) &&
+        (canCoordinate(e) || planning) &&
           !s.readOnly &&
           s.writer === "agent" &&
           s.activeExecutionId === e.id,
-        "Sub-sessions change only from a Build turn without the read-only lock; a Plan turn can start and message them in plan mode, stop, archive and await them",
+        "Sub-sessions change only from a Build or Orchestrate turn without the read-only lock; a Plan turn can start and message them in plan mode, stop, archive and await them",
         409,
       );
       return store.transaction(() => writes[action](a, b));

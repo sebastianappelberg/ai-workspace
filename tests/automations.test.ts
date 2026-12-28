@@ -1007,7 +1007,7 @@ test("the grant decides a run's mode, and Plan with a grant that builds is refus
   const f = fixture(t);
   assert.throws(
     () => f.create({ grant: "build", action: { prompt: "Fix", mode: "plan" } }),
-    /Build mode/,
+    /Build or Orchestrate mode/,
   );
   const a = f.create({ grant: "read", action: { prompt: "Look around" } });
   assert.equal(f.store.require("automations", a.id).action.mode, "plan");
@@ -1017,7 +1017,7 @@ test("the grant decides a run's mode, and Plan with a grant that builds is refus
         grant: "build",
         action: { mode: "plan" },
       }),
-    /Build mode/,
+    /Build or Orchestrate mode/,
   );
   // Raised to build, its runs work in Build and can edit.
   f.automations.update(owner, a.id, { grant: "build" });
@@ -1049,4 +1049,357 @@ test("changing other fields keeps a trigger's filter", (t) => {
     trigger: { kind: "ops.check_down", filter: {} },
   });
   assert.deepEqual(filter(), {});
+});
+
+test("project orchestration automations wait while awaiting sub-sessions and reject read-only or Workspace targets", (t) => {
+  const f = fixture(t);
+  const ws = f.domain.workspace(owner);
+  assert.throws(
+    () =>
+      f.create({
+        grant: "read",
+        action: { prompt: "Orchestrate", mode: "orchestrate" },
+      }),
+    /at least build/,
+  );
+  assert.throws(
+    () =>
+      f.create({
+        projectId: ws.id,
+        grant: "build",
+        action: { prompt: "Orchestrate", mode: "orchestrate" },
+      }),
+    /Workspace automations run in Plan or Build mode/,
+  );
+  const a = f.create({
+    grant: "merge_main",
+    action: { prompt: "Coordinate changes", mode: "orchestrate" },
+  });
+  assert.equal(f.store.require("automations", a.id).action.mode, "orchestrate");
+  const run = f.automations.runNow(owner, a.id, "orch-run");
+  const s = f.store.require("sessions", run.sessionId!);
+  assert.equal(s.orchestrate, true);
+  const job = f.domain.claim()!;
+  assert.equal(job.execution.mode, "orchestrate");
+  assert.equal(job.execution.editable, false);
+
+  // Start a sub-session and await it before finishing the turn.
+  const child = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: s.id,
+    prompt: "Do work",
+    mode: "build",
+    intent: "edit",
+    requestId: "orch-auto-child",
+  });
+  f.domain.awaitSubSessions(s, job.execution, job.execution.origin, [child.id]);
+  f.finish(job);
+  // Must stay started (waiting for sub-sessions), not finished and not delivering itself.
+  assert.equal(f.store.require("runs", run.id).status, "started");
+  assert.equal(f.store.all("deliveries", { sessionId: s.id }).length, 0);
+  // settleStopped must also keep it active while awaiting.
+  f.automations.tick(new Date());
+  assert.equal(f.store.require("runs", run.id).status, "started");
+
+  // Completing the child wakes the orchestrator; finishing without awaiting ends the run succeeded.
+  f.finish(f.domain.claim()!);
+  const continuation = f.domain.claim()!;
+  assert.equal(continuation.session.id, s.id);
+  assert.equal(continuation.execution.mode, "orchestrate");
+  f.finish(continuation);
+  assert.equal(f.store.require("runs", run.id).status, "succeeded");
+  assert.equal(f.store.all("deliveries", { sessionId: s.id }).length, 0);
+});
+
+test("orchestration automation stays started while a nested orchestrator awaits its own worker", (t) => {
+  const f = fixture(t);
+  const a = f.create({
+    grant: "build",
+    action: { prompt: "Coordinate nested work", mode: "orchestrate" },
+  });
+  const run = f.automations.runNow(owner, a.id, "nested-orch-run");
+  const sA = f.store.require("sessions", run.sessionId!);
+  const turnA = f.domain.claim()!;
+  assert.equal(turnA.session.id, sA.id);
+
+  const sB = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: sA.id,
+    prompt: "Nested orchestrator B",
+    mode: "orchestrate",
+    intent: "discuss",
+    requestId: "nested-orch-b",
+  });
+  f.domain.awaitSubSessions(sA, turnA.execution, turnA.execution.origin, [
+    sB.id,
+  ]);
+  f.finish(turnA);
+
+  const turnB = f.domain.claim()!;
+  assert.equal(turnB.session.id, sB.id);
+  const sC = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: sB.id,
+    prompt: "Worker C",
+    mode: "build",
+    intent: "edit",
+    requestId: "nested-worker-c",
+  });
+  f.domain.awaitSubSessions(sB, turnB.execution, turnB.execution.origin, [
+    sC.id,
+  ]);
+  f.finish(turnB);
+
+  // B is idle while awaiting C: A's run must stay started, including across tick().
+  assert.equal(f.store.require("runs", run.id).status, "started");
+  f.automations.tick(new Date());
+  assert.equal(f.store.require("runs", run.id).status, "started");
+
+  const turnC = f.domain.claim()!;
+  assert.equal(turnC.session.id, sC.id);
+  f.finish(turnC);
+  assert.equal(f.store.require("runs", run.id).status, "started");
+
+  const contB = f.domain.claim()!;
+  assert.equal(contB.session.id, sB.id);
+  f.finish(contB);
+  assert.equal(f.store.require("runs", run.id).status, "started");
+
+  const contA = f.domain.claim()!;
+  assert.equal(contA.session.id, sA.id);
+  f.finish(contA);
+  assert.equal(f.store.require("runs", run.id).status, "succeeded");
+});
+
+test("orchestration automation stays started when an awaited child finishes before the parent turn completes", (t) => {
+  const f = fixture(t);
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    capacity: 2,
+  });
+  const a = f.create({
+    grant: "build",
+    limits: { concurrent: 1, perDay: 5, maxDepth: 1 },
+    action: { prompt: "Coordinate work", mode: "orchestrate" },
+  });
+
+  // Run 1: child completes while parent turn is still active; continuation fails.
+  const r1 = f.automations.runNow(owner, a.id, "race-run-1");
+  const p1 = f.store.require("sessions", r1.sessionId!);
+  const turnP1 = f.domain.claim()!;
+  assert.equal(turnP1.session.id, p1.id);
+  const c1 = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: p1.id,
+    prompt: "Child 1",
+    mode: "build",
+    intent: "edit",
+    requestId: "race-child-1",
+  });
+  f.domain.awaitSubSessions(p1, turnP1.execution, turnP1.execution.origin, [
+    c1.id,
+  ]);
+  const turnC1 = f.domain.claim()!;
+  assert.equal(turnC1.session.id, c1.id);
+  f.finish(turnC1);
+  // wakeParent cleared awaiting and queued continuation while turnP1 is still running.
+  assert.equal(f.store.require("sessions", p1.id).awaiting, undefined);
+  assert.equal(
+    f.store.list("executions", { sessionId: p1.id, status: "queued" }).length,
+    1,
+  );
+  // Parent turn now finishes successfully.
+  f.finish(turnP1);
+  const p1After = f.store.require("sessions", p1.id);
+  assert.equal(f.domain.awaitingTurn(p1After), true);
+  assert.equal(f.store.require("runs", r1.id).status, "started");
+  f.automations.tick(new Date());
+  assert.equal(f.store.require("runs", r1.id).status, "started");
+
+  // Concurrency slot is still held by r1.
+  const skipped = f.automations.runNow(owner, a.id, "race-run-busy");
+  assert.equal(skipped.status, "skipped");
+  assert.equal(skipped.reason, "busy");
+
+  // Continuation failure decides r1.
+  const contP1 = f.domain.claim()!;
+  assert.equal(contP1.session.id, p1.id);
+  f.domain.complete(contP1.execution.id, contP1.execution.leaseToken!, {
+    status: "failed",
+    output: "",
+    error: "Child follow-up failed",
+  });
+  assert.equal(f.store.require("runs", r1.id).status, "needs_owner");
+  assert.equal(f.store.require("runs", r1.id).reason, "turn failed");
+
+  // Run 2: same ordering, continuation succeeds.
+  const r2 = f.automations.runNow(owner, a.id, "race-run-2");
+  const p2 = f.store.require("sessions", r2.sessionId!);
+  const turnP2 = f.domain.claim()!;
+  assert.equal(turnP2.session.id, p2.id);
+  const c2 = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: p2.id,
+    prompt: "Child 2",
+    mode: "build",
+    intent: "edit",
+    requestId: "race-child-2",
+  });
+  f.domain.awaitSubSessions(p2, turnP2.execution, turnP2.execution.origin, [
+    c2.id,
+  ]);
+  const turnC2 = f.domain.claim()!;
+  assert.equal(turnC2.session.id, c2.id);
+  f.finish(turnC2);
+  f.finish(turnP2);
+  assert.equal(f.store.require("runs", r2.id).status, "started");
+  const contP2 = f.domain.claim()!;
+  assert.equal(contP2.session.id, p2.id);
+  f.finish(contP2);
+  assert.equal(f.store.require("runs", r2.id).status, "succeeded");
+});
+
+test("disabling an orchestration automation while a nested continuation is queued wakes the parent and frees the slot", (t) => {
+  const f = fixture(t);
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    capacity: 2,
+  });
+  const a = f.create({
+    grant: "build",
+    limits: { concurrent: 1, perDay: 5, maxDepth: 1 },
+    action: { prompt: "Coordinate nested work", mode: "orchestrate" },
+  });
+
+  // Case 1: automation stays disabled — paused nested continuation wakes parent,
+  // pauses parent's continuation, ends the run as needs_owner, and frees the slot.
+  const r1 = f.automations.runNow(owner, a.id, "f11-run-1");
+  const sessionA1 = f.store.require("sessions", r1.sessionId!);
+  const turnA1 = f.domain.claim()!;
+  assert.equal(turnA1.session.id, sessionA1.id);
+  const b1 = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: sessionA1.id,
+    prompt: "Nested orchestrator B1",
+    mode: "orchestrate",
+    intent: "discuss",
+    origin: turnA1.execution.origin,
+    requestId: "f11-b1",
+  });
+  assert.equal(
+    f.domain.awaitSubSessions(
+      sessionA1,
+      turnA1.execution,
+      turnA1.execution.origin,
+      [b1.id],
+    ),
+    true,
+  );
+  f.finish(turnA1);
+
+  const turnB1 = f.domain.claim()!;
+  assert.equal(turnB1.session.id, b1.id);
+  const c1 = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: b1.id,
+    prompt: "Worker C1",
+    mode: "build",
+    intent: "edit",
+    origin: turnB1.execution.origin,
+    requestId: "f11-c1",
+  });
+  assert.equal(
+    f.domain.awaitSubSessions(
+      f.store.require("sessions", b1.id),
+      turnB1.execution,
+      turnB1.execution.origin,
+      [c1.id],
+    ),
+    true,
+  );
+  // C1 finishes before B1 ends, queueing B1's continuation while B1 is working.
+  const turnC1 = f.domain.claim()!;
+  assert.equal(turnC1.session.id, c1.id);
+  f.finish(turnC1);
+  assert.equal(
+    f.store.list("executions", { sessionId: b1.id, status: "queued" }).length,
+    1,
+  );
+  // Disable the automation before B1's continuation is claimed, then finish B1.
+  f.automations.update(owner, a.id, { enabled: false });
+  f.finish(turnB1);
+  assert.equal(f.store.require("sessions", b1.id).status, "idle");
+  assert.ok(f.store.require("sessions", sessionA1.id).awaiting);
+
+  // Claim pauses B1's continuation and immediately wakes A1.
+  assert.equal(f.domain.claim(), null);
+  assert.equal(f.store.require("sessions", b1.id).status, "paused");
+  assert.equal(f.store.require("sessions", sessionA1.id).awaiting, undefined);
+  assert.equal(f.store.require("sessions", sessionA1.id).status, "queued");
+
+  // While still disabled, next claim pauses A1's continuation and ends r1.
+  assert.equal(f.domain.claim(), null);
+  assert.equal(f.store.require("runs", r1.id).status, "needs_owner");
+  assert.equal(f.store.require("runs", r1.id).reason, "automation changed");
+
+  // Re-enabling lets a new run start immediately (concurrency slot was freed).
+  f.automations.update(owner, a.id, { enabled: true });
+
+  // Case 2: re-enable right after B2 is paused and A2 wakes — A2 runs with paused report and succeeds.
+  const r2 = f.automations.runNow(owner, a.id, "f11-run-2");
+  assert.equal(r2.status, "started");
+  const sessionA2 = f.store.require("sessions", r2.sessionId!);
+  const turnA2 = f.domain.claim()!;
+  assert.equal(turnA2.session.id, sessionA2.id);
+  const b2 = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: sessionA2.id,
+    prompt: "Nested orchestrator B2",
+    mode: "orchestrate",
+    intent: "discuss",
+    origin: turnA2.execution.origin,
+    requestId: "f11-b2",
+  });
+  f.domain.awaitSubSessions(
+    sessionA2,
+    turnA2.execution,
+    turnA2.execution.origin,
+    [b2.id],
+  );
+  f.finish(turnA2);
+
+  const turnB2 = f.domain.claim()!;
+  assert.equal(turnB2.session.id, b2.id);
+  const c2 = f.domain.createSession(owner, {
+    projectId: f.project.id,
+    parentId: b2.id,
+    prompt: "Worker C2",
+    mode: "build",
+    intent: "edit",
+    origin: turnB2.execution.origin,
+    requestId: "f11-c2",
+  });
+  f.domain.awaitSubSessions(
+    f.store.require("sessions", b2.id),
+    turnB2.execution,
+    turnB2.execution.origin,
+    [c2.id],
+  );
+  const turnC2 = f.domain.claim()!;
+  assert.equal(turnC2.session.id, c2.id);
+  f.finish(turnC2);
+  f.automations.update(owner, a.id, { enabled: false });
+  f.finish(turnB2);
+  assert.equal(f.store.require("sessions", b2.id).status, "idle");
+  assert.equal(f.domain.claim(), null);
+  assert.equal(f.store.require("sessions", b2.id).status, "paused");
+  assert.equal(f.store.require("sessions", sessionA2.id).awaiting, undefined);
+
+  f.automations.update(owner, a.id, { enabled: true });
+  const contA2 = f.domain.claim()!;
+  assert.equal(contA2.session.id, sessionA2.id);
+  const reportMsg = f.store.require("messages", contA2.execution.messageId);
+  assert.equal(reportMsg.reports?.[0].outcome, "paused");
+  f.finish(contA2);
+  assert.equal(f.store.require("runs", r2.id).status, "succeeded");
 });

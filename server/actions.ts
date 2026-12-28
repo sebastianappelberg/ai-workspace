@@ -169,12 +169,18 @@ export function createActions(
   /** Prepares the runtime for the owner's manual editing. */
   async function prepareManual(s: Session) {
     store.transaction(() => {
+      const current = store.require("sessions", s.id);
+      ensure(
+        !current.orchestrate,
+        "Orchestration sessions have no runtime or editable files; use a sub-session",
+        409,
+      );
       store.put("environments", {
-        ...env(s),
+        ...env(current),
         status: "preparing",
         error: undefined,
       });
-      event(s, "environment.preparing", { id: s.id });
+      event(current, "environment.preparing", { id: current.id });
     });
     try {
       const { follow, ...report } = await call(s, "prepareManual");
@@ -556,6 +562,11 @@ export function createActions(
     const s = domain.session(id, owner);
     domain.ensureNotProving(s);
     if (action !== "sleep") {
+      ensure(
+        !s.orchestrate,
+        "Orchestration sessions have no runtime or data; use a sub-session",
+        409,
+      );
       domain.operations.request(s, action);
       return Promise.resolve(env(s));
     }
@@ -570,11 +581,21 @@ export function createActions(
   }
   function refreshPreview(owner: string, id: string): Promise<Environment> {
     const s = domain.session(id, owner);
+    ensure(
+      !s.orchestrate,
+      "Orchestration sessions have no preview; use a sub-session",
+      409,
+    );
     domain.operations.request(s, "refresh", { force: true });
     return Promise.resolve(env(s));
   }
   function saveData(owner: string, id: string): Promise<Environment> {
     const s = domain.session(id, owner);
+    ensure(
+      !s.orchestrate,
+      "Orchestration sessions have no project data; use a sub-session",
+      409,
+    );
     domain.project(s.projectId, owner);
     domain.operations.request(s, "save-data");
     return Promise.resolve(env(s));

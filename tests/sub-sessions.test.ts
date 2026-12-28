@@ -6,7 +6,9 @@ import { createSubSessions } from "../server/sub-sessions.ts";
 import { authorityOf } from "../server/authority.ts";
 import { turnNotification } from "../shared/notifications.ts";
 import { subSessionLimits, type Job } from "../shared/types.ts";
+import { terminalBlocked } from "../shared/terminal.ts";
 import { closeAfterTest, configured } from "./fixtures.ts";
+import { signals } from "../server/signals.ts";
 import { contextFor } from "../server/turn-context.ts";
 import { foldTree, sessionTree } from "../web/session-tree.ts";
 
@@ -466,7 +468,7 @@ test("a Plan turn reads, starts and awaits sub-sessions that only plan, and buil
   for (const action of ["resume", "merge_main", "open_draft_pr", "review_fix"])
     assert.throws(
       () => f.call(turn, action, { sessionId: built }),
-      /only from a Build turn/,
+      /only from a Build or Orchestrate turn/,
     );
   // It can await what it started: its continuation plans too.
   assert.deepEqual(
@@ -609,4 +611,891 @@ test("sub-sessions inherit the parent review model unless overridden", (t) => {
     String(overridden.result.sessionId),
   );
   assert.deepEqual(child2.reviewModel, explicitReview);
+});
+
+test("dedicated orchestration sessions run read-only, keep discuss intent, guard conversions and refuse direct delivery or shell", (t) => {
+  const f = setup(t);
+  const ws = f.domain.workspace("owner");
+  assert.throws(
+    () =>
+      f.domain.createSession("owner", {
+        projectId: ws.id,
+        prompt: "Coordinate everything",
+        requestId: "ws-orch",
+        mode: "orchestrate",
+      }),
+    /Workspace sessions use Plan or Build mode/,
+  );
+
+  const orch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Merge to main once ready",
+    requestId: "orch",
+    mode: "orchestrate",
+    typed: true,
+  });
+  assert.equal(orch.orchestrate, true);
+  assert.equal(f.domain.view(orch.id, "owner").session.orchestrate, true);
+  assert.match(terminalBlocked(orch)!, /Orchestration sessions have no shell/);
+  const [first] = f.queued(orch.id);
+  assert.equal(first.m.mode, "orchestrate");
+  assert.equal(first.m.intent, "discuss");
+  assert.equal(first.e.mode, "orchestrate");
+  assert.equal(first.e.editable, false);
+  // Direct delivery and Build messages are refused.
+  assert.throws(
+    () => f.domain.requestDelivery(orch.id, "owner"),
+    /deliver through their sub-sessions/,
+  );
+  assert.throws(
+    () => f.domain.requestMerge(orch.id, "owner", "orch-merge"),
+    /deliver through their sub-sessions/,
+  );
+  assert.throws(
+    () => f.domain.requestReviewFix(orch.id, "owner", "orch-rf"),
+    /deliver through their sub-sessions/,
+  );
+  assert.throws(
+    () =>
+      f.domain.message(orch.id, "owner", {
+        content: "Edit directly",
+        attachments: [],
+        requestId: "orch-build",
+        mode: "build",
+        typed: true,
+      }),
+    /make code changes through sub-sessions/,
+  );
+  // Omitted mode on an orchestration session defaults to orchestrate and keeps discuss intent.
+  f.domain.message(orch.id, "owner", {
+    content: "Merge to main",
+    attachments: [],
+    requestId: "orch-default-mode",
+    typed: true,
+  });
+  const second = f
+    .queued(orch.id)
+    .find((x) => x.m.content === "Merge to main")!;
+  assert.equal(second.m.mode, "orchestrate");
+  assert.equal(second.m.intent, "discuss");
+  assert.equal(second.e.mode, "orchestrate");
+  assert.equal(second.e.editable, false);
+
+  // Converting a Plan-only session to Orchestrate succeeds.
+  const planOnly = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan first",
+    requestId: "plan-only",
+    mode: "plan",
+    typed: true,
+  });
+  assert.equal(planOnly.orchestrate, undefined);
+  f.domain.message(planOnly.id, "owner", {
+    content: "Now orchestrate this",
+    attachments: [],
+    requestId: "convert-plan",
+    mode: "orchestrate",
+    typed: true,
+  });
+  assert.equal(f.store.require("sessions", planOnly.id).orchestrate, true);
+  // Converting a session with Build turns is refused.
+  assert.throws(
+    () =>
+      f.domain.message(f.parent.id, "owner", {
+        content: "Become orchestrator",
+        attachments: [],
+        requestId: "convert-build",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /without Build turns/,
+  );
+  // Converting under manual control or readOnly is refused.
+  const held = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan held",
+    requestId: "plan-held",
+    mode: "plan",
+    typed: true,
+  });
+  f.store.put("sessions", { ...held, writer: "owner" });
+  assert.throws(
+    () =>
+      f.domain.message(held.id, "owner", {
+        content: "Orchestrate",
+        attachments: [],
+        requestId: "convert-held",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /Release manual control/,
+  );
+  f.store.put("sessions", { ...held, writer: null, readOnly: true });
+  assert.throws(
+    () =>
+      f.domain.message(held.id, "owner", {
+        content: "Orchestrate",
+        attachments: [],
+        requestId: "convert-locked",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /read-only lock/,
+  );
+  // Converting with an open delivery is refused.
+  const delivering = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan delivering",
+    requestId: "plan-delivering",
+    mode: "plan",
+    typed: true,
+  });
+  f.domain.requestDelivery(delivering.id, "owner", undefined, "draft_pr");
+  assert.throws(
+    () =>
+      f.domain.message(delivering.id, "owner", {
+        content: "Orchestrate",
+        attachments: [],
+        requestId: "convert-delivery",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /open delivery/,
+  );
+});
+
+test("Orchestrate turns have full sessions powers, nested orchestrators, smart message defaults, cancel_delivery, error reads, and await in orchestrate mode", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+  const orch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Coordinate feature",
+    requestId: "orch-full",
+    mode: "orchestrate",
+    typed: true,
+  });
+  const turn = f.claim(orch.id);
+  assert.equal(turn.execution.editable, false);
+  assert.equal(turn.execution.mode, "orchestrate");
+
+  // start defaults to build and can spawn nested orchestrators.
+  const workerId = String(
+    f.call(turn, "start", { prompt: "Implement piece" }).result.sessionId,
+  );
+  const childOrchId = String(
+    f.call(turn, "start", { prompt: "Sub-coordinate", mode: "orchestrate" })
+      .result.sessionId,
+  );
+  assert.equal(f.queued(workerId)[0].m.mode, "build");
+  assert.equal(f.queued(workerId)[0].e.editable, true);
+  assert.equal(f.store.require("sessions", childOrchId).orchestrate, true);
+  assert.equal(f.queued(childOrchId)[0].m.mode, "orchestrate");
+  assert.equal(f.queued(childOrchId)[0].e.editable, false);
+
+  // message defaults to orchestrate when targeting an orchestration sub-session.
+  f.call(turn, "message", {
+    sessionId: childOrchId,
+    content: "Add another sub-task",
+  });
+  const msgToChildOrch = f
+    .queued(childOrchId)
+    .find((x) => x.m.content === "Add another sub-task")!;
+  assert.equal(msgToChildOrch.m.mode, "orchestrate");
+  assert.equal(msgToChildOrch.m.intent, "discuss");
+
+  // list marks orchestration sub-sessions.
+  const listed = f.call(turn, "list").result.sessions as {
+    id: string;
+    orchestrate?: boolean;
+  }[];
+  assert.equal(listed.find((s) => s.id === childOrchId)?.orchestrate, true);
+  assert.equal(listed.find((s) => s.id === workerId)?.orchestrate, undefined);
+  f.call(turn, "stop", { sessionId: childOrchId });
+
+  // await preserves orchestrate mode on continuation.
+  assert.deepEqual(
+    f.call(turn, "await", { sessionIds: [workerId] }).result.awaiting,
+    [workerId],
+  );
+  assert.equal(
+    f.store.require("sessions", orch.id).awaiting?.mode,
+    "orchestrate",
+  );
+  f.finish(turn, "Dispatched");
+
+  // Worker fails: read exposes the redacted error and await resumes orchestrator in orchestrate mode.
+  const workerTurn = f.claim(workerId);
+  f.domain.complete(workerTurn.execution.id, workerTurn.execution.leaseToken!, {
+    status: "failed",
+    output: "",
+    error: "Boom with token sk-1234567890abcdefghijklmnop",
+  });
+  const [continuation] = f.queued(orch.id);
+  assert.equal(continuation.m.mode, "orchestrate");
+  assert.equal(continuation.m.intent, "discuss");
+  assert.equal(continuation.e.mode, "orchestrate");
+  assert.equal(continuation.e.editable, false);
+
+  const resumed = f.claim(orch.id);
+  const readWorker = f.call(resumed, "read", { sessionId: workerId })
+    .result as {
+    error?: string;
+  };
+  assert.match(readWorker.error ?? "", /Boom/);
+  assert.doesNotMatch(readWorker.error ?? "", /sk-1234567890/);
+
+  // Delivery controls and cancel_delivery work from an Orchestrate turn.
+  f.call(resumed, "resume", { sessionId: workerId });
+  f.finish(f.claim(workerId));
+  f.call(resumed, "merge_main", { sessionId: workerId });
+  const delivery = f.domain.openDelivery(workerId)!;
+  assert.equal(delivery.mode, "merge_main");
+  // Block the delivery cleanly and cancel it via sessions tool.
+  for (const { e } of f.queued(workerId))
+    f.store.put("executions", { ...e, status: "failed" });
+  f.store.put("sessions", {
+    ...f.store.require("sessions", workerId),
+    status: "idle",
+  });
+  f.store.put("deliveries", { ...delivery, status: "blocked" });
+  const cancelled = f.call(resumed, "cancel_delivery", {
+    sessionId: workerId,
+  });
+  assert.equal(cancelled.result.status, "closed");
+  assert.equal(f.domain.openDelivery(workerId), undefined);
+
+  // retry_review checks the open delivery's actual mode.
+  const autoDelivery = f.domain.requestDelivery(
+    workerId,
+    "owner",
+    undefined,
+    "merge_main",
+  );
+  f.store.put("deliveries", { ...autoDelivery, status: "blocked" });
+  for (const { e } of f.queued(workerId))
+    f.store.put("executions", { ...e, status: "failed" });
+  f.store.put("sessions", {
+    ...f.store.require("sessions", workerId),
+    status: "idle",
+  });
+  f.store.put("automations", {
+    id: "auto-draft",
+    ownerId: "owner",
+    projectId: f.project.id,
+    name: "Draft only",
+    enabled: true,
+    trigger: { kind: "manual.run" },
+    action: { prompt: "Orchestrate", mode: "orchestrate" },
+    grant: "draft_pr",
+    limits: { concurrent: 1, perDay: 5, maxDepth: 1 },
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  f.store.put("executions", {
+    ...resumed.execution,
+    origin: {
+      kind: "automation",
+      automationId: "auto-draft",
+      runId: "r1",
+      grant: "draft_pr",
+      depth: 1,
+    },
+  });
+  assert.throws(
+    () => f.call(resumed, "retry_review", { sessionId: workerId }),
+    /doesn't allow merges to main/,
+  );
+  f.store.put("executions", { ...resumed.execution, origin: undefined });
+  f.call(resumed, "cancel_delivery", { sessionId: workerId });
+  f.finish(resumed);
+
+  // Read-only lock pauses queued orchestrate turns and blocks awaitingLimit.
+  const lockedOrch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Queued orchestrate",
+    requestId: "locked-orch",
+    mode: "orchestrate",
+    typed: true,
+  });
+  f.store.put("sessions", {
+    ...f.store.require("sessions", lockedOrch.id),
+    readOnly: true,
+  });
+  assert.equal(f.domain.claim(), null);
+  const paused = f.store.require("sessions", lockedOrch.id);
+  assert.equal(paused.status, "paused");
+  const [pausedExec] = f.store.list("executions", {
+    sessionId: lockedOrch.id,
+  });
+  assert.equal(pausedExec.status, "paused");
+  assert.match(pausedExec.error ?? "", /Read-only lock/);
+  f.store.put("executions", {
+    ...pausedExec,
+    retryAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.deepEqual(f.domain.awaitingLimit(paused), []);
+});
+
+test("a parent awaiting a nested orchestrator waits until the nested orchestrator's own await completes or is interrupted", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+  const orchA = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Top orchestrator",
+    requestId: "orch-a",
+    mode: "orchestrate",
+    typed: true,
+  });
+  const turnA = f.claim(orchA.id);
+  const orchB = String(
+    f.call(turnA, "start", {
+      prompt: "Nested orchestrator",
+      mode: "orchestrate",
+    }).result.sessionId,
+  );
+  assert.deepEqual(
+    f.call(turnA, "await", { sessionIds: [orchB] }).result.awaiting,
+    [orchB],
+  );
+  f.finish(turnA, "Waiting on B");
+
+  const turnB = f.claim(orchB);
+  const workerC = String(
+    f.call(turnB, "start", { prompt: "Worker C", mode: "build" }).result
+      .sessionId,
+  );
+  assert.deepEqual(
+    f.call(turnB, "await", { sessionIds: [workerC] }).result.awaiting,
+    [workerC],
+  );
+  f.finish(turnB, "Waiting on C");
+
+  // B is idle while awaiting C: A must NOT wake up yet.
+  assert.equal(f.store.require("sessions", orchB).status, "idle");
+  assert.ok(f.store.require("sessions", orchB).awaiting);
+  assert.equal(f.queued(orchA.id).length, 0);
+  assert.ok(f.store.require("sessions", orchA.id).awaiting);
+
+  // Calling await([B]) again while B is idle awaiting C keeps awaiting B.
+  assert.equal(
+    f.domain.awaitSubSessions(
+      f.store.require("sessions", orchA.id),
+      turnA.execution,
+      turnA.execution.origin,
+      [orchB],
+    ),
+    true,
+  );
+
+  // Finishing C wakes B, not A.
+  f.finish(f.claim(workerC), "C done");
+  assert.equal(f.queued(orchA.id).length, 0);
+  const contB = f.claim(orchB);
+  f.finish(contB, "B final summary");
+
+  // Now A wakes with B's final reply.
+  const [contA] = f.queued(orchA.id);
+  assert.equal(contA.m.mode, "orchestrate");
+  assert.match(contA.m.content, /B final summary/);
+  const runA2 = f.claim(orchA.id);
+
+  // Interrupting an idle nested orchestrator while it awaits wakes its parent immediately.
+  const orchB2 = String(
+    f.call(runA2, "start", { prompt: "Nested B2", mode: "orchestrate" }).result
+      .sessionId,
+  );
+  f.call(runA2, "await", { sessionIds: [orchB2] });
+  f.finish(runA2, "Waiting on B2");
+  const turnB2 = f.claim(orchB2);
+  const workerC2 = String(
+    f.call(turnB2, "start", { prompt: "Worker C2", mode: "build" }).result
+      .sessionId,
+  );
+  f.call(turnB2, "await", { sessionIds: [workerC2] });
+  f.finish(turnB2, "Waiting on C2");
+  assert.equal(f.store.require("sessions", orchB2).status, "idle");
+  assert.equal(f.queued(orchA.id).length, 0);
+
+  f.domain.interrupt(orchB2, "owner");
+  assert.equal(f.store.require("sessions", orchB2).awaiting, undefined);
+  const [wokenA] = f.queued(orchA.id);
+  assert.equal(wokenA.m.reports?.[0].outcome, "paused");
+});
+
+test("sessions with review-and-fix cycles, prepared environments, or open operations cannot convert to Orchestrate", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+
+  // F2: standalone review_fix blocks conversion while queued, running, and paused.
+  const reviewing = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan first",
+    requestId: "plan-review-fix",
+    mode: "plan",
+    typed: true,
+  });
+  f.finish(f.claim(reviewing.id));
+  f.domain.requestReviewFix(reviewing.id, "owner", "rf-1");
+  assert.throws(
+    () =>
+      f.domain.message(reviewing.id, "owner", {
+        content: "Become orchestrator",
+        attachments: [],
+        requestId: "convert-rf-queued",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /without Build turns or reviews/,
+  );
+  const reviewJob = f.claim(reviewing.id);
+  assert.throws(
+    () =>
+      f.domain.message(reviewing.id, "owner", {
+        content: "Become orchestrator",
+        attachments: [],
+        requestId: "convert-rf-running",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /without Build turns or reviews/,
+  );
+  // Defense in depth: even if orchestrate were set before the review finished,
+  // complete() must not enqueue an editable repair.
+  f.store.put("sessions", {
+    ...f.store.require("sessions", reviewing.id),
+    orchestrate: true,
+  });
+  f.domain.complete(reviewJob.execution.id, reviewJob.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Found a blocker",
+    review: {
+      passed: false,
+      findings: ["F1 (P1): Bug"],
+      summary: "Blocker found",
+      items: [
+        {
+          id: "F1",
+          severity: "P1",
+          introduced: true,
+          text: "Bug",
+          evidence: "Lines 1-2",
+        },
+      ],
+      notes: [],
+      validation: [],
+    },
+  });
+  assert.equal(f.queued(reviewing.id).length, 0);
+
+  // F4: sleeping with no services stays convertible.
+  const sleeping = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan sleeping",
+    requestId: "plan-sleeping",
+    mode: "plan",
+    typed: true,
+  });
+  f.store.put("environments", {
+    ...f.store.require("environments", sleeping.id),
+    status: "sleeping",
+    services: [],
+  });
+  f.domain.message(sleeping.id, "owner", {
+    content: "Convert sleeping plan",
+    attachments: [],
+    requestId: "convert-sleeping",
+    mode: "orchestrate",
+    typed: true,
+  });
+  assert.equal(f.store.require("sessions", sleeping.id).orchestrate, true);
+  f.finish(f.claim(sleeping.id));
+  f.finish(f.claim(sleeping.id));
+
+  // F4: ready, preparing, populated services, or an open operation all refuse conversion.
+  const cases: [
+    string,
+    {
+      status: "ready" | "preparing" | "sleeping";
+      services?: { port: number; target: string }[];
+    },
+  ][] = [
+    ["ready", { status: "ready" }],
+    ["preparing", { status: "preparing" }],
+    [
+      "services",
+      {
+        status: "sleeping",
+        services: [{ port: 3080, target: "http://127.0.0.1:3080" }],
+      },
+    ],
+  ];
+  for (const [label, envPatch] of cases) {
+    const candidate = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      prompt: `Plan ${label}`,
+      requestId: `plan-env-${label}`,
+      mode: "plan",
+      typed: true,
+    });
+    f.store.put("environments", {
+      ...f.store.require("environments", candidate.id),
+      ...envPatch,
+    });
+    assert.throws(
+      () =>
+        f.domain.message(candidate.id, "owner", {
+          content: "Become orchestrator",
+          attachments: [],
+          requestId: `convert-env-${label}`,
+          mode: "orchestrate",
+          typed: true,
+        }),
+      /prepared environment or pending environment operation/,
+      label,
+    );
+    f.finish(f.claim(candidate.id));
+  }
+  const withOp = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan with op",
+    requestId: "plan-env-op",
+    mode: "plan",
+    typed: true,
+  });
+  f.finish(f.claim(withOp.id));
+  const withOpQueued = f.domain.operations.request(
+    f.store.require("sessions", withOp.id),
+    "prepare",
+  );
+  assert.throws(
+    () =>
+      f.domain.message(withOp.id, "owner", {
+        content: "Become orchestrator",
+        attachments: [],
+        requestId: "convert-env-op",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /prepared environment or pending environment operation/,
+  );
+  f.store.put("operations", { ...withOpQueued, status: "failed" });
+
+  // F4: standalone plain review blocks conversion while queued, running, and after completing.
+  const plainReview = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan before plain review",
+    requestId: "plan-plain-review",
+    mode: "plan",
+    typed: true,
+  });
+  f.finish(f.claim(plainReview.id));
+  f.domain.message(plainReview.id, "owner", {
+    content: "Review this",
+    attachments: [],
+    requestId: "plain-review-msg",
+    mode: "plan",
+    intent: "review",
+    typed: true,
+  });
+  const [queuedReview] = f.queued(plainReview.id);
+  assert.equal(queuedReview.e.kind, "review");
+  assert.equal(queuedReview.e.editable, false);
+  assert.equal(queuedReview.e.reviewAndFix, false);
+  assert.throws(
+    () =>
+      f.domain.message(plainReview.id, "owner", {
+        content: "Become orchestrator",
+        attachments: [],
+        requestId: "convert-plain-review-queued",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /without Build turns or reviews/,
+  );
+  const plainReviewJob = f.claim(plainReview.id);
+  assert.throws(
+    () =>
+      f.domain.message(plainReview.id, "owner", {
+        content: "Become orchestrator",
+        attachments: [],
+        requestId: "convert-plain-review-running",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /without Build turns or reviews/,
+  );
+  f.finish(plainReviewJob, "Looks good");
+  assert.throws(
+    () =>
+      f.domain.message(plainReview.id, "owner", {
+        content: "Become orchestrator",
+        attachments: [],
+        requestId: "convert-plain-review-done",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /without Build turns or reviews/,
+  );
+
+  // F4: operations.request refuses non-repository-read ops on orchestration sessions,
+  // and claimWork fails any queued non-repository-read op if orchestrate is set later.
+  const orchOp = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Orchestrate without ops",
+    requestId: "orch-no-ops",
+    mode: "orchestrate",
+    typed: true,
+  });
+  f.finish(f.claim(orchOp.id));
+  const orchSession = f.store.require("sessions", orchOp.id);
+  assert.throws(
+    () =>
+      f.domain.operations.request(orchSession, "prove", {
+        definition: f.store.require("environments", orchOp.id).definition,
+        base: "{}",
+      }),
+    /Orchestration sessions have no runtime/,
+  );
+  assert.throws(
+    () => f.domain.operations.request(orchSession, "prepare"),
+    /Orchestration sessions have no runtime/,
+  );
+
+  const raceOp = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan then queued op",
+    requestId: "plan-race-op",
+    mode: "plan",
+    typed: true,
+  });
+  f.finish(f.claim(raceOp.id));
+  const queuedOp = f.domain.operations.request(
+    f.store.require("sessions", raceOp.id),
+    "prepare",
+  );
+  // Defense in depth: even if orchestrate were set with a queued op, claimWork fails it.
+  f.store.put("sessions", {
+    ...f.store.require("sessions", raceOp.id),
+    orchestrate: true,
+  });
+  assert.equal(f.domain.claimWork(), null);
+  const failedOp = f.store.require("operations", queuedOp.id);
+  assert.equal(failedOp.status, "failed");
+  assert.match(failedOp.error ?? "", /Orchestration sessions have no runtime/);
+});
+
+test("non-editable Build discussion turns record plan mode and stay read-only after awaiting a sub-session", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+
+  f.domain.message(f.parent.id, "owner", {
+    content: "Discuss options only",
+    attachments: [],
+    requestId: "build-discuss-msg",
+    mode: "build",
+    intent: "discuss",
+    typed: true,
+  });
+  const discussTurn = f.claim(f.parent.id);
+  assert.equal(discussTurn.execution.editable, false);
+  assert.equal(discussTurn.execution.mode, "plan");
+
+  const childId = String(
+    f.call(discussTurn, "start", { prompt: "Research option", mode: "plan" })
+      .result.sessionId,
+  );
+  assert.deepEqual(
+    f.call(discussTurn, "await", { sessionIds: [childId] }).result.awaiting,
+    [childId],
+  );
+  assert.equal(f.store.require("sessions", f.parent.id).awaiting?.mode, "plan");
+
+  f.finish(discussTurn, "Waiting on research");
+  f.finish(f.claim(childId), "Research complete");
+
+  const [cont] = f.queued(f.parent.id);
+  assert.equal(cont.m.mode, "plan");
+  assert.equal(cont.m.intent, "discuss");
+  assert.equal(cont.e.editable, false);
+  assert.equal(cont.e.mode, "plan");
+  f.finish(f.claim(f.parent.id), "Done discussing");
+
+  // Defense in depth: awaitSubSessions derives mode from editability even if an
+  // execution record carries editable: false with mode: "build".
+  const child2 = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    parentId: f.parent.id,
+    prompt: "Second plan child",
+    mode: "plan",
+    intent: "discuss",
+    requestId: "child2-defense",
+  });
+  const forgedExec = {
+    ...discussTurn.execution,
+    editable: false,
+    mode: "build" as const,
+  };
+  assert.equal(
+    f.domain.awaitSubSessions(
+      f.store.require("sessions", f.parent.id),
+      forgedExec,
+      forgedExec.origin,
+      [child2.id],
+    ),
+    true,
+  );
+  assert.equal(f.store.require("sessions", f.parent.id).awaiting?.mode, "plan");
+});
+
+test("sleeping Plan sessions allow conversion after following main but refuse manual-edit checkpoints even if restored", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+  const baseA = "a".repeat(40);
+  const baseB = "b".repeat(40);
+  const editRev = "c".repeat(40);
+
+  // Pure Plan session that followed main from baseA to baseB stays convertible.
+  const followed = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan that followed main",
+    requestId: "plan-followed-main",
+    mode: "plan",
+    typed: true,
+  });
+  f.finish(f.claim(followed.id));
+  const followedSession = f.store.require("sessions", followed.id);
+  f.domain.checkpoint(followedSession, {
+    revision: baseA,
+    baseRevision: baseA,
+    label: "Session start",
+  });
+  f.domain.checkpoint(followedSession, {
+    revision: baseB,
+    baseRevision: baseB,
+    label: "Update from main",
+  });
+  f.store.put("environments", {
+    ...f.store.require("environments", followed.id),
+    status: "sleeping",
+    services: [],
+    baseRevision: baseB,
+    revision: baseB,
+  });
+  f.domain.message(followed.id, "owner", {
+    content: "Orchestrate now",
+    attachments: [],
+    requestId: "convert-followed-main",
+    mode: "orchestrate",
+    typed: true,
+  });
+  assert.equal(f.store.require("sessions", followed.id).orchestrate, true);
+  f.finish(f.claim(followed.id));
+
+  // Plan session with a manual-edit checkpoint refuses conversion even if restored back to base.
+  const restored = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Plan with restored manual edit",
+    requestId: "plan-restored-edit",
+    mode: "plan",
+    typed: true,
+  });
+  f.finish(f.claim(restored.id));
+  const restoredSession = f.store.require("sessions", restored.id);
+  f.domain.checkpoint(restoredSession, {
+    revision: editRev,
+    baseRevision: baseA,
+    label: "After manual editing",
+  });
+  f.store.put("environments", {
+    ...f.store.require("environments", restored.id),
+    status: "sleeping",
+    services: [],
+    baseRevision: baseA,
+    revision: baseA,
+  });
+  assert.throws(
+    () =>
+      f.domain.message(restored.id, "owner", {
+        content: "Orchestrate after restore",
+        attachments: [],
+        requestId: "convert-restored-edit",
+        mode: "orchestrate",
+        typed: true,
+      }),
+    /without code changes/,
+  );
+  assert.equal(f.store.require("sessions", restored.id).orchestrate, undefined);
+});
+
+test("pausing a held continuation on an idle or review nested orchestrator emits turn.needs_owner and wakes its parent", (t) => {
+  const f = setup(t);
+  const emitted: { kind: string; sessionId?: string; status?: string }[] = [];
+  signals(f.store).subscribe("test-f11", (s) => {
+    if (s.kind === "turn.needs_owner")
+      emitted.push({
+        kind: s.kind,
+        sessionId: s.sessionId,
+        status: s.facts.status,
+      });
+  });
+
+  f.finish(f.claim(f.parent.id));
+  for (const status of ["idle", "review"] as const) {
+    const child = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      parentId: f.parent.id,
+      prompt: `Nested ${status}`,
+      mode: "orchestrate",
+      intent: "discuss",
+      requestId: `nested-${status}`,
+    });
+    f.finish(f.claim(child.id));
+
+    f.domain.message(f.parent.id, "owner", {
+      content: `Wait on ${status}`,
+      attachments: [],
+      requestId: `parent-wait-${status}`,
+      mode: "build",
+      typed: true,
+    });
+    const parentTurn = f.claim(f.parent.id);
+    f.domain.message(child.id, "owner", {
+      content: "Queued orchestrate continuation",
+      attachments: [],
+      requestId: `queued-cont-${status}`,
+      mode: "orchestrate",
+      intent: "discuss",
+      typed: true,
+    });
+    assert.equal(
+      f.domain.awaitSubSessions(
+        f.store.require("sessions", f.parent.id),
+        parentTurn.execution,
+        parentTurn.execution.origin,
+        [child.id],
+      ),
+      true,
+    );
+    f.finish(parentTurn);
+    f.store.put("sessions", {
+      ...f.store.require("sessions", child.id),
+      status,
+      readOnly: true,
+    });
+
+    assert.equal(f.domain.claim(), null);
+    assert.equal(f.store.require("sessions", child.id).status, "paused");
+    assert.ok(
+      emitted.some(
+        (e) =>
+          e.kind === "turn.needs_owner" &&
+          e.sessionId === child.id &&
+          e.status === "paused",
+      ),
+    );
+    assert.equal(f.store.require("sessions", f.parent.id).awaiting, undefined);
+    const [woken] = f.queued(f.parent.id);
+    assert.equal(woken.m.reports?.[0].outcome, "paused");
+    f.finish(f.claim(f.parent.id));
+  }
 });

@@ -97,6 +97,22 @@ function allowed(kind: Operation["kind"], s: Session) {
 }
 
 export function createOperations(store: Store, domain: OperationsHost) {
+  const configuring = new Set<string>();
+  const isConfiguring = (sessionId: string) => configuring.has(sessionId);
+  function beginConfigure(sessionId: string) {
+    ensure(
+      !configuring.has(sessionId),
+      "The environment is being configured; wait for it to finish",
+      409,
+    );
+    configuring.add(sessionId);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      configuring.delete(sessionId);
+    };
+  }
   const env = (id: string) => store.require("environments", id);
   function open(sessionId: string): Operation | undefined {
     for (const status of ["running", "queued"] as const) {
@@ -108,6 +124,11 @@ export function createOperations(store: Store, domain: OperationsHost) {
   }
   /** Refuses another change to the session while an operation is open. */
   function ensureIdle(s: Session) {
+    ensure(
+      !configuring.has(s.id),
+      "The environment is being configured; wait for it to finish",
+      409,
+    );
     const op = open(s.id);
     ensure(!op, op ? busy[op.kind] : "", 409);
   }
@@ -121,9 +142,15 @@ export function createOperations(store: Store, domain: OperationsHost) {
     input: Record<string, unknown> = {},
   ) {
     return store.transaction(() => {
-      ensureIdle(s);
+      const current = store.require("sessions", s.id);
       ensure(
-        allowed(kind, store.require("sessions", s.id)),
+        kind === "repository-read" || !current.orchestrate,
+        "Orchestration sessions have no runtime, preview, or data; use a sub-session",
+        409,
+      );
+      ensureIdle(current);
+      ensure(
+        allowed(kind, current),
         kind === "refresh"
           ? "Stop active work before rebuilding preview"
           : kind === "reset-data"
@@ -202,6 +229,15 @@ export function createOperations(store: Store, domain: OperationsHost) {
           });
           continue;
         }
+      }
+      if (op.kind !== "repository-read" && configuring.has(op.sessionId))
+        continue;
+      if (op.kind !== "repository-read" && s.orchestrate) {
+        finish(op, {
+          status: "failed",
+          error: "Orchestration sessions have no runtime, preview, or data",
+        });
+        continue;
       }
       if (!allowed(op.kind, s)) {
         // The session changed hands since the request: tell the owner.
@@ -445,7 +481,7 @@ export function createOperations(store: Store, domain: OperationsHost) {
       return;
     }
     const session = store.require("sessions", s.id);
-    if (!session.readOnly && !session.archivedAt)
+    if (!session.readOnly && !session.archivedAt && !session.orchestrate)
       domain.enqueue(
         session,
         domain.systemMessage(
@@ -457,6 +493,16 @@ export function createOperations(store: Store, domain: OperationsHost) {
       );
   }
 
-  return { open, ensureIdle, request, claim, heartbeat, complete, recover };
+  return {
+    open,
+    isConfiguring,
+    beginConfigure,
+    ensureIdle,
+    request,
+    claim,
+    heartbeat,
+    complete,
+    recover,
+  };
 }
 export type Operations = ReturnType<typeof createOperations>;

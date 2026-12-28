@@ -672,3 +672,50 @@ test("contextFor reports exact UTF-16 truncation and tails for emoji and embedde
     store.close();
   }
 });
+
+test("orchestrate sessions get their own focused prompt without edit, preview, or environment instructions", () => {
+  const j = job();
+  j.session.orchestrate = true;
+  j.execution.editable = false;
+  j.execution.mode = "orchestrate";
+  const ctx = contextFor(j, {}, {});
+  assert.equal(ctx.session.orchestrate, true);
+  assert.equal(ctx.execution.mode, "orchestrate");
+  assert.equal(withoutRuntime(j), true);
+  assert.equal(tunesEnvironment(j), false);
+  const activePrompt = promptFor(j);
+  assert.match(activePrompt, /dedicated orchestration session/);
+  assert.match(activePrompt, /mode\?:plan\|build\|orchestrate/);
+  assert.match(activePrompt, /cancel_delivery/);
+  assert.match(activePrompt, /non-blocking/);
+  assert.match(activePrompt, /concurrently/);
+  assert.match(activePrompt, /finish quietly/);
+  assert.match(activePrompt, /waitsToLand/);
+  for (const noise of [
+    /wait_preview/,
+    /0\.0\.0\.0/,
+    /operation environment/,
+    /operation validate/,
+    /operation command/,
+    /commit_message/,
+    /operation summary/,
+    /resolve_conflicts/,
+  ])
+    assert.doesNotMatch(activePrompt, noise);
+
+  j.execution.mode = "plan";
+  const planPrompt = promptFor(j);
+  assert.match(planPrompt, /In this Plan turn/);
+  assert.match(planPrompt, /Orchestrate mode/);
+  assert.doesNotMatch(planPrompt, /merge_main/);
+
+  j.execution.mode = "orchestrate";
+  j.session.readOnly = true;
+  const lockedPrompt = promptFor(j);
+  assert.match(lockedPrompt, /read-only lock is enabled/);
+  assert.doesNotMatch(lockedPrompt, /start \{prompt/);
+
+  // Defense in depth: orchestration sessions never start a runtime, even for reviews.
+  j.execution.kind = "review";
+  assert.equal(withoutRuntime(j), true);
+});

@@ -31,12 +31,14 @@ export function createReports(
 ) {
   /**
    * Whether a sub-session has stopped, as an await counts it: archived,
-   * waiting on the owner, or neither working nor delivering.
+   * waiting on the owner, or neither working, awaiting its own sub-sessions,
+   * nor delivering.
    */
   function subSessionStopped(s: Session) {
     if (s.archivedAt || ["paused", "question", "blocked"].includes(s.status))
       return true;
-    if (s.status === "queued" || s.status === "working") return false;
+    if (s.status === "queued" || s.status === "working" || s.awaiting)
+      return false;
     if (
       store.list("executions", {
         sessionId: s.id,
@@ -325,7 +327,11 @@ export function createReports(
           sessionIds: ids,
           requestedAt: now(),
           executionId: e.id,
-          mode: e.editable ? "build" : "plan",
+          mode: e.editable
+            ? "build"
+            : current.orchestrate && e.mode === "orchestrate"
+              ? "orchestrate"
+              : "plan",
           ...(origin && { origin }),
         },
       });

@@ -7,6 +7,7 @@ import type {
   Model,
   Project,
   RunView,
+  TurnMode,
 } from "../shared/types.ts";
 import { grants } from "../shared/types.ts";
 import {
@@ -31,6 +32,13 @@ const grantLabels: Record<Grant, string> = {
   review_fix: "Build, then review and fix",
   draft_pr: "Build, then open a draft PR",
   merge_main: "Build, then merge to main",
+};
+const orchestrateGrantLabels: Record<Grant, string> = {
+  read: "Read and report",
+  build: "Orchestrate: start and steer sub-sessions",
+  review_fix: "Orchestrate, and review and fix sub-sessions",
+  draft_pr: "Orchestrate, and open draft PRs for sub-sessions",
+  merge_main: "Orchestrate, and merge sub-sessions to main",
 };
 /** In the Workspace, a run builds nothing itself: it coordinates. */
 const workspaceGrantLabels: Record<Grant, string> = {
@@ -59,6 +67,7 @@ type Draft = {
   cron: string;
   tz: string;
   prompt: string;
+  mode: TurnMode;
   grant: Grant;
   enabled: boolean;
   concurrent: number;
@@ -76,6 +85,7 @@ const draftOf = (a?: AutomationView): Draft => ({
     Intl.DateTimeFormat().resolvedOptions().timeZone ??
     "UTC",
   prompt: a?.action.prompt ?? "",
+  mode: a?.action.mode ?? "build",
   grant: a?.grant ?? "build",
   enabled: a?.enabled ?? true,
   concurrent: a?.limits.concurrent ?? 1,
@@ -174,7 +184,11 @@ function Editor({
           : []),
       ]
     : triggerKinds;
-  const labels = workspace ? workspaceGrantLabels : grantLabels;
+  const labels = workspace
+    ? workspaceGrantLabels
+    : d.mode === "orchestrate" && d.grant !== "read"
+      ? orchestrateGrantLabels
+      : grantLabels;
   // The editor has no field for a trigger's filter: it keeps the one set
   // through the API or the Workspace while the trigger stays the same.
   const filter =
@@ -198,9 +212,14 @@ function Editor({
             d.trigger === "schedule.fired" && {
               schedule: { cron: d.cron, tz: d.tz },
             }),
-          // The grant decides the mode: Plan to read, Build for the rest.
+          // The grant decides Plan for read; otherwise Build or Orchestrate.
           action: {
             prompt: d.prompt,
+            ...(!workspace &&
+              !builtIn &&
+              d.grant !== "read" && {
+                mode: d.mode === "orchestrate" ? "orchestrate" : "build",
+              }),
             ...(d.model
               ? { model: d.model }
               : automation
@@ -276,6 +295,20 @@ function Editor({
           onChange={(prompt) => set({ prompt })}
         />
       </label>
+      {!workspace && !builtIn && d.grant !== "read" && (
+        <label>
+          Session mode
+          <select
+            value={d.mode === "orchestrate" ? "orchestrate" : "build"}
+            onChange={(e) => set({ mode: e.target.value as TurnMode })}
+          >
+            <option value="build">Build: edits code directly</option>
+            <option value="orchestrate">
+              Orchestrate: delegates via sub-sessions
+            </option>
+          </select>
+        </label>
+      )}
       <label>
         Each run may
         <select
@@ -561,9 +594,11 @@ export function Automations({
                         : ""}{" "}
                       ·{" "}
                       {
-                        (project.scope ? workspaceGrantLabels : grantLabels)[
-                          a.grant
-                        ]
+                        (project.scope
+                          ? workspaceGrantLabels
+                          : a.action.mode === "orchestrate"
+                            ? orchestrateGrantLabels
+                            : grantLabels)[a.grant]
                       }
                       {!a.enabled && " · Off"}
                     </span>

@@ -146,11 +146,16 @@ export function afterTurn(
      */
     resumes?: boolean;
     /**
-     * The run works in a Workspace session, which has no code of its own:
-     * it delivers other sessions' work through its tools, each delivery
-     * held to the run's grant, so its own turn ends the run.
+     * The run works in a Workspace or orchestration session, which has no code
+     * of its own: it delivers other sessions' work through its tools, each
+     * delivery held to the run's grant, so its own turn ends the run.
      */
     coordinates?: boolean;
+    /**
+     * The run's session is awaiting sub-sessions or already has a queued turn
+     * ready to start; wait until they stop.
+     */
+    awaiting?: boolean;
   } = {},
 ): Next {
   if (runFinished(run)) return { kind: "wait" };
@@ -180,6 +185,7 @@ export function afterTurn(
     return { kind: "finish", status: "needs_owner", reason: "question" };
   if (turn.outcome === "failed" || turn.status === "blocked")
     return { kind: "finish", status: "needs_owner", reason: "turn failed" };
+  if (how.awaiting) return { kind: "wait" };
   // A review and fix ends with its last review: findings it still reports
   // are the owner's to decide.
   if (run.requested === "review_fix")

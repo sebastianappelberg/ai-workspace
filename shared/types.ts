@@ -4,7 +4,7 @@ import type { ConnectionTables } from "../contract/connections.ts";
 import type { Signal, TriggerKind, UntrustedPart } from "./signals.ts";
 import { harnessIds, type HarnessId } from "./harnesses.ts";
 export type Provider = HarnessId;
-export type TurnMode = "plan" | "build";
+export type TurnMode = "plan" | "build" | "orchestrate";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export const idSchema = z.string().regex(/^[a-zA-Z0-9-]{1,100}$/);
 export const modelSchema = z.object({
@@ -218,6 +218,8 @@ export interface Session extends Entity {
   reportTurn?: boolean;
   /** Tokens spent naming the session. */
   titleUsage?: TokenUsage;
+  /** Dedicated orchestration session: /repo is read-only, no runtime starts, and code changes go through sub-sessions. */
+  orchestrate?: true;
 }
 /** What the session list shows and alerts need of a session's open delivery. */
 export interface DeliverySignal {
@@ -491,6 +493,8 @@ export interface Execution extends Entity {
   kind: "turn" | "review" | "repair" | "integration" | "test";
   integrationReply?: boolean;
   editable: boolean;
+  /** Turn mode recorded when queued (defaults to editable ? "build" : "plan" for older records). */
+  mode?: TurnMode;
   sessionIdNative?: string;
   parentExecutionId?: string;
   deliveryId?: string;

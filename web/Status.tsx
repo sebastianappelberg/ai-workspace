@@ -1,4 +1,4 @@
-import { Hammer, MessageSquare } from "lucide-react";
+import { Hammer, MessageSquare, Network } from "lucide-react";
 import type {
   Delivery,
   Environment,
@@ -117,12 +117,40 @@ export function SubSessionReports({
   );
 }
 
+const modeLabels: Record<TurnMode, string> = {
+  plan: "Plan",
+  build: "Build",
+  orchestrate: "Orchestrate",
+};
+const modeIcons: Record<TurnMode, typeof MessageSquare> = {
+  plan: MessageSquare,
+  build: Hammer,
+  orchestrate: Network,
+};
+const modeDescriptions: Record<TurnMode, string> = {
+  plan: "Plan: discuss without changing code",
+  build: "Build: code changes allowed",
+  orchestrate:
+    "Orchestrate: delegate code changes and deliveries to sub-sessions",
+};
+const defaultModes: readonly TurnMode[] = ["plan", "build"];
+
+export function nextMode(
+  mode: TurnMode,
+  modes: readonly TurnMode[] = defaultModes,
+): TurnMode {
+  const index = modes.indexOf(mode);
+  return modes[(index + 1) % modes.length] ?? modes[0] ?? "plan";
+}
+
 export function ModeToggle({
   mode,
+  modes = defaultModes,
   locked,
   onChange,
 }: {
   mode: TurnMode;
+  modes?: readonly TurnMode[];
   locked?: boolean;
   onChange: (mode: TurnMode) => void;
 }) {
@@ -130,18 +158,18 @@ export function ModeToggle({
     <button
       type="button"
       className="mode-toggle"
-      aria-label={`Turn mode: ${mode === "plan" ? "Plan" : "Build"}`}
-      aria-pressed={mode === "plan"}
+      aria-label={`Turn mode: ${modeLabels[mode]}`}
+      aria-pressed={mode !== "build"}
       disabled={locked}
       title={
         locked
-          ? "Session is locked read-only. Unlock it in Session context → Advanced settings to build."
-          : `${mode === "plan" ? "Plan: discuss without changing code" : "Build: code changes allowed"}. Shift+Tab switches the next turn’s mode.`
+          ? "Session is locked read-only. Unlock it in Session context → Advanced settings to continue."
+          : `${modeDescriptions[mode]}. Shift+Tab switches the next turn’s mode.`
       }
-      onClick={() => onChange(mode === "plan" ? "build" : "plan")}
+      onClick={() => onChange(nextMode(mode, modes))}
     >
-      <Icon icon={mode === "plan" ? MessageSquare : Hammer} />
-      {mode === "plan" ? "Plan" : "Build"}
+      <Icon icon={modeIcons[mode]} />
+      {modeLabels[mode]}
       <kbd>⇧ Tab</kbd>
     </button>
   );

@@ -9,6 +9,7 @@ export function createPreviews(store: Store, gateway?: Gateway) {
   const starts = new Map<string, Promise<{ waiting: boolean }>>();
   /** A request with access, or the owner looking at the panel. */
   function use(id: string) {
+    if (store.get("sessions", id)?.orchestrate) return;
     const environment = store.get("environments", id);
     if (!environment) return;
     const at = now();
@@ -23,6 +24,12 @@ export function createPreviews(store: Store, gateway?: Gateway) {
    * asks. Simultaneous requests share one call, and the worker one start.
    */
   function start(id: string, retry = false): Promise<{ waiting: boolean }> {
+    const session: Session = store.require("sessions", id);
+    ensure(
+      !session.orchestrate,
+      "Orchestration sessions have no preview; use a sub-session",
+      409,
+    );
     const environment = store.require("environments", id);
     ensure(
       environment.status === "ready",
@@ -36,7 +43,6 @@ export function createPreviews(store: Store, gateway?: Gateway) {
       !gateway
     )
       return Promise.resolve({ waiting: false });
-    const session: Session = store.require("sessions", id);
     const started =
       starts.get(id) ??
       (

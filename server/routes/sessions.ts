@@ -42,7 +42,7 @@ export function registerSessionRoutes(app: App, deps: AppDeps) {
         model: modelSchema.optional(),
         reviewModel: modelSchema.optional(),
         readOnly: z.boolean().optional(),
-        mode: z.enum(["plan", "build"]).optional(),
+        mode: z.enum(["plan", "build", "orchestrate"]).optional(),
         requestId: z.string().min(1).max(100),
       })
       .parse(await c.req.json());
@@ -107,7 +107,7 @@ export function registerSessionRoutes(app: App, deps: AppDeps) {
               "merge",
             ])
             .optional(),
-          mode: z.enum(["plan", "build"]).optional(),
+          mode: z.enum(["plan", "build", "orchestrate"]).optional(),
           restore: z.boolean().optional(),
         })
         .parse(await c.req.json());

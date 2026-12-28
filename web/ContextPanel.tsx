@@ -161,6 +161,7 @@ export function ContextPanel({
 }) {
   const { session: s, environment: e } = view;
   const isWorkspace = !!project.scope;
+  const hasRuntime = !isWorkspace && !s.orchestrate;
   const [diagnostics, setDiagnostics] = useState("");
   return (
     <div className="context-panel">
@@ -170,7 +171,7 @@ export function ContextPanel({
         selection controls what is supplied next; deselecting a document doesn’t
         erase earlier conversation context.
       </p>
-      {!isWorkspace && (
+      {hasRuntime && (
         <>
           <details>
             <summary>Session environment</summary>
@@ -214,14 +215,16 @@ export function ContextPanel({
               </table>
             </details>
           )}
-          <p className="hint">
-            {s.sourceId
-              ? project.sources.find((r) => r.id === s.sourceId)?.name
-              : "Workspace without a repository"}
-          </p>
         </>
       )}
-      {!isWorkspace && <ResourcePanel path={path} />}
+      {!isWorkspace && (
+        <p className="hint">
+          {s.sourceId
+            ? project.sources.find((r) => r.id === s.sourceId)?.name
+            : "Workspace without a repository"}
+        </p>
+      )}
+      {hasRuntime && <ResourcePanel path={path} />}
       <TokenUsagePanel view={view} />
       <details>
         <summary>Advanced settings</summary>
@@ -241,8 +244,9 @@ export function ContextPanel({
           Read-only lock
         </label>
         <p className="hint">
-          Prevent code changes, manual editing, and delivery for this session
-          across clients. Unlock it to use Build mode again.
+          {s.orchestrate
+            ? "Prevent starting, steering, or delivering sub-sessions across clients. Unlock it to use Orchestrate mode again."
+            : "Prevent code changes, manual editing, and delivery for this session across clients. Unlock it to use Build mode again."}
         </p>
       </details>
       <details>
@@ -304,7 +308,7 @@ export function ContextPanel({
         </button>
         <pre>{diagnostics}</pre>
       </details>
-      {!isWorkspace && (
+      {hasRuntime && (
         <details className="project-data">
           <summary>Project data</summary>
           <p>

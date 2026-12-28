@@ -450,7 +450,7 @@ export function createWorkspaceWrites(
           projectId: idSchema,
           sourceId: idSchema.optional(),
           prompt: z.string().trim().min(1).max(100_000),
-          mode: z.enum(["plan", "build"]).optional(),
+          mode: z.enum(["plan", "build", "orchestrate"]).optional(),
           model: modelSchema.optional(),
           reviewModel: modelSchema.optional(),
           followUp: z.boolean().optional(),
@@ -468,7 +468,7 @@ export function createWorkspaceWrites(
           reviewModel: b.reviewModel,
           mode,
           // Explicit, so wording in the prompt never requests a delivery.
-          intent: mode === "plan" ? "discuss" : "edit",
+          intent: mode === "build" ? "edit" : "discuss",
           requestId: randomUUID(),
           origin: origin(ctx, b.followUp),
         });
@@ -491,27 +491,34 @@ export function createWorkspaceWrites(
           sessionId: idSchema,
           content: z.string().trim().min(1).max(100_000),
           intent: z.enum(["discuss", "edit", "review"]),
+          mode: z.enum(["plan", "build", "orchestrate"]).optional(),
           followUp: z.boolean().optional(),
         })
         .strict(),
       (owner, b, ctx) => {
         const s = session(owner, b.sessionId);
+        const mode =
+          b.mode ??
+          (b.intent === "discuss"
+            ? "plan"
+            : b.intent === "edit"
+              ? s.orchestrate
+                ? "orchestrate"
+                : "build"
+              : undefined);
+        const intent =
+          mode === "orchestrate" && b.intent === "edit" ? "discuss" : b.intent;
         // A Build reply continues a merge waiting for the owner, and any
         // message wakes a paused session's queued delivery; only the owner's
         // own request may do that, never a report of other output.
-        if (ctx && domain.resumesDelivery(s.id, { build: b.intent === "edit" }))
+        if (ctx && domain.resumesDelivery(s.id, { build: intent === "edit" }))
           allow(ctx, "resume_delivery");
         const m = domain.message(s.id, owner, {
           content: b.content,
           attachments: [],
           requestId: randomUUID(),
-          intent: b.intent,
-          mode:
-            b.intent === "discuss"
-              ? "plan"
-              : b.intent === "edit"
-                ? "build"
-                : undefined,
+          intent,
+          mode,
           origin: origin(ctx, b.followUp),
         });
         return {
@@ -520,7 +527,7 @@ export function createWorkspaceWrites(
             messageId: m.id,
             reportsBack: !!b.followUp,
           },
-          title: `Sent ${b.intent === "edit" ? "a Build request" : b.intent === "review" ? "a review request" : "a message"} to “${s.title}”`,
+          title: `Sent ${mode === "orchestrate" ? "an Orchestrate request" : intent === "edit" ? "a Build request" : intent === "review" ? "a review request" : "a message"} to “${s.title}”`,
           target: { projectId: s.projectId, sessionId: s.id },
         };
       },
@@ -668,11 +675,18 @@ export function createWorkspaceWrites(
         const a = actions.automations.update(owner, automationId, patch);
         const beforeFields = asRec(automationFields(before));
         const afterFields = asRec(automationFields(a));
+        const keys = [
+          ...new Set([
+            ...Object.keys(patch),
+            ...(before.action.mode !== a.action.mode ? ["action"] : []),
+          ]),
+        ];
         const previous: Record<string, unknown> = Object.fromEntries(
-          Object.keys(patch).map((k) => [k, beforeFields[k] ?? null]),
+          keys.map((k) => [k, beforeFields[k] ?? null]),
         );
-        // Action patches merge: omission cannot undo adding an override.
-        if (patch.action)
+        // Action patches merge: omission cannot undo adding an override or a
+        // grant change that normalized action.mode.
+        if (keys.includes("action"))
           previous.action = {
             ...before.action,
             model: before.action.model ?? null,
@@ -689,7 +703,7 @@ export function createWorkspaceWrites(
             kind: "automation",
             id: a.id,
             fields: Object.fromEntries(
-              Object.keys(patch).map((k) => [k, afterFields[k] ?? null]),
+              keys.map((k) => [k, afterFields[k] ?? null]),
             ),
           },
         };

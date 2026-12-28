@@ -89,8 +89,13 @@ export function createDeliveries(
     /** The parent session, when its agent asks for its sub-session. */
     fromSession?: Message["fromSession"],
   ): Delivery | undefined {
+    const open =
+      action === "retry_review" ? openDelivery(store, sessionId) : undefined;
     const allowed = may(acting.e, acting.origin, {
-      deliver: sessionDeliveryMode[action],
+      deliver:
+        action === "retry_review"
+          ? (open?.mode ?? "draft_pr")
+          : sessionDeliveryMode[action],
     });
     ensure(allowed === true, allowed as string, 409);
     const requestId = randomUUID();
@@ -533,6 +538,11 @@ export function createDeliveries(
     ensure(
       !deps.sessions.inWorkspace(s),
       "Workspace sessions have no code to review or deliver; ask the Workspace to deliver another session",
+      409,
+    );
+    ensure(
+      !s.orchestrate,
+      "Orchestration sessions deliver through their sub-sessions",
       409,
     );
   }

@@ -611,3 +611,160 @@ test("metrics give every session's cost and outcome as figures, archived ones in
   );
   assert.equal(domain.metrics("someone-else").total, 0);
 });
+
+test("workspace can create and message dedicated orchestration sessions", async (t) => {
+  const { turn, project, store, domain } = setup(t);
+  const { act } = turn("Start an orchestrator");
+  const created = await act("create_session", {
+    projectId: project.id,
+    prompt: "Coordinate the release",
+    mode: "orchestrate",
+  });
+  assert.equal(created.status, 200);
+  const s = store.require("sessions", created.body.sessionId);
+  assert.equal(s.orchestrate, true);
+  const [first] = store.list("messages", { sessionId: s.id });
+  assert.equal(first.mode, "orchestrate");
+  assert.equal(first.intent, "discuss");
+
+  // send_message with intent: "edit" maps cleanly to mode: "orchestrate", intent: "discuss".
+  const sent = await act("send_message", {
+    sessionId: s.id,
+    content: "Add one more step",
+    intent: "edit",
+  });
+  assert.equal(sent.status, 200);
+  const m = store.require("messages", sent.body.messageId);
+  assert.equal(m.mode, "orchestrate");
+  assert.equal(m.intent, "discuss");
+
+  // Explicit mode: "build" on an orchestration session is still refused.
+  const refused = await act("send_message", {
+    sessionId: s.id,
+    content: "Edit directly",
+    intent: "edit",
+    mode: "build",
+  });
+  assert.equal(refused.status, 409);
+
+  // On a regular session, send_message with intent: "discuss" and mode: "build"
+  // runs non-editably in plan mode and stays read-only across awaited continuations.
+  // Drain earlier queued turns on the orchestration session first.
+  const drainUntil = (sessionId: string) => {
+    for (;;) {
+      const job = domain.claim()!;
+      assert.ok(job);
+      if (job.session.id === sessionId) return job;
+      domain.complete(job.execution.id, job.execution.leaseToken!, {
+        status: "succeeded",
+        output: "Done",
+      });
+    }
+  };
+  const regular = domain.createSession("local-owner", {
+    projectId: project.id,
+    prompt: "Regular session",
+    mode: "plan",
+    intent: "discuss",
+    requestId: "regular-build-discuss",
+  });
+  const initJob = drainUntil(regular.id);
+  domain.complete(initJob.execution.id, initJob.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Ready",
+  });
+  const discussBuild = await act("send_message", {
+    sessionId: regular.id,
+    content: "Just discuss this",
+    intent: "discuss",
+    mode: "build",
+  });
+  assert.equal(discussBuild.status, 200);
+  const turnJob = drainUntil(regular.id);
+  assert.equal(turnJob.execution.editable, false);
+  assert.equal(turnJob.execution.mode, "plan");
+  const child = domain.createSession("local-owner", {
+    projectId: project.id,
+    parentId: regular.id,
+    prompt: "Child research",
+    mode: "plan",
+    intent: "discuss",
+    requestId: "regular-child-research",
+  });
+  assert.equal(
+    domain.awaitSubSessions(
+      turnJob.session,
+      turnJob.execution,
+      turnJob.execution.origin,
+      [child.id],
+    ),
+    true,
+  );
+  assert.equal(store.require("sessions", regular.id).awaiting?.mode, "plan");
+  domain.complete(turnJob.execution.id, turnJob.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Waiting",
+  });
+  const childJob = drainUntil(child.id);
+  domain.complete(childJob.execution.id, childJob.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  const contJob = drainUntil(regular.id);
+  assert.equal(contJob.execution.editable, false);
+  assert.equal(contJob.execution.mode, "plan");
+  assert.equal(
+    store.require("messages", contJob.execution.messageId).intent,
+    "discuss",
+  );
+});
+
+test("undoing a Workspace grant-only downgrade restores orchestrate mode and guards concurrent action edits", async (t) => {
+  const { turn, project, store, workspace, request } = setup(t);
+  void workspace;
+  const created = await request("/api/automations", "POST", {
+    projectId: project.id,
+    name: "Orch automation",
+    trigger: { kind: "manual.run" },
+    grant: "build",
+    action: { prompt: "Coordinate work", mode: "orchestrate" },
+  });
+  assert.equal(created.status, 200);
+  const automationId = created.body.id;
+
+  const { act } = turn("Downgrade grant to read");
+  const downgraded = await act("update_automation", {
+    automationId,
+    grant: "read",
+  });
+  assert.equal(downgraded.status, 200);
+  const afterDowngrade = store.require("automations", automationId);
+  assert.equal(afterDowngrade.grant, "read");
+  assert.equal(afterDowngrade.action.mode, "plan");
+
+  const undone = await request(
+    `/api/actions/${downgraded.body.actionId}/undo`,
+    "POST",
+  );
+  assert.equal(undone.status, 200);
+  const restored = store.require("automations", automationId);
+  assert.equal(restored.grant, "build");
+  assert.equal(restored.action.mode, "orchestrate");
+
+  // If action.prompt changes after a grant-only downgrade, undo refuses to overwrite it.
+  const downgradedAgain = await act("update_automation", {
+    automationId,
+    grant: "read",
+  });
+  assert.equal(downgradedAgain.status, 200);
+  const edited = await request(`/api/automations/${automationId}`, "PATCH", {
+    action: { prompt: "Updated prompt" },
+  });
+  assert.equal(edited.status, 200);
+  const conflict = await request(
+    `/api/actions/${downgradedAgain.body.actionId}/undo`,
+    "POST",
+  );
+  assert.equal(conflict.status, 409);
+  assert.match(conflict.body.error, /action/);
+});

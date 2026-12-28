@@ -23,6 +23,7 @@ import type {
   Model,
   Project,
   SessionView,
+  TurnMode,
   WorkspaceAction,
 } from "../shared/types.ts";
 import {
@@ -152,13 +153,44 @@ export function Workbench({
   ].find((x) => x?.status === "paused" && x.retryAt && !x.resumeHeld)?.retryAt;
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
+  const isOrchestrate = !!s.orchestrate;
+  const hasCodeChanges =
+    (!!e.revision && e.revision !== e.baseRevision) ||
+    view.checkpoints.some((cp) =>
+      cp.baseRevision
+        ? cp.revision !== cp.baseRevision
+        : cp.revision !== e.baseRevision,
+    );
+  const canOrchestrate =
+    !isWorkspace &&
+    !isOrchestrate &&
+    !hasCodeChanges &&
+    !view.executions.some(
+      (x) => x.editable || x.kind !== "turn" || x.reviewAndFix,
+    ) &&
+    !view.delivery &&
+    !s.writer &&
+    e.status !== "ready" &&
+    e.status !== "preparing" &&
+    !e.services.length &&
+    !(
+      e.operation &&
+      (e.operation.status === "queued" || e.operation.status === "running")
+    );
+  const composerModes: readonly TurnMode[] = isOrchestrate
+    ? ["orchestrate", "plan"]
+    : canOrchestrate
+      ? ["plan", "build", "orchestrate"]
+      : ["plan", "build"];
   const sessionReview = s.reviewModel ?? state.settings.review;
   const reviewModel = pendingReviewModel ?? sessionReview;
   const reviewModelSaving = !!pendingReviewModel;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
       const { draft, mode, ...panels } = readMemory(
         s.id,
-        isWorkspace || !e.definition.ports.length ? "artifacts" : "preview",
+        isWorkspace || isOrchestrate || !e.definition.ports.length
+          ? "artifacts"
+          : "preview",
       );
       return panels;
     }),
@@ -322,11 +354,16 @@ export function Workbench({
     { id: "terminal" as const, name: "Terminal" },
     { id: "activity" as const, name: "Activity" },
     { id: "context" as const, name: "Context" },
-  ].filter(
-    (t) => !isWorkspace || ["artifacts", "activity", "context"].includes(t.id),
+  ].filter((t) =>
+    isWorkspace
+      ? ["artifacts", "activity", "context"].includes(t.id)
+      : isOrchestrate
+        ? ["artifacts", "files", "activity", "context"].includes(t.id)
+        : true,
   );
   // A project without preview ports (a CLI or library) has nothing to show there.
-  const noPreview = !isWorkspace && !e.definition.ports.length;
+  const noPreview =
+    !isWorkspace && !isOrchestrate && !e.definition.ports.length;
   const panel = tabs.some((t) => t.id === memory.panel)
     ? memory.panel
     : "artifacts";
@@ -370,6 +407,12 @@ export function Workbench({
         <div className="session-heading">
           <span className="breadcrumb">
             {project?.name}
+            {isOrchestrate && (
+              <>
+                {" · "}
+                <span className="orchestrate-badge">Orchestrate</span>
+              </>
+            )}
             {s.parentId && (
               <>
                 {" · "}
@@ -396,7 +439,7 @@ export function Workbench({
             {status}
           </span>
           {!isWorkspace && <MainChip environment={view.environment} />}
-          {!isWorkspace && (
+          {!isWorkspace && !isOrchestrate && (
             <DeliveryActions
               path={path}
               view={view}
@@ -473,7 +516,7 @@ export function Workbench({
             >
               Project settings
             </button>
-            {!isWorkspace && (
+            {!isWorkspace && !isOrchestrate && (
               <ReviewActions
                 path={path}
                 view={view}
@@ -848,6 +891,7 @@ export function Workbench({
             session={s}
             action={action}
             workspace={isWorkspace}
+            modes={composerModes}
             reviewModelSaving={reviewModelSaving}
             onAccepted={() => {
               // Sending returns to the newest message from wherever the

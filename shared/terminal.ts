@@ -25,6 +25,8 @@ export function closeReason(text: string) {
 /** Why the owner cannot use this session's shell right now, if anything. */
 export function terminalBlocked(s: Session | undefined) {
   if (!s) return "Session not found";
+  if (s.orchestrate)
+    return "Orchestration sessions have no shell; use a sub-session";
   if (s.readOnly) return "Disable the read-only lock to use the terminal";
   if (s.writer !== "owner") return "Take manual control to use the terminal";
   if (s.activeExecutionId)

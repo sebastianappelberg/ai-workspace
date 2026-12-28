@@ -144,6 +144,8 @@ export class Domain {
     this.sessions = createSessions(store, this.models, this.artifacts, {
       wakeParent: (id) => this.reports.wakeParent(id),
       pendingMerge: (id) => this.pendingMerge(id),
+      openOperation: (id) => this.operations.open(id),
+      configuringEnvironment: (id) => this.operations.isConfiguring(id),
       requestDelivery: (id, owner, messageId, mode) =>
         this.requestDelivery(id, owner, messageId, mode),
       enqueue: (s, m, kind, delivery, parent, reviewAndFix) =>
@@ -467,6 +469,9 @@ export class Domain {
     sessionIds: string[],
   ) {
     return this.reports.awaitSubSessions(parent, e, origin, sessionIds);
+  }
+  wakeParent(sessionId: string) {
+    return this.reports.wakeParent(sessionId);
   }
   reportToWorkspace(
     ownerId: string,
