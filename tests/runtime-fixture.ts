@@ -18,6 +18,9 @@ export function fakeDocker(images: Record<string, string> = {}) {
       return volumes.has(last) ? ok() : missing;
     if (args[0] === "volume" && args[1] === "create") volumes.add(last);
     if (args[0] === "volume" && args[1] === "rm") volumes.delete(last);
+    // No agent container is left over from an earlier turn.
+    if (args[0] === "ps" && args.includes("label=workbench.role=agent"))
+      return ok();
     if (args[0] === "volume" && args[1] === "ls")
       return ok([...volumes].join("\n"));
     if (args[0] === "inspect")

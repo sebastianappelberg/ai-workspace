@@ -57,8 +57,12 @@ export const agentContainer = (job: Job) =>
  * be none, but one outlives a Docker client that died when Docker couldn't
  * confirm its end either, and it still has the session's /tmp mounted.
  */
-export async function runningAgents(scope: string, sessionId: string) {
-  const found = await command("docker", [
+export async function runningAgents(
+  runner: typeof command,
+  scope: string,
+  sessionId: string,
+) {
+  const found = await runner("docker", [
     "ps",
     "-q",
     "--filter",

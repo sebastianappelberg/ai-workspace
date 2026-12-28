@@ -473,7 +473,7 @@ async function retainSessionFiles(environments: Environments) {
     try {
       // An earlier turn's agent that couldn't be stopped; the next turn, or a
       // worker restart, stops it.
-      if ((await runningAgents(scope, s.id)).length) continue;
+      if ((await runningAgents(runtime.run, scope, s.id)).length) continue;
       const facts = await app(
         "retention",
         { executions: executionFolders(directory) },

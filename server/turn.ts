@@ -934,8 +934,8 @@ async function runTurn(
     // Also when the model run is not repeated: a fix round may still follow.
     if (e.kind !== "review") {
       // The folder is walked only once nothing has it mounted.
-      for (const container of await runningAgents(deps.scope, id))
-        await stopSubscriptionContainer(container);
+      for (const container of await runningAgents(runtime.run, deps.scope, id))
+        await stopSubscriptionContainer(container, runtime.run);
       const cleared = await startAgentTmp(
         runtime.directory(id),
         job.session,
