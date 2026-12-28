@@ -14,9 +14,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { sessionFile } from "../server/files.ts";
-import { stopChild } from "../server/child-process.ts";
-import { command } from "../server/execution.ts";
+import { sessionFile } from "../../server/files.ts";
+import { stopChild } from "../../server/child-process.ts";
+import { command } from "../../server/execution.ts";
 
 export async function sessionFileBoundary(
   helper?: { image: string; user: string },

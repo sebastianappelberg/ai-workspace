@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { Runtime, runtimeUser } from "../../server/runtime.ts";
 import { sessionFile } from "../../server/files.ts";
 import { command } from "../../server/execution.ts";
-import { sessionFileBoundary, sessionFileRace } from "../session-files.ts";
+import { sessionFileBoundary, sessionFileRace } from "./session-files.ts";
 
 const image = process.env.AGENT_IMAGE || "workspace-agent:local";
 const helper = { image, user: runtimeUser };

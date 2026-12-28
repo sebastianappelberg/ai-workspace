@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { test as base } from "@playwright/test";
 import { localOwnerCookie, localOwnerKey } from "../../server/auth.ts";
 export { expect } from "@playwright/test";
-// Matches the worker token in tests/browser-server.ts.
+// Matches the worker token in tests/browser/browser-server.ts.
 const owner = (origin: string) => ({
   name: localOwnerCookie(origin),
   value: localOwnerKey("browser-worker"),
@@ -23,15 +23,19 @@ export const test = base.extend<
     async ({ serverHost }, use, workerInfo) => {
       const port = 4300 + workerInfo.parallelIndex * 4;
       const origin = `http://${serverHost}:${port}`;
-      const server = spawn(process.execPath, ["tests/browser-server.ts"], {
-        env: {
-          ...process.env,
-          BROWSER_PORT: String(port),
-          BROWSER_HOST: serverHost,
-          BROWSER_PREVIEW_APP_PORT: String(port + 2),
+      const server = spawn(
+        process.execPath,
+        ["tests/browser/browser-server.ts"],
+        {
+          env: {
+            ...process.env,
+            BROWSER_PORT: String(port),
+            BROWSER_HOST: serverHost,
+            BROWSER_PREVIEW_APP_PORT: String(port + 2),
+          },
+          stdio: ["ignore", "ignore", "pipe"],
         },
-        stdio: ["ignore", "ignore", "pipe"],
-      });
+      );
       let stderr = "";
       server.stderr!.on("data", (chunk) => (stderr += chunk));
       const exited = new Promise<void>((done) =>
