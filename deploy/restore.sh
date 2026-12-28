@@ -96,8 +96,8 @@ if [[ -d /var/lib/workspace-runner ]] && id workspace-runner >/dev/null 2>&1; th
 db_result=$(sqlite3 /var/lib/ai-workspace/workbench/workbench.sqlite 'PRAGMA integrity_check;')
 [[ $db_result == ok ]] || { echo 'Database integrity check failed; services remain stopped.' >&2; exit 1; }
 docker build -f /opt/ai-workspace/current/deploy/agent.Dockerfile -t workspace-agent:local /opt/ai-workspace/current/deploy
-# The Node.js and gh the release pins. They are in the backup, unless it is from
-# before the workbench had its own.
+# The Node.js and gh the release pins. They are in the backup, so this
+# downloads nothing.
 # shellcheck source=deploy/versions.env
 source /opt/ai-workspace/current/deploy/versions.env
 install_node "$NODE_VERSION"

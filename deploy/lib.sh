@@ -32,10 +32,11 @@ latest_release() { # checkout
 fork_tags="In a fork this is normal: GitHub copies and syncs branches, not tags. To copy them, in a clone of the fork that has the original repository as the remote 'upstream': git fetch upstream --tags && git push origin --tags"
 # The workbench's own Node.js and GitHub CLI. They lie apart from the host's:
 # earlier versions used /opt/node, /usr/bin/node and /usr/local/bin/gh, which
-# are left alone, also because a release from then still runs on them.
+# are left alone.
 # tools_dir is also how install.sh recognises a version that keeps to this.
 tools_dir=/opt/ai-workspace/tools
 # Services and builds find them first on this PATH; the units have the same.
+# shellcheck disable=SC2034 # Used by update.sh.
 tools_path=/opt/ai-workspace/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # Points the commands at one of the releases below tools_dir.
 use_node() { # directory
@@ -43,15 +44,6 @@ use_node() { # directory
     install -d -m 0755 /opt/ai-workspace /opt/ai-workspace/bin
     ln -sfn "$1" /opt/ai-workspace/node.next && mv -Tf /opt/ai-workspace/node.next /opt/ai-workspace/node
     for tool in node npm npx; do ln -sfn "/opt/ai-workspace/node/bin/$tool" "/opt/ai-workspace/bin/$tool"; done
-}
-# The updater of a version from before this ends by deleting every /opt/node-v*
-# but its own. It reads this file first, so nothing that does may delete one.
-rm() {
-    local path
-    for path in "$@"; do
-        [[ $path != /opt/node-v* ]] || return 0
-    done
-    command rm "$@"
 }
 # Installs an exact Node.js release beside earlier ones and uses it. A rollback
 # goes back with use_node; old releases stay until pruned.
@@ -74,8 +66,6 @@ install_node() {
         rm -rf "$tmp"
     fi
     use_node "$dir"
-    # An update script from before this runs npm from its own PATH right after.
-    export PATH="/opt/ai-workspace/bin:$PATH"
 }
 install_gh() {
     local version=$1 arch tmp tarball gh=/opt/ai-workspace/bin/gh
@@ -93,22 +83,10 @@ install_gh() {
     mv -f "$gh.next" "$gh"
     rm -rf "$tmp"
 }
-# Installs service units from a release. One from before the workbench had its
-# own Node.js expects /usr/bin/node to be the link its installer made. Where it
-# is not, as after restoring an old backup on a new host, the units are pointed
-# at the workbench's own instead of replacing the host's.
+# Installs service units from a release.
 install_units() { # unit file...
-    local unit target
-    for unit in "$@"; do
-        target=/etc/systemd/system/${unit##*/}
-        if grep -q '^ExecStart=/usr/bin/node ' "$unit" && [[ $(readlink /usr/bin/node 2>/dev/null) != /opt/node/bin/node ]]; then
-            sed "s#^ExecStart=/usr/bin/node #Environment=PATH=$tools_path\nExecStart=/opt/ai-workspace/bin/node #" "$unit" > "$target.next"
-            chmod 0644 "$target.next"
-            mv -f "$target.next" "$target"
-        else
-            install -m 0644 "$unit" "$target"
-        fi
-    done
+    local unit
+    for unit in "$@"; do install -m 0644 "$unit" "/etc/systemd/system/${unit##*/}"; done
 }
 # The operations runner's user, directory and credential, for new and existing
 # hosts. It has no Docker access, and only it can read its directory. A token

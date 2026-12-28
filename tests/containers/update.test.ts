@@ -47,6 +47,13 @@ test("the hosted updater follows main or releases, never goes back, keeps failed
   await scenario("update-scenario.sh", rootDir.path);
 });
 
+test("the workbench's own Node.js and gh are installed, upgraded, rolled back, pruned and restored without touching the owner's", async () => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-host-tools-"),
+  );
+  await scenario("host-tools-scenario.sh", rootDir.path);
+});
+
 /** A scenario that starts from the deploy directory of an earlier revision. */
 async function from(
   revision: string,
@@ -67,19 +74,6 @@ async function from(
   assert.equal(unpacked.code, 0, unpacked.stderr);
   await scenario(script, root, ["/before"]);
 }
-
-// The last revision whose hosts run on /usr/bin/node and /usr/local/bin/gh.
-test("a host from before the workbench had its own Node.js and gh is handed over, rolled back and restored without touching the owner's", async (t) => {
-  using rootDir = mkdtempDisposableSync(
-    resolve(tmpdir(), "workbench-handover-"),
-  );
-  await from(
-    "90d4536db14eaa3f1107c899c65ccebd2786d0d2",
-    "handover-scenario.sh",
-    rootDir.path,
-    t,
-  );
-});
 
 // The last revision whose hosts all have the workbench's own Caddy, with Cloudflare.
 test("a host from before --tls and --proxy is handed over with its Caddy unchanged, and updates and restores keep what is in front of each host", async (t) => {
