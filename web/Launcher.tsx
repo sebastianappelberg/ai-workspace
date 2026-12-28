@@ -63,15 +63,12 @@ function useNewSessionDraft(state: State, projectId?: string) {
       ? chosenMode
       : defaultMode(!!target?.scope);
   const repositories = target?.sources || [];
-  // A project with several repositories starts where the owner last started
-  // (saved as last-repository before sources were named so).
+  // A project with several repositories starts where the owner last started.
   const sourceId = (
     repositories.find(
       (r) =>
         r.id ===
-        (chosenRepository ??
-          localStorage.getItem(`last-source:${pid}`) ??
-          localStorage.getItem(`last-repository:${pid}`)),
+        (chosenRepository ?? localStorage.getItem(`last-source:${pid}`)),
     ) || repositories[0]
   )?.id;
   useEffect(() => {

@@ -109,8 +109,7 @@ export const batchApplySchema = z.object({
   /** Each item's input exactly as the browser built and signed it; null if left. */
   inputs: z
     .array(z.record(z.string(), z.unknown()).nullable())
-    .max(approvalItemsMax)
-    .optional(),
+    .max(approvalItemsMax),
   /** The thumbprint of the app's sealing key, when secrets were sealed. */
   sealKey: z
     .string()
@@ -443,12 +442,6 @@ export function createOperationsBatches(
    */
   function apply(owner: string, id: string, input: unknown) {
     const body = batchApplySchema.parse(input);
-    // A page from before inputs were signed: what it signed can't run now.
-    ensure(
-      body.inputs,
-      "The workbench was updated since this page loaded. Reload it and apply again.",
-      409,
-    );
     freshExpiry(body.expiresAt);
     return storage.transaction(() => {
       const b = owned(owner, id);
@@ -465,7 +458,7 @@ export function createOperationsBatches(
         "The app's address changed since this was proposed. Propose it again.",
         409,
       );
-      const inputs = body.inputs!;
+      const inputs = body.inputs;
       const sealKey = checkInputs(b, inputs, body.sealKey);
       storage.put("approvalInputs", {
         ...entity(b.id),

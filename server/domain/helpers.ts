@@ -242,11 +242,7 @@ export function publicDelivery<T extends Delivery | undefined>(d: T): T {
 
 /** A turn's saved progress; an unreadable record counts as none. */
 export function turnOf(e: Execution): TurnState {
-  // `remaining` was saved by turns from before sub-sessions replaced it.
-  const { remaining: _, ...saved } = (e.turn ?? {}) as {
-    remaining?: unknown;
-  };
-  const parsed = turnStateSchema.safeParse(saved);
+  const parsed = turnStateSchema.safeParse(e.turn ?? {});
   return parsed.success ? parsed.data : {};
 }
 

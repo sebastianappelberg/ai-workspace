@@ -480,10 +480,8 @@ export default function App() {
           }).then((s) => ({ sessionId: s.id }));
       localStorage.removeItem(draftKey);
       localStorage.setItem(lastProjectKey, b.projectId);
-      if (b.sourceId) {
+      if (b.sourceId)
         localStorage.setItem(`last-source:${b.projectId}`, b.sourceId);
-        localStorage.removeItem(`last-repository:${b.projectId}`);
-      }
       localStorage.setItem(
         `session:${sessionId}`,
         JSON.stringify({
