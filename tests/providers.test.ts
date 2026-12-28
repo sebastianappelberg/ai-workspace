@@ -171,6 +171,20 @@ test("completed Claude messages do not duplicate stream deltas and final answers
   assert.equal(result.error, undefined);
 });
 
+test("provider adapters preserve continuation and fail closed on absent review verdicts or limits", () => {
+  const codex = parseProvider(
+    "codex",
+    '{"type":"thread.started","thread_id":"native"}\n{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}',
+  );
+  assert.equal(codex.nativeId, "native");
+  assert.equal(codex.failed, false);
+  const limit = parseProvider(
+    "claude",
+    '{"type":"result","is_error":true,"result":"Usage limit reached"}',
+  );
+  assert.equal(limit.limited, true);
+  assert.equal(reviewVerdict("Looks fine"), undefined);
+});
 test("provider limits remain distinct from other failures and empty responses fail closed", () => {
   for (const harness of ["codex", "claude"] as const) {
     const event =
