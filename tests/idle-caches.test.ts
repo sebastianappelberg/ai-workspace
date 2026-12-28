@@ -524,33 +524,38 @@ test("unlabelled caches go only when nothing shows another installation", async 
   assert.deepEqual(f.caches(), []);
 });
 
-test("an interrupted snapshot removal leaves none that could be restored", async (t) => {
-  using dir = temporary();
-  const f = fixture(dir.path);
-  await f.r.cacheArgs("project-1");
-  const snapshots = resolve(dir.path, "setup-cache", "project-1");
-  const complete = ["a", "b"].map((key) =>
-    resolve(snapshots, key.repeat(64), "complete"),
-  );
-  for (const path of complete) {
-    mkdirSync(resolve(path, "..", "node_modules"), { recursive: true });
-    writeFileSync(path, "done");
-  }
-  // Part of a snapshot can't be removed, as when the worker ends midway.
-  t.mock.method(console, "error", () => {});
-  const locked = resolve(complete[1], "..", "node_modules");
-  writeFileSync(resolve(locked, "kept"), "");
-  chmodSync(locked, 0o500);
-  try {
+// Windows removes a directory whatever its mode, so none can be locked there.
+test(
+  "an interrupted snapshot removal leaves none that could be restored",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    using dir = temporary();
+    const f = fixture(dir.path);
+    await f.r.cacheArgs("project-1");
+    const snapshots = resolve(dir.path, "setup-cache", "project-1");
+    const complete = ["a", "b"].map((key) =>
+      resolve(snapshots, key.repeat(64), "complete"),
+    );
+    for (const path of complete) {
+      mkdirSync(resolve(path, "..", "node_modules"), { recursive: true });
+      writeFileSync(path, "done");
+    }
+    // Part of a snapshot can't be removed, as when the worker ends midway.
+    t.mock.method(console, "error", () => {});
+    const locked = resolve(complete[1], "..", "node_modules");
+    writeFileSync(resolve(locked, "kept"), "");
+    chmodSync(locked, 0o500);
+    try {
+      await f.r.releaseIdleCaches(["project-1"], async () => []);
+      assert.ok(existsSync(locked));
+      for (const path of complete) assert.ok(!existsSync(path), path);
+      // The caches wait until the snapshots are gone.
+      assert.equal(f.caches().length, 6);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
     await f.r.releaseIdleCaches(["project-1"], async () => []);
-    assert.ok(existsSync(locked));
-    for (const path of complete) assert.ok(!existsSync(path), path);
-    // The caches wait until the snapshots are gone.
-    assert.equal(f.caches().length, 6);
-  } finally {
-    chmodSync(locked, 0o700);
-  }
-  await f.r.releaseIdleCaches(["project-1"], async () => []);
-  assert.ok(!existsSync(snapshots));
-  assert.deepEqual(f.caches(), []);
-});
+    assert.ok(!existsSync(snapshots));
+    assert.deepEqual(f.caches(), []);
+  },
+);

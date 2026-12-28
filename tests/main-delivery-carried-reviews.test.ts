@@ -333,9 +333,15 @@ test("a review is carried over several mains, always compared with the code it j
       () => {
         rmSync(resolve(f.repo, "5.txt"));
         chmodSync(resolve(f.repo, "f.txt"), 0o755);
+        // Windows has no executable bit, so the index records it too.
+        return f.runtime.git("session", [
+          "update-index",
+          "--chmod=+x",
+          "f.txt",
+        ]);
       },
     ]) {
-      change();
+      await change();
       const { revision } = await f.runtime.checkpoint("session", "More");
       assert.equal(
         await reusableMainReview(
