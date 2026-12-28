@@ -99,7 +99,8 @@ export interface ValidationOptions {
 export const runtimeUser = `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`;
 
 /**
- * /tmp for the containers that run project code (runtime and agent). Toolchains
+ * /tmp for the runtime container and an independent review's agent; other
+ * agent turns mount the session's own folder (server/agent-tmp.ts). Toolchains
  * build there and then run what they built (Go test binaries, native modules,
  * build scripts), so it is executable. Docker adds noexec to a tmpfs unless
  * exec is explicit. The same user already writes and runs programs in /repo,

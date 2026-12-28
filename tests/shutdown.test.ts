@@ -78,6 +78,7 @@ async function worker(
   const root = mkdtempSync(resolve(local, "shutdown-test-"));
   const script = `import fs from 'node:fs'; import path from 'node:path';
 const root=process.env.SHUTDOWN_FIXTURE_ROOT, args=process.argv.slice(2);
+if(args[0]==='ps') { console.log('left-agent'); process.exit(0); }
 if(args.some(arg=>arg.includes('account/rateLimits/read'))) {
  console.log(JSON.stringify({rateLimits:{primary:{usedPercent:0,windowDurationMins:300}}}));
 } else if(args[0]==='system' && ${stallDocker}) {
@@ -99,6 +100,8 @@ if(args.some(arg=>arg.includes('account/rateLimits/read'))) {
     "system",
     "workbench.role=agent",
     "stop",
+    // An earlier turn's agent still runs in the session of this name.
+    "label=workbench.session=running",
   ]);
   writeFileSync(
     resolve(root, "fixture-auth.json"),
@@ -348,6 +351,56 @@ describe("stopping services", { concurrency: true }, () => {
           ).length,
           1,
         );
+      } finally {
+        await w.close();
+      }
+    },
+  );
+
+  test(
+    "file retention goes by the session's state now, and waits for an agent that still runs",
+    { skip: process.platform === "win32" },
+    async () => {
+      const ids = ["running", "archived", "restored"];
+      const w = await worker((path) => {
+        if (path === "/environments")
+          return ids.map((id) => {
+            const tmp = resolve(w.root, "runtime", "sessions", id, "agent-tmp");
+            if (!existsSync(resolve(tmp, "../listed"))) {
+              mkdirSync(tmp, { recursive: true });
+              writeFileSync(resolve(tmp, "file"), "x");
+              writeFileSync(resolve(tmp, "../listed"), "");
+            }
+            return {
+              session: { id, writer: null, status: "idle", archivedAt: "then" },
+              project: {},
+              environment: {
+                status: "sleeping",
+                definition: defaultDefinition(),
+                lastUsedAt: new Date().toISOString(),
+              },
+            };
+          });
+        if (path.endsWith("/retention"))
+          return {
+            archived: !path.includes("/restored/"),
+            executions: [],
+            conversations: [],
+          };
+        return undefined;
+      });
+      try {
+        const file = (id: string) =>
+          existsSync(
+            resolve(w.root, "runtime", "sessions", id, "agent-tmp/file"),
+          );
+        await started(() =>
+          w.requests.some((r) => r.path.endsWith("/restored/retention")),
+        );
+        await started(() => !file("archived"));
+        await delay(300);
+        assert.equal(file("restored"), true, w.output());
+        assert.equal(file("running"), true, w.output());
       } finally {
         await w.close();
       }

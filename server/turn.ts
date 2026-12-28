@@ -17,7 +17,11 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
-import { command, type WorkerConfig } from "./execution.ts";
+import {
+  command,
+  stopSubscriptionContainer,
+  type WorkerConfig,
+} from "./execution.ts";
 import type { FollowUpdate, Runtime, RuntimeState } from "./runtime.ts";
 import type { AppCall, ArtifactDownloader } from "./app-client.ts";
 import {
@@ -60,9 +64,11 @@ import {
   landedReport,
   recoveryFollow,
 } from "./follow-main.ts";
+import { agentTmpLimit, startAgentTmp } from "./agent-tmp.ts";
 import {
   agentContainer,
   conversationMissing,
+  runningAgents,
   runHarness,
   type HarnessOptions,
 } from "./turn-harness.ts";
@@ -925,6 +931,24 @@ async function runTurn(
         await turn.save({ abandoned: { harness: e.harness, id: native } });
       return result;
     };
+    // Also when the model run is not repeated: a fix round may still follow.
+    if (e.kind !== "review") {
+      // The folder is walked only once nothing has it mounted.
+      for (const container of await runningAgents(deps.scope, id))
+        await stopSubscriptionContainer(container);
+      const cleared = await startAgentTmp(
+        runtime.directory(id),
+        job.session,
+        job.project,
+        // An attempt that continues this turn's own run keeps its files.
+        parsed || turn.state.native ? Infinity : agentTmpLimit,
+      );
+      if (cleared === "full")
+        record({
+          kind: "event",
+          title: `Cleared /tmp, which held more than ${agentTmpLimit / 1024 ** 3} GB or folders too deep to measure`,
+        });
+    }
     if (!parsed) {
       const native = resumable.continuation?.nativeId;
       const freshStart = preparedContext.freshStart;

@@ -12,7 +12,9 @@ import {
 import { resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { projectTmpfs, type Runtime } from "./runtime.ts";
+import { prepareAgentTmp } from "./agent-tmp.ts";
 import {
+  command,
   containerPidsArg,
   harnessArgs,
   runWithCredentials,
@@ -49,6 +51,27 @@ import type {
 
 export const agentContainer = (job: Job) =>
   `workbench-exec-${job.execution.id}`;
+
+/**
+ * The session's agent containers that run now. Between its runs there should
+ * be none, but one outlives a Docker client that died when Docker couldn't
+ * confirm its end either, and it still has the session's /tmp mounted.
+ */
+export async function runningAgents(scope: string, sessionId: string) {
+  const found = await command("docker", [
+    "ps",
+    "-q",
+    "--filter",
+    `label=workbench.worker=${scope}`,
+    "--filter",
+    "label=workbench.role=agent",
+    "--filter",
+    `label=workbench.session=${sessionId}`,
+  ]);
+  if (found.code)
+    throw new Error("Cannot tell whether an earlier agent still runs");
+  return found.stdout.trim().split("\n").filter(Boolean);
+}
 
 export interface HarnessRun {
   code: number;
@@ -255,6 +278,16 @@ export async function runHarness(
           title: "Retrying authentication with the updated shared login",
         });
       }
+      // A review starts empty and must not see what the session's agent left;
+      // its tmpfs is gone with the container.
+      const tmp =
+        e.kind === "review"
+          ? ["--tmpfs", projectTmpfs]
+          : [
+              "--mount",
+              `type=bind,src=${await prepareAgentTmp(o.runtime.directory(id))},dst=/tmp`,
+            ];
+      // After preparing /tmp, which may take a while, as this authorizes the run.
       await o.beforeAttempt();
       const args = [
         "run",
@@ -275,8 +308,7 @@ export async function runHarness(
         containerPidsArg(o.config),
         "--memory=2048m",
         "--read-only",
-        "--tmpfs",
-        projectTmpfs,
+        ...tmp,
         "--network",
         o.runtime.name(id, "network"),
         ...(process.env.WORKER_PUBLIC_URL
@@ -318,6 +350,8 @@ export async function runHarness(
           prompt,
         ),
       ];
+      // A stop since then found no container to end, so none may start now.
+      if (o.interrupted()) throw new Error("Provider invocation interrupted");
       const harnessStarted = Date.now();
       let firstActivity = false;
       let lineBuffer = "";
@@ -416,6 +450,9 @@ export async function runHarness(
           done(code ?? 1);
         });
       });
+      // A failure may be the Docker client's own, with the agent still running
+      // and its folders mounted. Returning says that it ended.
+      if (code) await stopSubscriptionContainer(agentContainer(o.job));
       return { code, stream, stderr: stderrTail.toString() };
     },
     {

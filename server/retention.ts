@@ -11,23 +11,24 @@
 //   ended, or at once in an archived session;
 // - native conversations the application no longer lists as resumable;
 // - entries of a harness's disposable folders (debug logs, shell snapshots)
-//   unchanged for `executionRetentionMs`, or all of them when archived.
+//   unchanged for `executionRetentionMs`, or all of them when archived;
+// - entries of the agent's /tmp (server/agent-tmp.ts) in which nothing changed
+//   for `executionRetentionMs`, and all of it when archived or over its limit.
 //
 // The worker runs this beside its other storage maintenance, so a pass also
 // releases what sessions accumulated before these rules existed.
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  realpathSync,
-  renameSync,
-} from "node:fs";
-import { rm } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { harnessIds, isHarness } from "../shared/harnesses.ts";
 import { idSchema } from "../shared/types.ts";
+import {
+  agentTmp,
+  agentTmpLimit,
+  measureAgentTmp,
+  release,
+  releasedFolder,
+  removeTree,
+} from "./agent-tmp.ts";
 import { harnesses } from "./harness/index.ts";
 import type { SessionRetention } from "./protocol.ts";
 
@@ -65,7 +66,7 @@ export function executionFolders(sessionDirectory: string) {
 export interface SessionFiles {
   /** The session's folder, `<runtime>/sessions/<id>`. */
   directory: string;
-  facts: SessionRetention;
+  facts: Omit<SessionRetention, "archived">;
   /** Its project or the session itself is archived. */
   archived: boolean;
   /**
@@ -76,6 +77,8 @@ export interface SessionFiles {
   /** A credential receipt still names this home. */
   pendingCredentials: (home: string) => boolean;
   now?: number;
+  /** The most the agent's /tmp may hold; tests lower it. */
+  tmpLimit?: number;
 }
 
 /**
@@ -89,30 +92,26 @@ export async function releaseSessionFiles(o: SessionFiles) {
   // trash folder, so work that starts later never finds a half-removed
   // folder; the copy is deleted afterwards. The trash is emptied first, so a
   // pass that stopped while deleting leaves nothing behind for long.
-  const trash = resolve(o.directory, ".released");
-  await rm(trash, { recursive: true, force: true });
-  const remove = async (path: string, safe = () => true) => {
-    const target = resolve(o.directory, path);
+  // The folder itself stays, as a turn may be moving files into it.
+  const trash = resolve(o.directory, releasedFolder);
+  for (const e of entries(trash)) await removeTree(resolve(trash, e.name));
+  const remove = async (path: string | Buffer, safe = () => true) => {
     if (o.busy() || !safe()) return false;
-    const copy = resolve(trash, randomUUID());
+    let copy: string;
     try {
-      mkdirSync(trash, { recursive: true });
-      renameSync(target, copy);
+      copy = release(o.directory, path);
     } catch {
       return false;
     }
-    removed.push(path);
-    await rm(copy, { recursive: true, force: true });
+    removed.push(path.toString());
+    await removeTree(copy);
     return true;
   };
   // Leftovers from before the trash folder: `<name>.released-<uuid>`.
   for (const folder of ["executions", "agent-homes"])
     for (const e of entries(resolve(o.directory, folder)))
       if (/\.released-[0-9a-f-]{36}$/.test(e.name))
-        await rm(resolve(o.directory, folder, e.name), {
-          recursive: true,
-          force: true,
-        });
+        await removeTree(resolve(o.directory, folder, e.name));
   const finished = new Map(
     o.facts.executions
       .filter((e) => !unfinished.has(e.status))
@@ -143,6 +142,16 @@ export async function releaseSessionFiles(o: SessionFiles) {
       !o.pendingCredentials(home)
     )
       await remove(`agent-homes/${e.name}`);
+  }
+  const tmp = resolve(o.directory, agentTmp);
+  if (lstatSync(tmp, { throwIfNoEntry: false })?.isDirectory()) {
+    const held = o.archived ? undefined : await measureAgentTmp(tmp, o.busy);
+    if (o.archived || (held && held.bytes > (o.tmpLimit ?? agentTmpLimit)))
+      await remove(agentTmp);
+    else
+      for (const e of held?.entries ?? [])
+        if (now - e.changed >= executionRetentionMs)
+          await remove(Buffer.concat([Buffer.from(`${agentTmp}/`), e.name]));
   }
   for (const harness of harnessIds) {
     const { conversation, disposable = [] } = harnesses[harness];

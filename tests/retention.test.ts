@@ -130,6 +130,7 @@ test("only the conversations a later turn may resume are kept", async (t) => {
   f.file(`${codex}/rollout-2026-12-08T11-00-00-${uuid(4)}.jsonl`);
   f.file("agent-homes/codex/.codex/auth.json");
   const facts: SessionRetention = {
+    archived: false,
     executions: [],
     conversations: [
       { harness: "claude", id: uuid(2) },

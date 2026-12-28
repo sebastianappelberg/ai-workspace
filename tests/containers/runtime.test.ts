@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Runtime } from "../../server/runtime.ts";
+import { prepareAgentTmp } from "../../server/agent-tmp.ts";
 import { command } from "../../server/execution.ts";
 import { harnesses } from "../../server/harness/index.ts";
 import { harnessIds } from "../../shared/harnesses.ts";
@@ -232,6 +233,45 @@ test("installed Claude reports model versions through initialization without inf
   const models = parseClaudeModels(result.stdout);
   assert.ok(models.some((model) => /\d+\.\d+/.test(model.name)));
   assert.ok(models.some((model) => model.id === "opus"));
+});
+test("the agent's /tmp folder keeps files across containers, executable but without device or setuid powers", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-agent-tmp-"));
+  // As a turn runs it (server/turn-harness.ts), with a shell for the harness.
+  const run = async (script: string) =>
+    command(
+      "docker",
+      [
+        "run",
+        "--rm",
+        "--init",
+        "--read-only",
+        "--user",
+        `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--mount",
+        `type=bind,src=${await prepareAgentTmp(root)},dst=/tmp`,
+        image,
+        "sh",
+        "-c",
+        script,
+      ],
+      { timeout: 45_000 },
+    );
+  try {
+    const listen = `node -e 'require("net").createServer().listen("/tmp/s", () => process.kill(process.pid, "SIGKILL"))'`;
+    const first = await run(
+      `printf '#!/bin/sh\\necho kept' > /tmp/check && chmod 4755 /tmp/check && { ${listen}; test -S /tmp/s; }`,
+    );
+    assert.equal(first.code, 0, first.stderr);
+    const second = await run(
+      "/tmp/check && test ! -e /tmp/s && ! mknod /tmp/null c 1 3 && grep NoNewPrivs /proc/self/status",
+    );
+    assert.equal(second.code, 0, second.stderr);
+    assert.match(second.stdout, /^kept\nNoNewPrivs:\s+1/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 test("Vite hot reload observes atomic editor saves through a warm runtime", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-vite-"));

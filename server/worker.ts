@@ -76,6 +76,7 @@ import {
   type DeliveryTarget,
 } from "./protocol.ts";
 import { startTurn, type ActiveTurn, type TurnDeps } from "./turn.ts";
+import { runningAgents } from "./turn-harness.ts";
 import { executionFolders, releaseSessionFiles } from "./retention.ts";
 import { releaseIdleDependencies } from "./idle-dependencies.ts";
 import { runTool } from "./agent-tools.ts";
@@ -459,7 +460,7 @@ async function releaseIdleCaches(environments: Environments) {
  */
 async function retainSessionFiles(environments: Environments) {
   let removed = 0;
-  for (const { session: s, project } of environments) {
+  for (const { session: s } of environments) {
     if (stopping) return;
     const directory = runtime.directory(s.id);
     if (!existsSync(directory)) continue;
@@ -470,12 +471,17 @@ async function retainSessionFiles(environments: Environments) {
       [...active.values()].some((x) => x.job.session.id === s.id);
     if (busy()) continue;
     try {
+      // An earlier turn's agent that couldn't be stopped; the next turn, or a
+      // worker restart, stops it.
+      if ((await runningAgents(scope, s.id)).length) continue;
       const facts = await app(
         "retention",
         { executions: executionFolders(directory) },
         s.id,
       );
-      const archived = !!(s.archivedAt || project.archived);
+      // As of `since`, unlike the listing: other maintenance ran after it, and
+      // the session may have been restored and used meanwhile.
+      const { archived } = facts;
       removed += (
         await releaseSessionFiles({
           directory,

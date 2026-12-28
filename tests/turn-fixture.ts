@@ -37,6 +37,10 @@ export async function turn(
     reply?: string;
     /** The agent's first run ends with an unresolved conflict in the index. */
     conflict?: boolean;
+    /** Files the session's /tmp holds before the turn. */
+    tmp?: string[];
+    /** An earlier turn's agent, whose Docker client died, still runs. */
+    leftAgent?: boolean;
   } = {},
 ) {
   // The fixture executable lives in the ignored checkout-local directory,
@@ -56,6 +60,8 @@ if(args.includes('workbench.role=agent')) {
  const round=all.length-1;
  const env=(name)=>args.find(a=>a.startsWith(name+'='))?.slice(name.length+1);
  const mount=(dst)=>args.find(a=>a.includes(',dst='+dst))?.match(/src=([^,]+)/)?.[1];
+ const tmp=mount('/tmp');
+ if(tmp) { fs.appendFileSync(path.join(root,'tmp.jsonl'),JSON.stringify(fs.readdirSync(tmp).sort())+'\\n'); fs.writeFileSync(path.join(tmp,'run-'+round),''); }
  if(!round) {
   fs.copyFileSync(path.join(mount('/context'),'context.json'),path.join(root,'context.json'));
   const attachDir=path.join(mount('/context'),'attachments');
@@ -84,6 +90,11 @@ if(args.includes('workbench.role=agent')) {
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:round?'Fix attempt '+round+'.':${JSON.stringify(scenario.reply ?? "Saved edit.")}}}));
  process.exit(0);
 }
+if(args.includes('left-agent')) { fs.writeFileSync(path.join(root,'left.json'),JSON.stringify(fs.readdirSync(path.join(repo,'../agent-tmp')))); process.exit(0); }
+if(args.includes('label=workbench.session=fix-session')) {
+ if(args[0]==='ps' && ${!!scenario.leftAgent} && !fs.existsSync(path.join(root,'left.json'))) console.log('left-agent');
+ process.exit(0);
+}
 if(args[0]==='port') { console.log('0.0.0.0:'+process.env.FIX_FIXTURE_PORT); process.exit(0); }
 if(args[0]==='exec' && args.includes('build-preview')) {
  if(fs.existsSync(path.join(repo,'round-0.txt')) && !fs.existsSync(path.join(repo,'fixed.txt'))) { console.log('compile error in main.go'); process.exit(2); }
@@ -94,6 +105,11 @@ if(args[0]==='exec' && args.includes('validate')) {
  console.log('fork/exec /tmp/go-build1/a.test: permission denied'); process.exit(1);
 }
 `;
+  if (scenario.tmp) {
+    const tmp = resolve(repo, "../agent-tmp");
+    mkdirSync(tmp, { recursive: true });
+    for (const name of scenario.tmp) writeFileSync(resolve(tmp, name), "");
+  }
   // Git holds the turn's final two-tree lookup (after the agent ran) open
   // until a heartbeat has delivered the owner's Stop.
   const lookup = resolve(root, "lookup");
@@ -114,6 +130,8 @@ exec '${git}' "$@"
     "build-preview",
     "validate",
     "port",
+    "left-agent",
+    "label=workbench.session=fix-session",
   ]);
   writeFileSync(
     resolve(root, "fixture-auth.json"),
@@ -274,6 +292,13 @@ exec '${git}' "$@"
         .filter((r) => r.path === "/executions/fix-execution/turn")
         .map((r) => r.body.turn),
       runs,
+      /** What each agent run found in /tmp. */
+      tmp: read("tmp.jsonl", "")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as string[]),
+      /** What /tmp held as the earlier turn's agent was stopped. */
+      leftAgent: JSON.parse(read("left.json", "null")) as string[] | null,
       lookedUp: existsSync(lookup),
       context: JSON.parse(read("context.json", "null")),
       attachments: existsSync(resolve(root, "attachments.json"))

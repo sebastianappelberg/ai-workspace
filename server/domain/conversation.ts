@@ -115,7 +115,7 @@ export function createConversation(
   }
 
   /**
-   * What the worker may release of a session's files: the named executions'
+   * What the worker may release of a session's files: whether it is archived, the named executions'
    * kind, status and last change, and the native conversations a turn may
    * still resume. That is each provider's latest conversation, which a new
    * turn continues, and those of executions that may still run again: queued,
@@ -126,7 +126,11 @@ export function createConversation(
     sessionId: string,
     executionIds: string[],
   ): SessionRetention {
-    store.require("sessions", sessionId);
+    const session = store.require("sessions", sessionId);
+    const archived = !!(
+      session.archivedAt ||
+      store.require("projects", session.projectId).archivedAt
+    );
     const executions = [...new Set(executionIds)].flatMap((id) => {
       const e = store.get("executions", id);
       return e?.sessionId === sessionId
@@ -154,7 +158,7 @@ export function createConversation(
         kept.set(`${native.harness}:${native.id}`, native);
       newest.add(native.harness);
     }
-    return { executions, conversations: [...kept.values()] };
+    return { archived, executions, conversations: [...kept.values()] };
   }
 
   return { conversation, retention };

@@ -150,6 +150,8 @@ export interface Project extends Entity {
   tuned?: ProjectTuning;
   lastInteractionAt: string;
   archivedAt?: string;
+  /** When it last came back from the archive; its agents' /tmp starts empty. */
+  restoredAt?: string;
   /** Owner-only: sessions may run a privileged, session-private engine. */
   allowContainerEngine?: boolean;
   /** Owner-only: Merge to main runs the independent review (absent = true). */
@@ -187,6 +189,8 @@ export interface Session extends Entity {
   panelRevision: number;
   contextDocumentIds: string[];
   archivedAt?: string;
+  /** When it last came back from the archive; its agents' /tmp starts empty. */
+  restoredAt?: string;
   /** Who started this session, when not the owner. */
   origin?: Origin;
   /**

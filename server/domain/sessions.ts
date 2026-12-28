@@ -255,6 +255,7 @@ export function createSessions(
         const put = store.put("sessions", {
           ...(archived ? held(x) : x),
           archivedAt: archived ? (x.archivedAt ?? now()) : undefined,
+          ...(!archived && x.archivedAt && { restoredAt: now() }),
           // Reports and awaits the session asked for stop when it is put away.
           ...(archived && { followUpsCancelledAt: now(), awaiting: undefined }),
         });
@@ -298,6 +299,7 @@ export function createSessions(
       const value = store.put("projects", {
         ...p,
         archivedAt: archived ? (p.archivedAt ?? now()) : undefined,
+        ...(!archived && p.archivedAt && { restoredAt: now() }),
       });
       store.event(
         archived ? "project.archived" : "project.restored",

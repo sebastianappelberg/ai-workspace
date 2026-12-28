@@ -61,6 +61,8 @@ export type WorkerExit = z.infer<typeof workerExitSchema>;
 
 /** What `retention` reports of a session, for the worker's file retention. */
 export interface SessionRetention {
+  /** The session or its project is archived now. */
+  archived: boolean;
   executions: {
     id: string;
     kind: Execution["kind"];
