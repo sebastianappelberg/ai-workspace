@@ -2,7 +2,7 @@
 // Google AI Pro login (tests/fixtures/antigravity, anonymized).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -558,35 +558,6 @@ time.sleep(60)
       });
     });
     assert.equal(await exited, 0);
-  },
-);
-
-driverTest(
-  "the sign-in driver explains an agent image without agy instead of failing with a traceback",
-  async () => {
-    using dir = mkdtempDisposableSync(
-      resolve(tmpdir(), "workbench-agy-login-"),
-    );
-    const python = execFileSync("sh", ["-c", "command -v python3"], {
-      encoding: "utf8",
-    }).trim();
-    const child = spawn(python, ["-c", agyLogin], {
-      env: { ...process.env, HOME: dir.path, PATH: dir.path },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let output = "",
-      errors = "";
-    child.stdout.on("data", (chunk) => (output += chunk));
-    child.stderr.on("data", (chunk) => (errors += chunk));
-    const code = await new Promise<number | null>((done) =>
-      child.on("close", done),
-    );
-    assert.equal(code, 1);
-    assert.equal(errors, "");
-    assert.equal(
-      output,
-      "This agent image has no Antigravity CLI yet. Sign in again once the agent image has updated.\n",
-    );
   },
 );
 

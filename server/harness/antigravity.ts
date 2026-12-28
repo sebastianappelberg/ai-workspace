@@ -241,16 +241,11 @@ function agyAuthFailure(log: string, stderr: string): boolean {
  * complete, passes the owner's code to agy, and exits once agy has saved a
  * login. agy draws the address in pieces, so it is read only once the screen
  * has been still for a second, and only a whole request is relayed, once. In
- * a terminal (`npm run local:login`) agy's screen is shown as is. An image
- * without agy gets a plain explanation instead of the child's traceback.
+ * a terminal (`npm run local:login`) agy's screen is shown as is.
  */
-export const agyLogin = String.raw`import fcntl, json, os, pty, re, select, shutil, signal, struct, sys, termios, time, tty, urllib.parse
+export const agyLogin = String.raw`import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time, tty, urllib.parse
 token = os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token")
 relay = not os.isatty(1)
-if not shutil.which("agy"):
-  # An agent image from before Antigravity support.
-  print("This agent image has no Antigravity CLI yet. Sign in again once the agent image has updated.", flush=True)
-  sys.exit(1)
 pid, fd = pty.fork()
 if pid == 0:
   # A wide screen keeps the sign-in address on one line.

@@ -308,16 +308,15 @@ function plausibleRefresh(harness: Provider, login: Auth, refreshed: Auth) {
   );
 }
 type Receipt = {
-  version: 1 | 2;
+  version: 2;
   harness: Provider;
   home: string;
   source: string;
   generation: string;
-  // Version 1 receipts may lack these lifecycle fields. They are still read so
-  // recovery never fails on one, but without a container or a confirmed
-  // termination their credentials stay unconfirmed.
+  // Absent when the invocation named no container; until its termination is
+  // confirmed, such a receipt's credentials stay unconfirmed.
   container?: string;
-  terminated?: boolean;
+  terminated: boolean;
 };
 export type CredentialOutcome =
   | "supplied"
@@ -374,7 +373,7 @@ function readReceipt(file: string): Receipt | undefined {
     parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : undefined;
-  if (!value || (value.version !== 1 && value.version !== 2))
+  if (value?.version !== 2)
     throw new Error("Unsupported subscription receipt version");
   if (
     !isHarness(value.harness) ||
@@ -383,7 +382,7 @@ function readReceipt(file: string): Receipt | undefined {
     (value.container !== undefined &&
       (typeof value.container !== "string" ||
         !/^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/.test(value.container))) ||
-    (value.terminated !== undefined && typeof value.terminated !== "boolean") ||
+    typeof value.terminated !== "boolean" ||
     typeof value.generation !== "string" ||
     !/^[a-f0-9]{64}$/.test(value.generation)
   )
@@ -430,7 +429,7 @@ export function returnCredentials(
     file = receiptFile(config, harness, home);
     const receipt = readReceipt(file);
     if (!receipt) return "no_receipt";
-    if (receipt.terminated !== true) return "termination_unconfirmed";
+    if (!receipt.terminated) return "termination_unconfirmed";
     const login = path && readAuth(path);
     if (
       !login ||
@@ -490,7 +489,7 @@ function adoptRunningCredentials(
     const login = path && readAuth(path);
     if (
       !receipt ||
-      receipt.terminated !== false ||
+      receipt.terminated ||
       !login ||
       !path ||
       resolve(path) !== receipt.source ||
@@ -512,7 +511,7 @@ function adoptRunningCredentials(
     // Shared login first: if the receipt update is lost, recovery sees a
     // changed shared login and keeps it rather than reverting it.
     writeAtomic(path, { ...login, ...subscription.forHome(refreshed) });
-    writeAtomic(file, { ...receipt, version: 2, generation });
+    writeAtomic(file, { ...receipt, generation });
     return generation;
   } catch {
     // The receipt stays; termination writeback and recovery retry adoption.
@@ -569,7 +568,7 @@ function markCredentialsTerminated(
 ) {
   const file = receiptFile(config, harness, home);
   const receipt = readReceipt(file);
-  if (receipt) writeAtomic(file, { ...receipt, version: 2, terminated: true });
+  if (receipt) writeAtomic(file, { ...receipt, terminated: true });
 }
 
 async function recoverReceipt(
@@ -579,7 +578,7 @@ async function recoverReceipt(
   stopContainer = stopSubscriptionContainer,
 ): Promise<CredentialOutcome> {
   const receipt = readReceipt(receiptFile(config, harness, home));
-  if (receipt && receipt.terminated !== true) {
+  if (receipt && !receipt.terminated) {
     try {
       if (receipt.container) await stopContainer(receipt.container);
       else return "termination_unconfirmed";
@@ -717,7 +716,7 @@ export async function runWithCredentials<T>(
   try {
     // Do not reseed or read a pending refresh until its recorded container stops.
     const pending = key && readReceipt(key);
-    if (pending && pending.terminated !== true) {
+    if (pending && !pending.terminated) {
       const outcome = await recoverReceipt(
         config,
         harness as Provider,

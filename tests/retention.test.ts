@@ -107,12 +107,7 @@ test("finished reviews lose their copy and home, and old executions their folder
   assert.ok(f.exists("agent-homes/claude/.claude/.credentials.json"));
   assert.ok(removed.includes(`executions/${old}`));
   // Nothing is left behind from the renamed copies.
-  assert.deepEqual(
-    readdirSync(resolve(f.directory, "executions")).filter((n) =>
-      n.includes(".released-"),
-    ),
-    [],
-  );
+  assert.deepEqual(readdirSync(resolve(f.directory, ".released")), []);
 });
 
 test("only the conversations a later turn may resume are kept", async (t) => {
@@ -335,8 +330,6 @@ test("a pass removes what an interrupted pass left in the trash, at any depth", 
   const review = uuid(1);
   // Left by a pass that stopped while deleting a nested review copy.
   f.file(`.released/${uuid(9)}/objects/pack/big.pack`);
-  // Left by a version that renamed beside the original.
-  f.file(`executions/${uuid(2)}.released-${uuid(8)}/provider.log`);
   f.file(`executions/${review}/review-git/HEAD`);
   f.file(`executions/${review}/context/context.json`);
   const removed = await releaseSessionFiles({

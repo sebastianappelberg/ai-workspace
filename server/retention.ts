@@ -107,11 +107,6 @@ export async function releaseSessionFiles(o: SessionFiles) {
     await removeTree(copy);
     return true;
   };
-  // Leftovers from before the trash folder: `<name>.released-<uuid>`.
-  for (const folder of ["executions", "agent-homes"])
-    for (const e of entries(resolve(o.directory, folder)))
-      if (/\.released-[0-9a-f-]{36}$/.test(e.name))
-        await removeTree(resolve(o.directory, folder, e.name));
   const finished = new Map(
     o.facts.executions
       .filter((e) => !unfinished.has(e.status))

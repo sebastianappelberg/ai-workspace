@@ -269,7 +269,7 @@ test("failed-stop retries confirm the previous container before recovery or home
   assert.equal(calls, 1);
 });
 
-test("restart recovery stops the receipted container and leaves an unconfirmed version 1 receipt alone", async (t) => {
+test("restart recovery stops the receipted container and refuses a version 1 receipt", async (t) => {
   const f = fixture(t);
   await assert.rejects(
     runWithCredentials(
@@ -306,15 +306,22 @@ test("restart recovery stops the receipted container and leaves an unconfirmed v
   );
   const legacy = f.read(file);
   legacy.version = 1;
-  delete legacy.terminated;
+  const shared = f.read(f.source);
   f.write(file, legacy);
   f.write(f.target, f.auth("legacy"));
-  assert.equal(
-    returnCredentials(f.config, "claude", f.home),
-    "termination_unconfirmed",
+  await assert.rejects(
+    recoverCredentials(f.config, () => assert.fail("nothing is recovered")),
+    /Unsupported subscription receipt version/,
   );
-  await recoverCredentials(f.config, (_, outcome) =>
-    assert.equal(outcome, "termination_unconfirmed"),
+  assert.deepEqual(f.read(file), legacy);
+  assert.deepEqual(f.read(f.source), shared);
+  // The current version always records whether its run has terminated.
+  const incomplete = { ...legacy, version: 2 };
+  delete incomplete.terminated;
+  f.write(file, incomplete);
+  await assert.rejects(
+    recoverCredentials(f.config, () => assert.fail("nothing is recovered")),
+    /Invalid subscription receipt/,
   );
 });
 
