@@ -100,7 +100,6 @@ export interface ActivityInput {
 export interface CompleteResult {
   status: "succeeded" | "failed" | "paused";
   output: string;
-  sessionId?: string;
   actualModel?: string;
   error?: string;
   retryAt?: string;

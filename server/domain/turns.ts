@@ -348,7 +348,6 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         ...e,
         status: result.status,
         ranAt: now(),
-        sessionIdNative: result.sessionId,
         actualModel: result.actualModel,
         usage: addUsage(e.usage, result.usage),
         context: result.context

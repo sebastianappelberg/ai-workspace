@@ -269,14 +269,7 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
         });
       }
       if (b.checkpoint) {
-        const cp = domain.checkpoint(s, {
-          ...b.checkpoint,
-          executionId: e.id,
-        });
-        store.put("executions", {
-          ...store.require("executions", e.id),
-          checkpointId: cp.id,
-        });
+        domain.checkpoint(s, { ...b.checkpoint, executionId: e.id });
       }
       // The turn's notice commits with the baseline its follow report moves.
       if (b.turn) {

@@ -510,7 +510,6 @@ export interface Execution extends Entity {
   editable: boolean;
   /** Turn mode recorded when queued (defaults to editable ? "build" : "plan" for older records). */
   mode?: TurnMode;
-  sessionIdNative?: string;
   parentExecutionId?: string;
   deliveryId?: string;
   reviewAndFix?: boolean;
@@ -532,7 +531,6 @@ export interface Execution extends Entity {
   retryAt?: string;
   /** Its automation gave its place to later runs: only Resume continues it. */
   resumeHeld?: boolean;
-  checkpointId?: string;
   reviewedRevision?: string;
   /** Number of recorded harness activity entries. */
   activityCount?: number;
@@ -1046,7 +1044,6 @@ export interface GitHubRepository {
   remote: string;
   private: boolean;
   description?: string;
-  pushedAt?: string;
 }
 interface DocumentRevision extends Entity {
   projectId: string;

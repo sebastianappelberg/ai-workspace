@@ -408,7 +408,6 @@ async function runTurn(
       : undefined;
   const lease = e.leaseToken!;
   let latestReply = "",
-    nativeId: string | undefined,
     latestProgress = "Preparing environment",
     dirty = false,
     reporting: Promise<void> | undefined;
@@ -873,7 +872,6 @@ async function runTurn(
       // The conversation's identity is saved as soon as it is known, so
       // even an interrupted or failed run can be continued.
       onNative: (native) => {
-        nativeId = native;
         void turn
           .save({ native: { harness: e.harness, id: native } })
           .catch((error) =>
@@ -986,7 +984,6 @@ async function runTurn(
     const completion: Completion = {
       ...result.completion,
       output: redact(parsed.output).slice(-200_000),
-      sessionId: parsed.nativeId,
       actualModel: parsed.actualModel,
       ...(usage ? { usage } : {}),
       ...(context ? { context } : {}),
@@ -1029,7 +1026,6 @@ async function runTurn(
     await complete({
       status: stopped() || deps.stopping() ? "paused" : "failed",
       output: redact(parsed?.output || latestReply).slice(-200_000),
-      sessionId: parsed?.nativeId || nativeId,
       actualModel: parsed?.actualModel,
       ...(usage ? { usage } : {}),
       ...(context ? { context } : {}),

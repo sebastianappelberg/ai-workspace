@@ -835,7 +835,6 @@ test("activity panel streams the harness's full processing and opens from the pr
         leaseToken: leased.leaseToken,
         status: "succeeded",
         output: "Done",
-        sessionId: "native-conversation",
         ...data,
       },
     });

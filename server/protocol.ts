@@ -376,7 +376,6 @@ const reviewSchema = z.object({
 const completionSchema = z.object({
   status: z.enum(["succeeded", "failed", "paused"]),
   output: z.string().max(200_000),
-  sessionId: z.string().max(200).optional(),
   actualModel: z.string().max(200).optional(),
   error: z.string().max(5000).optional(),
   retryAt: z.string().max(100).optional(),

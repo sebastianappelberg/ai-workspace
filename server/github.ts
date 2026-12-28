@@ -194,7 +194,6 @@ export function createGitHubConnection(
       html_url?: string;
       private?: boolean;
       description?: string | null;
-      pushed_at?: string | null;
     }[];
     return {
       last: last ?? n,
@@ -208,7 +207,6 @@ export function createGitHubConnection(
                 remote: r.html_url,
                 private: !!r.private,
                 description: r.description || undefined,
-                pushedAt: r.pushed_at || undefined,
               },
             ]
           : [],

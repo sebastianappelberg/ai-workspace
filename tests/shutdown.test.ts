@@ -485,7 +485,13 @@ describe("stopping services", { concurrency: true }, () => {
           (r) => r.path === "/executions/active-execution/complete",
         )!;
         assert.equal(completed.body.status, "paused", w.output());
-        assert.equal(completed.body.sessionId, "native-fixture");
+        const saved = w.requests.findIndex(
+          (r) => r.body.turn?.native?.id === "native-fixture",
+        );
+        assert.ok(
+          saved >= 0 && saved < w.requests.indexOf(completed),
+          "the conversation is saved before the turn completes",
+        );
         const runtime = new Runtime({
           root: resolve(w.root, "runtime"),
           repositoryRoot: w.root,

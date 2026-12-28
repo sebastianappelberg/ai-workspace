@@ -221,7 +221,6 @@ test("GitHub repositories load every page in parallel after the first and drop m
       remote: "https://github.com/owner/repo-1-0-v0",
       private: true,
       description: "First",
-      pushedAt: "2026-10-01T00:00:00Z",
     });
     assert.equal(repositories[1].description, undefined);
     assert.deepEqual(
