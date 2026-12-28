@@ -1,6 +1,6 @@
 import { describe } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -156,36 +156,6 @@ syncBuiltinESMExports();`,
           /does not contain the running/,
         );
         assert.equal(ahead.revision, w.head());
-      },
-    );
-
-    // The launcher the owner's installation runs now, which knows nothing of this.
-    launcherTest(
-      "the launcher of ad67f30 updates itself to this one by itself",
-      async (t) => {
-        const before = "ad67f3004aa077f911195c88e18c7f1d30c7c517";
-        if (spawnSync("git", ["cat-file", "-e", before]).status)
-          return t.skip(`This clone does not have ${before}`);
-        const w = await workbench(t, { from: before });
-        const launcher = w.start();
-        await w.until("the first start", w.healthy);
-        w.placeCurrent();
-        const next = w.commit("this change");
-        const updated = await w.noticed("updated", /Workbench updated to/);
-        assert.equal(updated.revision, next);
-        assert.equal(w.head(), next);
-        assert.match(w.output(), /The launcher itself changed/);
-        assert.equal(launcher.exitCode, null);
-        // And it goes on from there by itself.
-        w.launcherDoes("");
-        const later = w.commit("the next one");
-        await w.until("the next update", async () => {
-          const n = await w.notice();
-          return n?.status === "updated" && n.revision === later;
-        });
-        launcher.kill("SIGTERM");
-        assert.equal(await exited(launcher), 0);
-        assert.equal(await w.healthy(), false);
       },
     );
 

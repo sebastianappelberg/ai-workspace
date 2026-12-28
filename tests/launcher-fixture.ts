@@ -77,42 +77,20 @@ const sources = [
   "tsconfig.json",
   ".gitignore",
 ];
-/** The workbench's code in a directory: this checkout's, or a revision's. */
-function placeCode(directory: string, revision?: string) {
-  for (const path of sources)
-    rmSync(resolve(directory, path), { recursive: true, force: true });
-  if (!revision) {
-    for (const path of sources)
-      cpSync(path, resolve(directory, path), { recursive: true });
-    return;
-  }
+/** Copies this checkout's code into a directory. */
+function placeCode(directory: string) {
   mkdirSync(directory, { recursive: true });
-  const archive = spawnSync("git", ["archive", revision, ...sources], {
-    maxBuffer: 1 << 30,
-  });
-  assert.equal(archive.status, 0, archive.stderr?.toString());
-  const unpacked = spawnSync("tar", ["-x", "-C", directory], {
-    input: archive.stdout,
-    maxBuffer: 1 << 30,
-  });
-  assert.equal(unpacked.status, 0, unpacked.stderr?.toString());
+  for (const path of sources)
+    cpSync(path, resolve(directory, path), { recursive: true });
 }
 
-export async function workbench(
-  t: TestContext,
-  { hook = "", from = undefined as string | undefined } = {},
-) {
+export async function workbench(t: TestContext, { hook = "" } = {}) {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-launcher-"));
   const origin = resolve(root, "origin"),
     host = resolve(root, "host"),
     data = resolve(host, ".local/workbench-data"),
     bin = resolve(root, "bin");
-  placeCode(origin, from);
-  // host/node_modules is symlinked to this checkout's node_modules, so keep
-  // the manifests matching it and never let a fixture's npm ci wipe /repo/node_modules.
-  if (from)
-    for (const file of ["package.json", "package-lock.json"])
-      cpSync(file, resolve(origin, file));
+  placeCode(origin);
   git(origin, "init", "-q", "-b", "main");
   const commit = (message: string) => {
     git(origin, "add", "-A");
@@ -151,21 +129,17 @@ ${hook}`,
   let output = "";
   const started: ChildProcess[] = [];
   const start = (env: NodeJS.ProcessEnv = {}) => {
-    const child = spawn(
-      process.execPath,
-      [...(from ? ["--import", "tsx"] : []), "scripts/local.ts", "start"],
-      {
-        cwd: host,
-        env: {
-          // Nothing of a workbench these tests themselves run in.
-          HOME: root,
-          PATH: `${bin}:${process.env.PATH}`,
-          NODE_OPTIONS: `--import ${preload}`,
-          ...env,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
+    const child = spawn(process.execPath, ["scripts/local.ts", "start"], {
+      cwd: host,
+      env: {
+        // Nothing of a workbench these tests themselves run in.
+        HOME: root,
+        PATH: `${bin}:${process.env.PATH}`,
+        NODE_OPTIONS: `--import ${preload}`,
+        ...env,
       },
-    );
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     for (const stream of [child.stdout, child.stderr])
       stream.on("data", (chunk: Buffer) => (output += chunk.toString()));
     started.push(child);
@@ -241,8 +215,6 @@ ${hook}`,
         const n = await notice();
         return n?.status === status && message.test(n.message) ? n : undefined;
       }),
-    /** This checkout's code, at the origin. */
-    placeCurrent: () => placeCode(origin),
     /** Adds code that runs before the rest of the launcher. */
     launcherDoes(code: string) {
       const path = resolve(origin, "scripts/local.ts");

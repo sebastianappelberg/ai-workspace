@@ -38,7 +38,10 @@ test("systemd units, package scripts, and local launcher invoke plain node witho
     assert.doesNotMatch(content, /\btsx\b/, unit);
   }
 
-  const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
+  const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+  const { scripts } = pkg;
+  assert.equal(pkg.dependencies?.tsx, undefined, "dependencies.tsx");
+  assert.equal(pkg.devDependencies?.tsx, undefined, "devDependencies.tsx");
   const plainScripts = [
     "local",
     ...Object.keys(scripts).filter((name) => name.startsWith("local:")),
@@ -62,6 +65,8 @@ test("systemd units, package scripts, and local launcher invoke plain node witho
 
   const launcher = readFileSync("scripts/local.ts", "utf8");
   assert.doesNotMatch(launcher, /"--import",\s*"tsx"/);
+  const launcherFixture = readFileSync("tests/launcher-fixture.ts", "utf8");
+  assert.doesNotMatch(launcherFixture, /\btsx\b/);
 });
 
 test("backend entrypoints and local launcher run directly under plain node", () => {
