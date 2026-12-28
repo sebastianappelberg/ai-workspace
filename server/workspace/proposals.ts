@@ -487,11 +487,7 @@ export function createWorkspaceProposals(
     const a = store.require("artifacts", id);
     domain.session(a.sessionId, owner);
     const p = store.get("proposals", id);
-    if (!p)
-      return {
-        status: a.appliedAt ? "applied" : "legacy",
-        message: "This proposal needs a new version before it can be applied.",
-      };
+    ensure(p, "Proposal not found", 404);
     const latest = store.latestArtifactVersion(a.sessionId, a.artifactId);
     const versions = store
       .all("proposals", { sessionId: a.sessionId })

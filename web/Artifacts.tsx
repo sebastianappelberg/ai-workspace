@@ -32,7 +32,6 @@ function Proposal({
     warning?: string;
     before?: unknown;
     after?: unknown;
-    message?: string;
   }>();
   useEffect(() => {
     let current = true;
@@ -109,8 +108,7 @@ function Proposal({
                       ? "Discarded from Approvals. Ask Workspace again if you want it."
                       : proposal.status === "expired"
                         ? "This proposal expired after a week. Ask Workspace again if you still want it."
-                        : (proposal.message ??
-                          "This proposal needs a new validated version before it can be applied.")}
+                        : "This proposal needs a new validated version before it can be applied."}
         </p>
       )}
     </div>

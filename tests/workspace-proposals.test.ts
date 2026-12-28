@@ -73,46 +73,33 @@ test("the owner undoes a workspace action, unless what it changed has changed si
   );
 });
 
-test("an applied Workspace proposal stays applied", async (t) => {
-  const { domain, store, request, target, workspace } = setup(t);
-  const ws = domain.createSession(owner, {
-    projectId: workspace.id,
-    prompt: "Can Garden use Docker?",
-    mode: "plan",
-    requestId: "docker",
+test("an applied Workspace proposal stays applied, and other artifacts have no proposal", async (t) => {
+  const { turn, project, domain, store, request, approve, target } = setup(t);
+  const { act, job } = turn("Rename the garden");
+  const proposal = await act("update_project", {
+    projectId: project.id,
+    name: "Allotment",
   });
-  const proposal = domain.artifact(ws, {
-    kind: "document",
-    name: "Allow Docker in Garden",
-    mime: "application/vnd.workbench.action+json",
-    content: JSON.stringify({
-      format: "workbench-action/1",
-      action: "allow_container_engine",
-      input: { projectId: target.projectId, allow: true },
-    }),
-  });
-  const applied = await request(
-    `/api/artifacts/${proposal.id}/applied`,
-    "POST",
-  );
-  assert.equal(applied.status, 200);
-  const view = (await request(`/api/sessions/${ws.id}`)).body;
-  assert.ok(view.artifacts.find((a: any) => a.id === proposal.id).appliedAt);
+  const artifact = async () =>
+    (await request(`/api/sessions/${job.session.id}`)).body.artifacts.find(
+      (a: any) => a.id === proposal.body.id,
+    );
+  assert.equal((await artifact()).appliedAt, undefined);
+  assert.equal((await approve(proposal)).status, 200);
+  assert.ok((await artifact()).appliedAt);
   assert.equal(
-    (await request(`/api/artifacts/${proposal.id}/proposal`)).body.status,
+    (await request(`/api/artifacts/${proposal.body.id}/proposal`)).body.status,
     "applied",
   );
-  // Only proposals in Workspace sessions carry the mark.
   const note = domain.artifact(store.require("sessions", target.id), {
     kind: "document",
     name: "Notes",
     mime: "text/markdown",
     content: "Beds",
   });
-  assert.equal(
-    (await request(`/api/artifacts/${note.id}/applied`, "POST")).status,
-    409,
-  );
+  const missing = await request(`/api/artifacts/${note.id}/proposal`);
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error, "Proposal not found");
 });
 
 test("Workspace configuration needs exact owner Apply, rejects stale/replayed proposals and preserves omitted definition fields", async (t) => {

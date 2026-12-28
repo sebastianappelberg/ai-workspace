@@ -813,7 +813,6 @@ test("under manual control, an owner's proof blocks every manual change until it
         content: "package main",
         version: "v",
       }),
-      await request(`${path}/commands`, "POST", { command: "touch main.go" }),
       await request(`${path}/checkpoints`, "POST", { label: "Mine" }),
       await request(`${path}/checkpoints/${"a".repeat(40)}/restore`, "POST"),
       await request(`${path}/control`, "DELETE"),
@@ -845,7 +844,7 @@ test("under manual control, an owner's proof blocks every manual change until it
     assert.match(validation.output!, /code changed while its definition/);
     // Afterwards manual work continues.
     assert.equal(
-      (await request(`${path}/commands`, "POST", { command: "true" })).status,
+      (await request(`${path}/checkpoints`, "POST", { label: "Mine" })).status,
       200,
     );
   } finally {

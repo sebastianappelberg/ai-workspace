@@ -1,8 +1,6 @@
 import { z } from "zod";
 import { ensure } from "../domain.ts";
-import { now } from "../store.ts";
 import { binaryArtifact } from "../../shared/types.ts";
-import { proposalMime } from "../../shared/workspace.ts";
 import {
   attachmentBytes,
   mediaType,
@@ -17,8 +15,7 @@ const attachmentMime =
   /^(text\/plain|text\/markdown|application\/pdf|image\/(png|jpeg|webp))$/;
 
 export function registerArtifactRoutes(app: App, deps: AppDeps) {
-  const { store, domain, workspace, approvals, actions } = deps;
-  const { event } = actions;
+  const { store, domain, workspace, approvals } = deps;
 
   app.get("/api/sessions/:id/artifacts", (c) => {
     const s = session(deps, c);
@@ -102,33 +99,6 @@ export function registerArtifactRoutes(app: App, deps: AppDeps) {
         "Content-Disposition": "attachment",
       }),
     });
-  });
-  // The owner applied a Workspace proposal through its own route; this only
-  // remembers that, so the proposal shows as applied after a reload.
-  app.post("/api/artifacts/:id/applied", (c) => {
-    const a = store.get("artifacts", c.req.param("id"));
-    ensure(a, "Artifact not found", 404);
-    const s = domain.session(a.sessionId, owner(c));
-    ensure(
-      a.mime === proposalMime && domain.inWorkspace(s),
-      "Only Workspace proposals are applied",
-      409,
-    );
-    ensure(
-      !store.get("proposals", a.id),
-      "Use the atomic Apply action for this proposal",
-      409,
-    );
-    return c.json(
-      store.transaction(() => {
-        const value = store.put("artifacts", {
-          ...a,
-          appliedAt: a.appliedAt ?? now(),
-        });
-        event(s, "artifact.applied", { id: a.id });
-        return value;
-      }),
-    );
   });
   // One inbox over every provider's approvals; each row is applied where it
   // was proposed (Owner Apply on the artifact, a passkey on the batch).

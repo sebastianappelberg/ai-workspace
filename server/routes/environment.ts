@@ -252,23 +252,6 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
       }),
     );
   });
-  app.post("/api/sessions/:id/commands", async (c) => {
-    const s = session(deps, c);
-    ensureEditableSession(s);
-    // Nothing changes the session while its definition is being proven.
-    domain.ensureNotProving(s);
-    ensure(
-      s.writer === "owner" && !s.activeExecutionId && !s.readOnly,
-      "Take manual control before running commands",
-      409,
-    );
-    const b = z
-      .object({ command: z.string().min(1).max(20_000) })
-      .parse(await c.req.json());
-    const r = await call(s, "command", { script: b.command });
-    domain.invalidate(s);
-    return c.json(r);
-  });
   app.get("/api/sessions/:id/diff", async (c) =>
     c.json(await actions.diff(session(deps, c))),
   );

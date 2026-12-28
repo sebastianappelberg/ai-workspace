@@ -108,7 +108,7 @@ Preparing an environment, proving a definition the owner saves, rebuilding a pre
 
 Preparing and resetting data are wakes: they [follow the default branch](#following-main) before the runtime starts, deferring conflicts to the next Build turn.
 
-Short owner actions remain direct calls: manual control, editor saves, commands, checkpoints and restore. Under manual control, starting the runtime and rebuilding after a manual change are also direct calls, because the owner already holds the writer.
+Short owner actions remain direct calls: manual control, editor saves, checkpoints and restore. Under manual control, starting the runtime and rebuilding after a manual change are also direct calls, because the owner already holds the writer.
 
 ### Repository creation
 
