@@ -21,8 +21,12 @@ export function writeFakeDocker(
     `#!/bin/sh
 node() { exec ${JSON.stringify(process.execPath)} ${JSON.stringify(module)} "$@"; }
 case "$1" in
-  image) exit 1 ;;
-  inspect) echo true; exit 0 ;;
+  image)
+    case "$*" in *'{{.Id}}'*) echo sha256:fake; exit 0 ;; esac
+    exit 1 ;;
+  inspect)
+    case "$*" in *'{{.Image}}'*) echo sha256:fake; exit 0 ;; esac
+    echo true; exit 0 ;;
 esac
 for arg; do
   case "$arg" in ${forward.join("|")}) node "$@" ;; esac

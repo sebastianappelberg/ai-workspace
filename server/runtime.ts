@@ -156,6 +156,7 @@ import {
   mainRef,
   safeDiff,
   setupCacheSnapshots,
+  type AdoptedEngineVolume,
   type CloneSource,
   type EngineTemplate,
   type FollowInput,
@@ -262,6 +263,7 @@ export class Runtime {
       engineImage: () => this.engineImage(),
       engineCli: () => this.engineCli(),
       engineVolume: (id: string) => this.engineVolume(id),
+      transfer: (image: string, engine: string) => this.transfer(image, engine),
       freeSpace: () => this.freeSpace(),
       templates: () => this.templates(),
       isBuildingTemplate: () => !!this.templateBuild,
@@ -302,8 +304,11 @@ export class Runtime {
         definition: EnvironmentDefinition,
         phase: PreparePhase,
       ) => this.provisionEngineData(id, definition, phase),
-      adoptEngineVolume: (id: string, state: RuntimeState, adopted?: string) =>
-        this.adopt(id, state, adopted),
+      adoptEngineVolume: (
+        id: string,
+        state: RuntimeState,
+        adopted?: AdoptedEngineVolume,
+      ) => this.adopt(id, state, adopted),
       setupCache: (
         id: string,
         projectId: string,
@@ -681,14 +686,18 @@ export class Runtime {
   engineVolume(id: string) {
     return engineVolume(this.host, id);
   }
-  private async adopt(id: string, state: RuntimeState, adopted?: string) {
+  private async adopt(
+    id: string,
+    state: RuntimeState,
+    adopted?: AdoptedEngineVolume,
+  ) {
     return adoptEngineVolume(this.host, this.engineState, id, state, adopted);
   }
   async provisionEngineData(
     id: string,
     definition: EnvironmentDefinition,
     phase: PreparePhase,
-  ): Promise<string | undefined> {
+  ) {
     return provisionEngineData(
       this.host,
       this.engineState,
@@ -864,6 +873,7 @@ export class Runtime {
         ) {
           await this.dropEngine(id);
           state.engineVolume = undefined;
+          state.preloadedImages = undefined;
         }
         state.status = "sleeping";
         state.services = [];
@@ -1089,6 +1099,7 @@ export class Runtime {
       status: "sleeping",
       services: [],
       engineVolume: undefined,
+      preloadedImages: undefined,
       preview: { status: "none" },
     });
   }

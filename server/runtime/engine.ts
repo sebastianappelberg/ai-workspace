@@ -29,7 +29,9 @@ import {
   engineHost,
   engineImageLabel,
   hash,
+  type AdoptedEngineVolume,
   type EngineTemplate,
+  type PreloadedImage,
   type PreparePhase,
   type RuntimeHost,
   type RuntimeState,
@@ -188,7 +190,7 @@ export async function startEngine(
     ]);
   }
   await engineReady(host, name);
-  await preload(host, name, engineOf(definition)?.preload ?? [], phase);
+  await preload(host, name, engineOf(definition)?.preload ?? [], phase, id);
 }
 
 export async function engineReady(host: RuntimeHost, name: string) {
@@ -205,31 +207,88 @@ export async function engineReady(host: RuntimeHost, name: string) {
   }
 }
 
-/** Copies the images an engine lacks from the host engine. */
+async function engineImageId(
+  host: RuntimeHost,
+  engine: string,
+  image: string,
+): Promise<string | undefined> {
+  const r = await host.run("docker", [
+    "exec",
+    engine,
+    "docker",
+    "image",
+    "inspect",
+    "--format",
+    "{{.Id}}",
+    image,
+  ]);
+  return r.code === 0 ? r.stdout.trim() || undefined : undefined;
+}
+
+/**
+ * Preloaded images missing from `engine`, whose host image ID changed since
+ * they were loaded, or whose DinD image ID changed inside the session engine.
+ * Recording host and DinD IDs separately works even when host and DinD use
+ * different Docker image stores.
+ */
+export async function outdatedPreloads(
+  host: RuntimeHost,
+  engine: string,
+  images: string[],
+  recorded?: Record<string, PreloadedImage>,
+): Promise<string[]> {
+  if (!images.length) return [];
+  const { ids } = await hostImages(host, images);
+  const outdated: string[] = [];
+  for (let i = 0; i < images.length; i++) {
+    const image = images[i];
+    const rec = recorded?.[image];
+    if (recorded && (!rec?.host || !rec?.engine || rec.host !== ids[i])) {
+      outdated.push(image);
+      continue;
+    }
+    const inEngine = await engineImageId(host, engine, image);
+    if (!inEngine || (rec && rec.engine !== inEngine)) outdated.push(image);
+  }
+  return outdated;
+}
+
+/** Copies the images an engine lacks, holds from an older host image ID, or replaced in-session. */
 export async function preload(
   host: RuntimeHost,
   engine: string,
   images: string[],
   phase: PreparePhase,
+  sessionId?: string,
 ) {
-  const missing: string[] = [];
-  for (const image of images) {
-    const present = await host.run("docker", [
-      "exec",
-      engine,
-      "docker",
-      "image",
-      "inspect",
-      image,
-    ]);
-    if (present.code) missing.push(image);
-  }
-  if (!missing.length) return;
-  const { bytes } = await hostImages(host, missing);
+  if (!images.length) return;
+  const recorded = sessionId
+    ? (host.state(sessionId)?.preloadedImages ?? {})
+    : undefined;
+  const outdated = await outdatedPreloads(host, engine, images, recorded);
+  if (!outdated.length) return;
+  const { ids, bytes } = await hostImages(host, outdated);
   await ensureDiskSpace(host, bytes);
-  for (const image of missing) {
+  for (let i = 0; i < outdated.length; i++) {
+    const image = outdated[i];
     phase("Copying a preloaded image into the engine", image);
-    await transfer(host, image, engine);
+    await host.transfer(image, engine);
+    if (sessionId) {
+      const inEngine = await engineImageId(host, engine, image);
+      if (!inEngine)
+        throw new Error(
+          `Preloaded image ${image} was not found in the session engine after transfer`,
+        );
+      const current = host.state(sessionId);
+      if (current)
+        host.save(sessionId, {
+          ...current,
+          preloadedImages: {
+            ...current.preloadedImages,
+            [image]: { host: ids[i], engine: inEngine },
+          },
+        });
+    }
   }
 }
 
@@ -340,7 +399,7 @@ export async function templateKey(host: RuntimeHost, images: string[]) {
   const key = hash(
     JSON.stringify([host.config.root, engineImage(host), sorted, ids]),
   ).slice(0, 24);
-  return { key, images: sorted, bytes };
+  return { key, images: sorted, bytes, ids };
 }
 
 /** Runs `fn` with the current template for `images`, building it first if needed. */
@@ -348,22 +407,35 @@ export async function withEngineTemplate<T>(
   host: RuntimeHost,
   images: string[],
   phase: PreparePhase,
-  fn: (t: EngineTemplate) => Promise<T>,
+  fn: (
+    t: EngineTemplate,
+    preloadedImages: Record<string, PreloadedImage>,
+  ) => Promise<T>,
 ) {
   const wanted = await templateKey(host, images);
   return host.lock(`engine-template:${wanted.key}`, async () => {
     let t = template(host, wanted.key);
+    const hasEngineIds =
+      !!t && wanted.images.every((image) => !!t!.engineImages?.[image]);
     if (
       !t ||
+      !hasEngineIds ||
       (await host.run("docker", ["volume", "inspect", t.volume])).code
     ) {
+      if (t?.spare) await host.run("docker", ["volume", "rm", t.spare]);
       phase(
         "Preparing the shared engine template",
         `${wanted.images.join(", ")} (once per image version)`,
       );
       t = await buildTemplate(host, wanted.key, wanted.images, wanted.bytes);
     }
-    const result = await fn(t);
+    const preloadedImages: Record<string, PreloadedImage> = Object.fromEntries(
+      wanted.images.map((image, i) => [
+        image,
+        { host: wanted.ids[i], engine: t.engineImages![image] },
+      ]),
+    );
+    const result = await fn(t, preloadedImages);
     // `fn` may have taken or added the ready copy.
     writeTemplate(host, {
       ...(template(host, wanted.key) ?? t),
@@ -395,6 +467,7 @@ async function buildTemplate(
   await host.run("docker", ["rm", "-fv", builder]);
   await host.run("docker", ["volume", "rm", volume]);
   await ensureDiskSpace(host, bytes);
+  const engineImages: Record<string, string> = {};
   try {
     await host.docker([
       "volume",
@@ -425,6 +498,14 @@ async function buildTemplate(
     ]);
     await engineReady(host, builder);
     await preload(host, builder, images, () => {});
+    for (const image of images) {
+      const id = await engineImageId(host, builder, image);
+      if (!id)
+        throw new Error(
+          `Preloaded image ${image} was not found in the template builder`,
+        );
+      engineImages[image] = id;
+    }
     await host.docker(["stop", "--time", "60", builder]);
     await host.docker(["rm", builder]);
   } catch (error) {
@@ -441,6 +522,7 @@ async function buildTemplate(
     bytes,
     createdAt: now,
     lastUsedAt: now,
+    engineImages,
   };
   writeTemplate(host, t);
   return t;
@@ -548,28 +630,30 @@ export async function adoptEngineVolume(
   engineState: EngineState,
   id: string,
   state: RuntimeState,
-  adopted?: string,
+  adopted?: AdoptedEngineVolume,
 ) {
   if (!adopted) return;
-  engineState.claimed.delete(adopted);
+  if (adopted.volume) engineState.claimed.delete(adopted.volume);
   if (host.state(id)?.generation !== state.generation) {
-    await host.run("docker", ["volume", "rm", adopted]);
+    if (adopted.volume)
+      await host.run("docker", ["volume", "rm", adopted.volume]);
     return;
   }
-  state.engineVolume = adopted;
+  if (adopted.volume) state.engineVolume = adopted.volume;
+  state.preloadedImages = adopted.preloadedImages;
   host.save(id, state);
 }
 
 // A new engine with preloaded images takes over the template's ready copy,
 // or copies the shared template instead of loading every image again.
-// Returns the name of a ready copy it took over.
+// Returns the ready copy it took over (if any) and the host image IDs loaded.
 export async function provisionEngineData(
   host: RuntimeHost,
   engineState: EngineState,
   id: string,
   definition: EnvironmentDefinition,
   phase: PreparePhase,
-): Promise<string | undefined> {
+): Promise<AdoptedEngineVolume | undefined> {
   const images = engineOf(definition)?.preload ?? [];
   if (
     !images.length ||
@@ -579,22 +663,27 @@ export async function provisionEngineData(
     return;
   const volume = host.name(id, "engine-data");
   try {
-    return await withEngineTemplate(host, images, phase, async (t) => {
-      if (
-        t.spare &&
-        (await host.run("docker", ["volume", "inspect", t.spare])).code === 0
-      ) {
-        engineState.claimed.add(t.spare);
-        writeTemplate(host, { ...t, spare: undefined });
-        phase("Using a ready engine copy", t.images.join(", "));
-        return t.spare;
-      }
-      await ensureDiskSpace(host, t.bytes);
-      phase("Copying the engine template", t.images.join(", "));
-      await host.volume(volume, false, host.sessionLabels(id));
-      await cloneEngineData(host, t.volume, volume);
-      return undefined;
-    });
+    return await withEngineTemplate(
+      host,
+      images,
+      phase,
+      async (t, preloadedImages) => {
+        if (
+          t.spare &&
+          (await host.run("docker", ["volume", "inspect", t.spare])).code === 0
+        ) {
+          engineState.claimed.add(t.spare);
+          writeTemplate(host, { ...t, spare: undefined });
+          phase("Using a ready engine copy", t.images.join(", "));
+          return { volume: t.spare, preloadedImages };
+        }
+        await ensureDiskSpace(host, t.bytes);
+        phase("Copying the engine template", t.images.join(", "));
+        await host.volume(volume, false, host.sessionLabels(id));
+        await cloneEngineData(host, t.volume, volume);
+        return { preloadedImages };
+      },
+    );
   } catch (error) {
     await host.run("docker", ["volume", "rm", volume]);
     // Missing images and disk space stop preparation; anything else falls
@@ -631,7 +720,11 @@ export async function releaseEngine(host: RuntimeHost, id: string) {
     ]);
     if (running.code === 0 && running.stdout.trim() === "true") return false;
     await dropEngine(host, id);
-    host.save(id, { ...s, engineVolume: undefined });
+    host.save(id, {
+      ...s,
+      engineVolume: undefined,
+      preloadedImages: undefined,
+    });
     return true;
   });
 }

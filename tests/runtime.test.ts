@@ -1345,7 +1345,7 @@ test("engine DNS follows the session network after recreation and reports startu
 
 // Host image IDs and sizes for template keys; `images` maps name to ID.
 function templateDocker(images: Record<string, string>, size = 1000) {
-  const docker = fakeDocker();
+  const docker = fakeDocker(images);
   const run: typeof command = async (cmd, args, options) => {
     if (
       cmd === "docker" &&
@@ -1624,7 +1624,7 @@ test("a ready engine copy is taken over by the next engine and refilled in the b
   assert.equal(r.templates().length, 1);
   assert.equal((await r.storageReport()).templates[0].readyCopy, false);
 });
-test("a failed template copy falls back to loading images, while missing disk space stops preparation", async () => {
+test("a failed template copy falls back to loading images, while missing disk space stops preparation", async (t) => {
   using rootDir = mkdtempDisposableSync(
     resolve(tmpdir(), "workbench-engine-fallback-"),
   );
@@ -1649,6 +1649,7 @@ test("a failed template copy falls back to loading images, while missing disk sp
       return docker.run(cmd, args, options);
     },
   );
+  t.mock.method(r, "transfer", async () => {});
   const steps: string[] = [];
   clone = 1;
   const result = await r.prepareChecked(
@@ -3073,4 +3074,459 @@ test("buildTemplate caps template builder memory to 1024m or lower engineMemoryL
     assert.ok(build, "expected template builder container to start");
     assert.ok(build.includes(expected), build.join(" "));
   }
+});
+
+test("prepare recreates a running or sleeping runtime container when its image tag moves to a new ID", async () => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-stale-runtime-image-"),
+  );
+  const root = rootDir.path;
+  const images = { "workspace-agent:local": "sha256:v1" };
+  const docker = fakeDocker(images);
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "workspace-agent:local" },
+    docker.run,
+  );
+  const definition = { ...defaultDefinition(), ports: [] };
+  const session = fixtureSession("stale", definition);
+  const runtimeName = r.name("stale");
+  const runs = () =>
+    docker.calls.filter(
+      (a) => a[0] === "run" && a[a.indexOf("--name") + 1] === runtimeName,
+    );
+  const removals = () =>
+    docker.calls.filter((a) => a[0] === "rm" && a.at(-1) === runtimeName);
+
+  // Initial prepare creates the runtime container from sha256:v1.
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.equal(runs().length, 1);
+
+  // Unchanged image ID reuses the ready container.
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.equal(runs().length, 1);
+
+  // Moving the tag on the host recreates the running container on the next prepare.
+  images["workspace-agent:local"] = "sha256:v2";
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.equal(removals().length, 1);
+  assert.equal(runs().length, 2);
+
+  // Sleeping stops the container; moving the tag before wake recreates it instead of starting the old one.
+  await r.sleep("stale");
+  images["workspace-agent:local"] = "sha256:v3";
+  const startsBefore = docker.calls.filter(
+    (a) => a[0] === "start" && a.at(-1) === runtimeName,
+  ).length;
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.equal(removals().length, 2);
+  assert.equal(runs().length, 3);
+  assert.equal(
+    docker.calls.filter((a) => a[0] === "start" && a.at(-1) === runtimeName)
+      .length,
+    startsBefore,
+  );
+});
+
+test("preload refreshes an existing tag in a session engine when the host image ID changed, even across different image stores", async (t) => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-stale-preload-"),
+  );
+  const root = rootDir.path;
+  // Simulate a containerd-store host (manifest digests) and a classic DinD
+  // engine (config digests) whose raw IDs never match for the same image.
+  const hostImgs: Record<string, string> = {
+    "node:22": "sha256:host-node-1",
+    "workspace-agent:local": "sha256:host-manifest-1",
+  };
+  const engineImgs: Record<string, string> = {
+    "workspace-agent:local": "sha256:dind-config-1",
+  };
+  const base = templateDocker(hostImgs);
+  const run: typeof command = async (cmd, args, options) => {
+    if (
+      cmd === "docker" &&
+      args[0] === "exec" &&
+      args[2] === "docker" &&
+      args[3] === "image" &&
+      args[4] === "inspect"
+    ) {
+      base.calls.push(args);
+      const img = args.at(-1)!;
+      return engineImgs[img]
+        ? { code: 0, stdout: engineImgs[img], stderr: "" }
+        : { code: 1, stdout: "", stderr: "No such image" };
+    }
+    return base.run(cmd, args, options);
+  };
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "workspace-agent:local" },
+    run,
+  );
+  const transferred: [string, string][] = [];
+  let transferCount = 0;
+  t.mock.method(r, "transfer", async (image: string, engine: string) => {
+    transferred.push([image, engine]);
+    engineImgs[image] = `sha256:dind-config-${++transferCount + 1}`;
+  });
+  const definition = {
+    ...engineDefinition(["workspace-agent:local"]),
+    image: "node:22",
+  };
+  const session = fixtureSession("preload", definition, {
+    allowContainerEngine: true,
+  });
+
+  // Initial prepare provisions from the template and records both host and DinD
+  // IDs; reuse succeeds even though DinD's own image ID differs from the host's.
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.deepEqual(
+    r.state("preload")?.preloadedImages?.["workspace-agent:local"],
+    { host: "sha256:host-manifest-1", engine: "sha256:dind-config-1" },
+  );
+  const phases: string[] = [];
+  assert.equal(
+    (await r.prepareChecked(session, undefined, (title) => phases.push(title)))
+      .error,
+    undefined,
+  );
+  assert.deepEqual(phases, []);
+  assert.deepEqual(transferred, []);
+
+  // Host updates workspace-agent:local to a new manifest digest while node:22
+  // (the runtime image) is unchanged. Prepare transfers the new image once and
+  // records the new host and DinD IDs; subsequent prepare reuses it despite
+  // differing host/DinD digests.
+  hostImgs["workspace-agent:local"] = "sha256:host-manifest-2";
+  const stalePhases: string[] = [];
+  const refreshed = await r.prepareChecked(session, undefined, (title) =>
+    stalePhases.push(title),
+  );
+  assert.equal(refreshed.error, undefined);
+  assert.ok(
+    stalePhases.includes("Copying a preloaded image into the engine"),
+    `expected preload copy phase, got: ${stalePhases.join(", ")}`,
+  );
+  assert.deepEqual(transferred, [
+    ["workspace-agent:local", r.name("preload", "engine")],
+  ]);
+  assert.deepEqual(
+    r.state("preload")?.preloadedImages?.["workspace-agent:local"],
+    { host: "sha256:host-manifest-2", engine: "sha256:dind-config-2" },
+  );
+  assert.notEqual(
+    engineImgs["workspace-agent:local"],
+    hostImgs["workspace-agent:local"],
+  );
+
+  // Subsequent prepare reuses the engine with no further transfers.
+  const againPhases: string[] = [];
+  assert.equal(
+    (
+      await r.prepareChecked(session, undefined, (title) =>
+        againPhases.push(title),
+      )
+    ).error,
+    undefined,
+  );
+  assert.deepEqual(againPhases, []);
+  assert.equal(transferred.length, 1);
+
+  // If the session pulls, builds, or retags an older image under the preloaded
+  // name inside DinD while the host ID is unchanged, prepare detects the DinD
+  // ID change and transfers the current image again.
+  engineImgs["workspace-agent:local"] = "sha256:dind-config-1";
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.equal(transferred.length, 2);
+  assert.deepEqual(
+    r.state("preload")?.preloadedImages?.["workspace-agent:local"],
+    { host: "sha256:host-manifest-2", engine: "sha256:dind-config-3" },
+  );
+
+  // Subsequent prepare reuses the refreshed DinD image with no further transfers.
+  const afterRetagPhases: string[] = [];
+  assert.equal(
+    (
+      await r.prepareChecked(session, undefined, (title) =>
+        afterRetagPhases.push(title),
+      )
+    ).error,
+    undefined,
+  );
+  assert.deepEqual(afterRetagPhases, []);
+  assert.equal(transferred.length, 2);
+
+  // If the image is removed inside DinD while the host ID is unchanged, prepare
+  // detects it is missing and transfers it again.
+  delete engineImgs["workspace-agent:local"];
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.equal(transferred.length, 3);
+
+  // A legacy template on disk for the current host image ID without
+  // engineImages is rebuilt with DinD IDs (removing any old spare volume)
+  // rather than adopted without an engine ID, and a stored state missing its
+  // engine ID is never reused without refreshing.
+  const currentKey = (await r.templateKey(["workspace-agent:local"])).key;
+  const seedSession = fixtureSession("seed-preload", definition, {
+    allowContainerEngine: true,
+  });
+  assert.equal((await r.prepareChecked(seedSession)).error, undefined);
+  const currentTemplate = r.template(currentKey);
+  assert.ok(currentTemplate?.engineImages?.["workspace-agent:local"]);
+  const staleSpare = `workbench-engine-spare-${currentKey}-oldspare`;
+  base.volumes.add(staleSpare);
+  const templatePath = resolve(root, "engine-templates", `${currentKey}.json`);
+  const legacyTemplate = { ...currentTemplate, spare: staleSpare };
+  delete legacyTemplate.engineImages;
+  writeFileSync(templatePath, JSON.stringify(legacyTemplate));
+  const buildsBefore = builds(base.calls).length;
+  const legacySession = fixtureSession("legacy-preload", definition, {
+    allowContainerEngine: true,
+  });
+  assert.equal((await r.prepareChecked(legacySession)).error, undefined);
+  assert.equal(builds(base.calls).length, buildsBefore + 1);
+  assert.equal(base.volumes.has(staleSpare), false);
+  assert.equal(
+    r.template(currentKey)?.engineImages?.["workspace-agent:local"],
+    engineImgs["workspace-agent:local"],
+  );
+  assert.deepEqual(
+    r.state("legacy-preload")?.preloadedImages?.["workspace-agent:local"],
+    {
+      host: "sha256:host-manifest-2",
+      engine: engineImgs["workspace-agent:local"],
+    },
+  );
+  // Even if a session's saved state lacks an engine ID, tryReuseReady declines
+  // reuse and preload refreshes + records the DinD ID.
+  const st = r.state("legacy-preload")!;
+  writeFileSync(
+    resolve(r.directory("legacy-preload"), "runtime.json"),
+    JSON.stringify({
+      ...st,
+      preloadedImages: {
+        "workspace-agent:local": { host: "sha256:host-manifest-2" },
+      },
+    }),
+  );
+  const transfersBefore = transferred.length;
+  assert.equal((await r.prepareChecked(legacySession)).error, undefined);
+  assert.equal(transferred.length, transfersBefore + 1);
+  assert.deepEqual(
+    r.state("legacy-preload")?.preloadedImages?.["workspace-agent:local"],
+    {
+      host: "sha256:host-manifest-2",
+      engine: engineImgs["workspace-agent:local"],
+    },
+  );
+});
+
+test("replacing a stale runtime removes its engine first so interruption after runtime recreation still recreates the engine", async (t) => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-stale-engine-interrupt-"),
+  );
+  const root = rootDir.path;
+  const hostImgs: Record<string, string> = {
+    "workspace-agent:local": "sha256:v1",
+  };
+  const base = templateDocker(hostImgs);
+  let interruptAfterRuntimeRun = false;
+  const runtimeName = "workbench-engint-runtime";
+  const engineName = "workbench-engint-engine";
+  const run: typeof command = async (cmd, args, options) => {
+    const res = await base.run(cmd, args, options);
+    if (
+      interruptAfterRuntimeRun &&
+      cmd === "docker" &&
+      args[0] === "run" &&
+      args[args.indexOf("--name") + 1] === runtimeName
+    ) {
+      interruptAfterRuntimeRun = false;
+      throw new Error("Worker interrupted after recreating runtime");
+    }
+    return res;
+  };
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "workspace-agent:local" },
+    run,
+  );
+  const transferred: [string, string][] = [];
+  t.mock.method(r, "transfer", async (image: string, engine: string) => {
+    transferred.push([image, engine]);
+  });
+  assert.equal(r.name("engint"), runtimeName);
+  assert.equal(r.name("engint", "engine"), engineName);
+  const session = fixtureSession("engint", engineDefinition(), {
+    allowContainerEngine: true,
+  });
+
+  // Initial prepare starts both runtime and engine.
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.ok(base.containers.has(runtimeName));
+  assert.ok(base.containers.has(engineName));
+
+  // Move runtime image tag and interrupt immediately after recreating the runtime container.
+  hostImgs["workspace-agent:local"] = "sha256:v2";
+  interruptAfterRuntimeRun = true;
+  base.calls.length = 0;
+  const interrupted = await r.prepareChecked(session);
+  assert.match(interrupted.error ?? "", /Worker interrupted/);
+  // Engine was removed before runtime was removed, so no old engine lingers on the dead network namespace.
+  const engRm = base.calls.findIndex(
+    (a) => a[0] === "rm" && a.at(-1) === engineName,
+  );
+  const rtRm = base.calls.findIndex(
+    (a) => a[0] === "rm" && a.at(-1) === runtimeName,
+  );
+  assert.ok(
+    engRm >= 0 && rtRm > engRm,
+    "engine must be removed before runtime",
+  );
+  assert.equal(base.containers.has(engineName), false);
+
+  // Retrying preparation sees the runtime up to date and recreates the missing engine attached to it.
+  base.calls.length = 0;
+  const recovered = await r.prepareChecked(session);
+  assert.equal(recovered.error, undefined);
+  assert.ok(base.containers.has(engineName));
+  assert.ok(
+    base.calls.some(
+      (a) => a[0] === "run" && a[a.indexOf("--name") + 1] === engineName,
+    ),
+    "expected retry to recreate the engine container",
+  );
+});
+
+test("runtime image inspection or stale-container removal failures never silently reuse an outdated container", async () => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-stale-fail-closed-"),
+  );
+  const root = rootDir.path;
+  const images = { "workspace-agent:local": "sha256:v1" };
+  const base = fakeDocker(images);
+  let failInspect: "error" | "empty" | undefined;
+  let failRm = false;
+  const run: typeof command = async (cmd, args, options) => {
+    if (
+      cmd === "docker" &&
+      args[0] === "inspect" &&
+      args.includes("{{.Image}}")
+    ) {
+      base.calls.push(args);
+      if (failInspect === "error")
+        return { code: 1, stdout: "", stderr: "daemon busy" };
+      if (failInspect === "empty") return { code: 0, stdout: "\n", stderr: "" };
+    }
+    if (cmd === "docker" && args[0] === "rm" && failRm) {
+      base.calls.push(args);
+      return { code: 1, stdout: "", stderr: "container removal failed" };
+    }
+    return base.run(cmd, args, options);
+  };
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "workspace-agent:local" },
+    run,
+  );
+  const definition = { ...defaultDefinition(), ports: [] };
+  const session = fixtureSession("failclosed", definition);
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+
+  // Moving the tag while container image inspection fails must fail closed, not reuse.
+  images["workspace-agent:local"] = "sha256:v2";
+  failInspect = "error";
+  const errResult = await r.prepareChecked(session);
+  assert.match(errResult.error ?? "", /Cannot inspect runtime container image/);
+  assert.equal(errResult.state.status, "failed");
+
+  // Empty inspection output must also fail closed.
+  failInspect = "empty";
+  const emptyResult = await r.prepareChecked(session);
+  assert.match(
+    emptyResult.error ?? "",
+    /Cannot inspect runtime container image/,
+  );
+  assert.equal(emptyResult.state.status, "failed");
+
+  // If stale-container removal fails, surface the Docker error without creating a duplicate container.
+  failInspect = undefined;
+  failRm = true;
+  const runsBefore = base.calls.filter(
+    (a) =>
+      a[0] === "run" && a[a.indexOf("--name") + 1] === r.name("failclosed"),
+  ).length;
+  const rmResult = await r.prepareChecked(session);
+  assert.match(rmResult.error ?? "", /container removal failed/);
+  assert.equal(
+    base.calls.filter(
+      (a) =>
+        a[0] === "run" && a[a.indexOf("--name") + 1] === r.name("failclosed"),
+    ).length,
+    runsBefore,
+  );
+});
+
+test("missing host tag for an existing runtime container pulls the image before comparing IDs", async () => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-missing-tag-pull-"),
+  );
+  const root = rootDir.path;
+  const images: Record<string, string | undefined> = {
+    "node:22": "sha256:node-v1",
+  };
+  let nextPullId = "sha256:node-v1";
+  const base = fakeDocker(images as Record<string, string>);
+  const pulls: string[] = [];
+  const run: typeof command = async (cmd, args, options) => {
+    if (cmd === "docker" && args[0] === "image" && args.includes("{{.Id}}")) {
+      base.calls.push(args);
+      const name = args.at(-1)!;
+      const id = images[name];
+      return id
+        ? { code: 0, stdout: `${id}\n`, stderr: "" }
+        : { code: 1, stdout: "", stderr: `Error: No such image: ${name}` };
+    }
+    if (cmd === "docker" && args[0] === "pull") {
+      base.calls.push(args);
+      const name = args.at(-1)!;
+      pulls.push(name);
+      images[name] = nextPullId;
+      return {
+        code: 0,
+        stdout: `Digest: sha256:${"a".repeat(64)}\nStatus: Image is up to date for ${name}\n`,
+        stderr: "",
+      };
+    }
+    return base.run(cmd, args, options);
+  };
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "workspace-agent:local" },
+    run,
+  );
+  const definition = { ...defaultDefinition(), image: "node:22", ports: [] };
+  const session = fixtureSession("missingtag", definition);
+  const runtimeName = r.name("missingtag");
+  const runs = () =>
+    base.calls.filter(
+      (a) => a[0] === "run" && a[a.indexOf("--name") + 1] === runtimeName,
+    );
+
+  // Initial prepare creates the container from sha256:node-v1.
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.equal(runs().length, 1);
+
+  // Remove the host tag while the container still exists; pulling the same ID
+  // recovers and keeps the existing container without recreating it.
+  delete images["node:22"];
+  nextPullId = "sha256:node-v1";
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.deepEqual(pulls, ["node:22"]);
+  assert.equal(runs().length, 1);
+
+  // Sleep, remove the host tag again, and have pull return a newer image ID;
+  // prepare pulls the image and recreates the stale container.
+  await r.sleep("missingtag");
+  delete images["node:22"];
+  nextPullId = "sha256:node-v2";
+  assert.equal((await r.prepareChecked(session)).error, undefined);
+  assert.deepEqual(pulls, ["node:22", "node:22"]);
+  assert.equal(runs().length, 2);
 });

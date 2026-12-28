@@ -17,6 +17,18 @@ import type { GitPlan } from "../follow-machine.ts";
 export const hash = (v: string | Buffer) =>
   createHash("sha256").update(v).digest("hex");
 
+export interface PreloadedImage {
+  /** Image ID on the host engine when it was loaded. */
+  host: string;
+  /** Image ID inside the session DinD engine after loading (may differ across image stores). */
+  engine: string;
+}
+
+export interface AdoptedEngineVolume {
+  volume?: string;
+  preloadedImages: Record<string, PreloadedImage>;
+}
+
 export interface RuntimeState {
   definition: EnvironmentDefinition;
   baseRevision: string;
@@ -38,6 +50,8 @@ export interface RuntimeState {
   previewTimeout?: string;
   /** Engine storage taken over from a ready copy; absent means the session's own name. */
   engineVolume?: string;
+  /** Host and DinD image IDs last loaded into this session's engine. */
+  preloadedImages?: Record<string, PreloadedImage>;
   /** The repository's default branch the checkout was cloned from. */
   defaultBranch?: string;
   /**
@@ -125,6 +139,8 @@ export interface EngineTemplate {
   lastUsedAt: string;
   /** A ready copy the next new engine takes over instead of copying. */
   spare?: string;
+  /** DinD image IDs inside the template, recorded after preloading the builder. */
+  engineImages?: Record<string, string>;
 }
 
 /** A project's saved default data, one immutable volume set per save. */
@@ -325,6 +341,7 @@ export interface RuntimeHost {
   engineImage(): string;
   engineCli(): string;
   engineVolume(id: string): string;
+  transfer(image: string, engine: string): Promise<void>;
   freeSpace(): Promise<Record<string, number | undefined>>;
   templates(): EngineTemplate[];
   isBuildingTemplate(): boolean;
@@ -370,11 +387,11 @@ export interface RuntimeHost {
     id: string,
     definition: EnvironmentDefinition,
     phase: PreparePhase,
-  ): Promise<string | undefined>;
+  ): Promise<AdoptedEngineVolume | undefined>;
   adoptEngineVolume(
     id: string,
     state: RuntimeState,
-    adopted?: string,
+    adopted?: AdoptedEngineVolume,
   ): Promise<void>;
   setupCache(
     id: string,

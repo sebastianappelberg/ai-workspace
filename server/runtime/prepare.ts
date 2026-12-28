@@ -23,6 +23,7 @@ import type {
 import { previewOwnerToken } from "../auth.ts";
 import { containerPidsArg } from "../execution.ts";
 import { engineOf } from "../validation.ts";
+import { outdatedPreloads } from "./engine.ts";
 import { endLeftTests } from "./files-validation.ts";
 import { rebuild } from "./preview.ts";
 import { ensureImage } from "./pulled-images.ts";
@@ -37,7 +38,30 @@ import {
   type RuntimeState,
 } from "./types.ts";
 
-/** Reuses a running ready container when setup and preview inputs match. */
+/** Whether an existing container was created from the ID `image` currently has on the host; fails closed on inspection errors. */
+async function containerImageMatches(
+  host: RuntimeHost,
+  name: string,
+  image: string,
+): Promise<boolean> {
+  const [container, current] = await Promise.all([
+    host.run("docker", ["inspect", "--format", "{{.Image}}", name]),
+    host.run("docker", ["image", "inspect", "--format", "{{.Id}}", image]),
+  ]);
+  const have = container.stdout.trim();
+  const want = current.stdout.trim();
+  if (container.code || !have)
+    throw new Error(
+      `Cannot inspect runtime container image: ${redact(container.stderr || container.stdout).slice(-500)}`,
+    );
+  if (current.code || !want)
+    throw new Error(
+      `Cannot inspect runtime image ${image}: ${redact(current.stderr || current.stdout).slice(-500)}`,
+    );
+  return have === want;
+}
+
+/** Reuses a running ready container when setup, images and preview inputs match. */
 export async function tryReuseReady(
   host: RuntimeHost,
   id: string,
@@ -56,6 +80,28 @@ export async function tryReuseReady(
     alive.code !== 0 ||
     alive.stdout.trim() !== "true" ||
     (!deferPreview && state.preview?.status === "failed")
+  )
+    return undefined;
+  if (
+    !state.definition.build &&
+    !(await containerImageMatches(
+      host,
+      host.name(id),
+      state.definition.image,
+    ).catch(() => false))
+  )
+    return undefined;
+  const preloads = engineOf(state.definition)?.preload ?? [];
+  if (
+    preloads.length &&
+    (
+      await outdatedPreloads(
+        host,
+        host.name(id, "engine"),
+        preloads,
+        state.preloadedImages ?? {},
+      ).catch(() => preloads)
+    ).length
   )
     return undefined;
   const cache = await host.setupCache(id, projectId, state.definition);
@@ -207,14 +253,36 @@ export async function ensureRuntimeContainer(
       dockerfile,
       context,
     ]);
+  } else {
+    // Pull a missing registry image before inspecting it against an existing
+    // container so untagging a pullable image on the host still recovers.
+    await ensureImage(host, image);
   }
   const name = host.name(id);
-  const check = await host.run("docker", [
+  let check = await host.run("docker", [
     "inspect",
     "--format",
     "{{.State.Running}}",
     name,
   ]);
+  // Recreate the runtime container when its tag on the host moved to a newer
+  // image (such as an updated workspace-agent:local); durable state lives in
+  // its mounts and volumes. Remove any attached engine container first so an
+  // interruption after creating the new runtime cannot leave an old engine
+  // running on the dead runtime's network namespace.
+  if (
+    !check.code &&
+    !definition.build &&
+    !(await containerImageMatches(host, name, image))
+  ) {
+    if (engine) {
+      const eng = host.name(id, "engine");
+      if ((await host.run("docker", ["inspect", eng])).code === 0)
+        await host.docker(["rm", "-fv", eng]);
+    }
+    await host.docker(["rm", "-fv", name]);
+    check = { code: 1, stdout: "", stderr: "" };
+  }
   // Process IDs are local to a container lifetime and may be reused after
   // restarting or replacing it. Never adopt an old supervisor PID.
   if (check.code || check.stdout.trim() !== "true")
@@ -239,7 +307,6 @@ export async function ensureRuntimeContainer(
     );
     state.publicPorts = ports;
     host.save(id, state);
-    if (!definition.build) await ensureImage(host, image);
     await host.docker([
       "run",
       "-d",
@@ -323,6 +390,7 @@ export async function ensureRuntimeContainer(
   if (engine) {
     phase("Starting the container engine");
     await host.startEngine(id, definition, restarted, phase, engineData);
+    state.preloadedImages = host.state(id)?.preloadedImages;
   }
   await engineData;
 }
@@ -543,6 +611,7 @@ export async function prepareSession(
       publicPorts: existing?.publicPorts,
       previewTimeout: existing?.previewTimeout,
       engineVolume: existing?.engineVolume,
+      preloadedImages: existing?.preloadedImages,
       ...(existing?.defaultBranch
         ? { defaultBranch: existing.defaultBranch }
         : host.clonedBranch(id)),
