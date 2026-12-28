@@ -558,9 +558,9 @@ test.describe("keyboard", () => {
     await expect(tabs.locator('[role="tab"][tabindex="0"]')).toHaveCount(1);
     await context.focus();
     await page.keyboard.press("ArrowRight");
-    const preview = page.getByRole("tab", { name: "Preview", exact: true });
-    await expect(preview).toBeFocused();
-    await expect(preview).toHaveAttribute("aria-selected", "true");
+    const artifacts = page.getByRole("tab", { name: "Artifacts", exact: true });
+    await expect(artifacts).toBeFocused();
+    await expect(artifacts).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("End");
     await expect(context).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("ArrowLeft");
@@ -791,7 +791,7 @@ test.describe("keyboard", () => {
       .first()
       .innerText();
     // Moves a moment apart are separate steps.
-    await tab("Artifacts").click();
+    await tab("Files").click();
     await page.clock.fastForward(1100);
     await tab("Context").click();
     await page
@@ -803,7 +803,7 @@ test.describe("keyboard", () => {
     await expect(heading).toHaveText("Explore a better garden planner");
     await expect(tab("Context")).toHaveAttribute("aria-selected", "true");
     await page.goBack();
-    await expect(tab("Artifacts")).toHaveAttribute("aria-selected", "true");
+    await expect(tab("Files")).toHaveAttribute("aria-selected", "true");
     await page.goBack();
     await expect(tab(first)).toHaveAttribute("aria-selected", "true");
     await page.goForward();

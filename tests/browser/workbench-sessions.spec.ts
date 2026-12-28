@@ -824,3 +824,232 @@ test("orchestrate sessions default to Artifacts, toggle only Orchestrate and Pla
     0,
   );
 });
+
+test("Plan-only sessions default to Artifacts, hide edit/runtime/delivery controls, and reveal them once a Build turn starts", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const headers = { origin: baseURL! };
+  const worker = { Authorization: "Bearer browser-worker" };
+  await page.goto("/");
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: "Garden" });
+  const prompt = dialog.getByLabel(LAUNCHER, { exact: true });
+  await prompt.fill("Plan the garden layout");
+  await expect(
+    dialog.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  await prompt.press("Enter");
+  await expect(
+    page.getByRole("heading", {
+      name: "Plan the garden layout",
+      exact: true,
+    }),
+  ).toBeVisible();
+  const id = await page.evaluate(() =>
+    localStorage.getItem("selected-session"),
+  );
+  expect(id).toBeTruthy();
+
+  // Plan-only state before any runtime or Build turn.
+  await expect(
+    page.getByRole("tab", { name: "Artifacts", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  for (const visible of ["Artifacts", "Files", "Activity", "Context"])
+    await expect(
+      page.getByRole("tab", { name: visible, exact: true }),
+    ).toBeVisible();
+  for (const hidden of ["Preview", "Changes", "Terminal"])
+    await expect(
+      page.getByRole("tab", { name: hidden, exact: true }),
+    ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Merge to main", exact: true }),
+  ).toHaveCount(0);
+  await expect(page.locator(".review-menu")).toHaveCount(0);
+  await expect(
+    page
+      .locator(".session-menu")
+      .getByRole("button", { name: "Review this", exact: true }),
+  ).toHaveCount(0);
+
+  // Context hides runtime controls and keeps planning/settings controls.
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  const context = page.locator(".context-panel");
+  for (const hidden of [
+    "Session environment",
+    "Startup timings",
+    "Resource use",
+    "Project data",
+  ])
+    await expect(context.getByText(hidden, { exact: true })).toHaveCount(0);
+  for (const visible of [
+    "Advanced settings",
+    "Project instructions",
+    "Documents",
+    "Diagnostics and logs",
+    "Project setup",
+  ])
+    await expect(context.getByText(visible, { exact: true })).toBeVisible();
+  await context.getByText("Advanced settings", { exact: true }).click();
+  await expect(
+    context.getByRole("checkbox", { name: "Read-only lock" }),
+  ).toBeVisible();
+
+  // Complete the Plan turn with a sleeping checkout and matching revisions.
+  const leased = await (
+    await request.post("/api/test/lease", {
+      headers,
+      data: { sessionId: id },
+    })
+  ).json();
+  const evidence = await request.post(
+    `/api/worker/executions/${leased.id}/evidence`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: leased.leaseToken,
+        environment: {
+          status: "sleeping",
+          services: [],
+          revision: "a".repeat(40),
+          baseRevision: "a".repeat(40),
+        },
+      },
+    },
+  );
+  expect(evidence.ok()).toBe(true);
+  const completed = await request.post(
+    `/api/worker/executions/${leased.id}/complete`,
+    {
+      headers: worker,
+      data: {
+        leaseToken: leased.leaseToken,
+        status: "succeeded",
+        output: "Plan ready.",
+      },
+    },
+  );
+  expect(completed.ok()).toBe(true);
+
+  // Still Plan-only; Files is read-only once the checkout exists.
+  await expect(
+    page.getByRole("tab", { name: "Preview", exact: true }),
+  ).toHaveCount(0);
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  const find = page.getByLabel("Find a file", { exact: true });
+  await expect(find).toBeVisible();
+  await expect(
+    page.getByText("Find a file above to inspect it."),
+  ).toBeVisible();
+  await expect(page.getByText("Take control to edit.")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Take control", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "New file", exact: true }),
+  ).toHaveCount(0);
+  await find.fill("README.md");
+  await page.getByRole("option", { name: "README.md", exact: true }).click();
+  await expect(page.locator(".cm-content")).toContainText("Garden");
+  await expect(
+    page.getByRole("button", { name: "Save file", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Reload", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.locator(".files-panel .panel-toolbar").last(),
+  ).toContainText("README.md");
+  await expect(
+    page.locator(".files-panel .panel-toolbar").last(),
+  ).not.toContainText("Saved ·");
+
+  // Switching to Build and sending a turn reveals all Build panels and controls.
+  const message = page.getByLabel("Message", { exact: true });
+  await message.fill("Implement the plan");
+  await message.press("Shift+Tab");
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Build" }),
+  ).toBeVisible();
+  await message.press("Enter");
+  for (const visible of [
+    "Preview",
+    "Artifacts",
+    "Changes",
+    "Files",
+    "Terminal",
+    "Activity",
+    "Context",
+  ])
+    await expect(
+      page.getByRole("tab", { name: visible, exact: true }),
+    ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Merge to main", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Take control", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "New file", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Save file", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await expect(
+    context.getByText("Session environment", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    context.getByText("Project data", { exact: true }),
+  ).toBeVisible();
+
+  // Mode toggle now cycles strictly between Build and Plan (no Orchestrate).
+  await message.press("Shift+Tab");
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  await message.press("Shift+Tab");
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Build" }),
+  ).toBeVisible();
+
+  // Switching back to Plan and sending a question keeps all Build controls visible.
+  await message.press("Shift+Tab");
+  await expect(
+    page.getByRole("button", { name: "Turn mode: Plan" }),
+  ).toBeVisible();
+  await message.fill("Any edge cases?");
+  await message.press("Enter");
+  await expect(
+    page.getByRole("article").filter({ hasText: "Any edge cases?" }),
+  ).toBeVisible();
+  for (const visible of ["Preview", "Changes", "Terminal"])
+    await expect(
+      page.getByRole("tab", { name: visible, exact: true }),
+    ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Merge to main", exact: true }),
+  ).toBeVisible();
+  await expect(
+    context.getByText("Session environment", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    context.getByText("Project data", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Files", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Take control", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "New file", exact: true }),
+  ).toBeVisible();
+});

@@ -150,18 +150,20 @@ export function ContextPanel({
   path,
   view,
   project,
+  hasRuntime,
   setup,
   action,
 }: {
   path: string;
   view: SessionView;
   project: Project;
+  hasRuntime?: boolean;
   setup: () => void;
   action: ActionRunner;
 }) {
   const { session: s, environment: e } = view;
   const isWorkspace = !!project.scope;
-  const hasRuntime = !isWorkspace && !s.orchestrate;
+  const showRuntime = hasRuntime ?? (!isWorkspace && !s.orchestrate);
   const [diagnostics, setDiagnostics] = useState("");
   return (
     <div className="context-panel">
@@ -171,7 +173,7 @@ export function ContextPanel({
         selection controls what is supplied next; deselecting a document doesn’t
         erase earlier conversation context.
       </p>
-      {hasRuntime && (
+      {showRuntime && (
         <>
           <details>
             <summary>Session environment</summary>
@@ -224,7 +226,7 @@ export function ContextPanel({
             : "Workspace without a repository"}
         </p>
       )}
-      {hasRuntime && <ResourcePanel path={path} />}
+      {showRuntime && <ResourcePanel path={path} />}
       <TokenUsagePanel view={view} />
       <details>
         <summary>Advanced settings</summary>
@@ -308,7 +310,7 @@ export function ContextPanel({
         </button>
         <pre>{diagnostics}</pre>
       </details>
-      {hasRuntime && (
+      {showRuntime && (
         <details className="project-data">
           <summary>Project data</summary>
           <p>

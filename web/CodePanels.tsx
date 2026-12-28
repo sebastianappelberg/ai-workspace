@@ -354,6 +354,7 @@ export function Files({
   path,
   session: s,
   prepared,
+  readOnlyView,
   memory,
   update,
   action,
@@ -363,11 +364,13 @@ export function Files({
   session: Session;
   /** The session's checkout exists once its environment was first prepared. */
   prepared: boolean;
+  readOnlyView?: boolean;
   memory: WorkbenchMemory;
   update: (v: Partial<WorkbenchMemory>) => void;
   action: ActionRunner;
   reviewModelSaving?: boolean;
 }) {
+  const readOnly = readOnlyView ?? !!s.orchestrate;
   const [files, setFiles] = useState<string[]>([]),
     [file, setFile] = useState<{
       path: string;
@@ -431,7 +434,7 @@ export function Files({
           onShowIgnored={(showIgnored) => update({ showIgnored })}
           onPick={(file) => update({ file })}
         />
-        {!s.orchestrate && (
+        {!readOnly && (
           <>
             <button
               aria-label="New file"
@@ -484,11 +487,11 @@ export function Files({
           />
           <div className="panel-toolbar">
             <span>
-              {s.orchestrate
+              {readOnly
                 ? file.path
                 : `${content !== file.content ? "Unsaved draft" : "Saved"} · ${file.path}`}
             </span>
-            {!s.orchestrate && (
+            {!readOnly && (
               <button
                 disabled={s.writer !== "owner"}
                 onClick={() =>
@@ -539,7 +542,7 @@ export function Files({
         <div className="empty">
           <h3>Source, when you need it.</h3>
           <p>
-            {s.orchestrate
+            {readOnly
               ? "Find a file above to inspect it."
               : "Find a file above to inspect it. Take control to edit."}
           </p>

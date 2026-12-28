@@ -21,6 +21,7 @@ test("background progress preserves ordering, focus and the default panel", asyn
     data: {
       projectId: project.id,
       prompt: "Background results stay on Preview",
+      mode: "build",
       requestId: "background-progress-panel",
     },
   });

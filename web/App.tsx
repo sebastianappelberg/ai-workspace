@@ -29,6 +29,7 @@ import { Workbench } from "./Workbench.tsx";
 import {
   defaults,
   draftKey,
+  isPlanOnlySession,
   lastProjectKey,
   noSnippets,
   readMemory,
@@ -266,7 +267,10 @@ export default function App() {
         !project ||
         dialog ||
         composing ||
-        (merging && (project.scope || open.session.orchestrate)) ||
+        (merging &&
+          (project.scope ||
+            open.session.orchestrate ||
+            isPlanOnlySession(open, project))) ||
         (e.target instanceof HTMLElement && e.target.closest(".xterm"))
       )
         return;
@@ -484,7 +488,10 @@ export default function App() {
         `session:${sessionId}`,
         JSON.stringify({
           ...defaults,
-          panel: b.mode === "orchestrate" ? "artifacts" : defaults.panel,
+          panel:
+            b.mode === "orchestrate" || b.mode === "plan"
+              ? "artifacts"
+              : defaults.panel,
           mode: b.mode,
         }),
       );

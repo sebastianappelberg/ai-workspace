@@ -489,6 +489,7 @@ test("a project without a preview shows its results instead, reports resource us
       data: {
         projectId: project.id,
         prompt: "Add a --json flag",
+        mode: "build",
         requestId: "cli-session",
       },
     })
@@ -597,6 +598,7 @@ test("an owner's environment save reaches the project only when it passes, and c
       data: {
         projectId: project.id,
         prompt: "Tune the environment",
+        mode: "build",
         requestId: "validated-environment",
       },
     })

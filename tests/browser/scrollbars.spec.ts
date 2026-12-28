@@ -303,7 +303,7 @@ test("a session header stays within the page at tablet widths", async ({
     data: {
       projectId: project.id,
       prompt: "Tablet header check with a long session title",
-      mode: "plan",
+      mode: "build",
       requestId: "scroll-tablet-header",
     },
   });

@@ -63,11 +63,25 @@ async function secondFinger(
 
 test("narrow screen tabs and keyboard switcher keep both workbench panels usable", async ({
   page,
+  request,
+  baseURL,
 }) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const project = state.projects.find((p: any) => p.name === "Garden");
+  await request.post("/api/sessions", {
+    headers,
+    data: {
+      projectId: project.id,
+      prompt: "Garden mobile session",
+      mode: "build",
+      requestId: "garden-mobile-session",
+    },
+  });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
   await openLauncher(page);
-  await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+  await page.getByLabel(LAUNCHER, { exact: true }).fill("garden mobile");
   await page.getByLabel(LAUNCHER, { exact: true }).press("Enter");
   await expect(
     page.getByRole("button", { name: /pin supporting panel/i }),
@@ -1135,7 +1149,21 @@ test.describe("compact screens", () => {
 
   test("phones keep the session header to one row and switch views from one tab row", async ({
     page,
+    request,
+    baseURL,
   }) => {
+    const headers = { origin: baseURL! };
+    const state = await (await request.get("/api/state")).json();
+    const project = state.projects.find((p: any) => p.name === "Garden");
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Garden header build session",
+        mode: "build",
+        requestId: "garden-header-build-session",
+      },
+    });
     // Like Safari, pressing a button does not focus it: focus leaves for the
     // page, so menus must not close on that blur before the click lands.
     await page.addInitScript(() =>
@@ -1151,9 +1179,9 @@ test.describe("compact screens", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/");
     await openLauncher(page);
-    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden header");
     await page
-      .getByRole("option", { name: /Explore a better garden planner/ })
+      .getByRole("option", { name: /Garden header build session/ })
       .tap();
     // Upright, then on its side.
     for (const [width, height] of [

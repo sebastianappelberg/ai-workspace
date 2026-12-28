@@ -701,7 +701,7 @@ for (const viewport of [
     const bottom = (await header.boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(bottom.y + bottom.height);
     const tab = (await page
-      .getByText("Preview", { exact: true })
+      .getByText("Artifacts", { exact: true })
       .locator("visible=true")
       .first()
       .boundingBox())!;

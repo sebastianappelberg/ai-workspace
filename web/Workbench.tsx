@@ -57,6 +57,7 @@ import {
 } from "./Status.tsx";
 import { ActivityPanel } from "./Telemetry.tsx";
 import {
+  isPlanOnlySession,
   readMemory,
   type ActionRunner,
   type Panel,
@@ -154,29 +155,8 @@ export function Workbench({
   // Workspace sessions have no repository or application of their own.
   const isWorkspace = !!project.scope;
   const isOrchestrate = !!s.orchestrate;
-  const hasCodeChanges =
-    (!!e.revision && e.revision !== e.baseRevision) ||
-    view.checkpoints.some((cp) =>
-      cp.baseRevision
-        ? cp.revision !== cp.baseRevision
-        : cp.revision !== e.baseRevision,
-    );
-  const canOrchestrate =
-    !isWorkspace &&
-    !isOrchestrate &&
-    !hasCodeChanges &&
-    !view.executions.some(
-      (x) => x.editable || x.kind !== "turn" || x.reviewAndFix,
-    ) &&
-    !view.delivery &&
-    !s.writer &&
-    e.status !== "ready" &&
-    e.status !== "preparing" &&
-    !e.services.length &&
-    !(
-      e.operation &&
-      (e.operation.status === "queued" || e.operation.status === "running")
-    );
+  const isPlanOnly = isPlanOnlySession(view, project);
+  const canOrchestrate = isPlanOnly;
   const composerModes: readonly TurnMode[] = isOrchestrate
     ? ["orchestrate", "plan"]
     : canOrchestrate
@@ -188,7 +168,7 @@ export function Workbench({
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {
       const { draft, mode, ...panels } = readMemory(
         s.id,
-        isWorkspace || isOrchestrate || !e.definition.ports.length
+        isWorkspace || isOrchestrate || isPlanOnly || !e.definition.ports.length
           ? "artifacts"
           : "preview",
       );
@@ -357,13 +337,13 @@ export function Workbench({
   ].filter((t) =>
     isWorkspace
       ? ["artifacts", "activity", "context"].includes(t.id)
-      : isOrchestrate
+      : isOrchestrate || isPlanOnly
         ? ["artifacts", "files", "activity", "context"].includes(t.id)
         : true,
   );
   // A project without preview ports (a CLI or library) has nothing to show there.
   const noPreview =
-    !isWorkspace && !isOrchestrate && !e.definition.ports.length;
+    !isWorkspace && !isOrchestrate && !isPlanOnly && !e.definition.ports.length;
   const panel = tabs.some((t) => t.id === memory.panel)
     ? memory.panel
     : "artifacts";
@@ -439,7 +419,7 @@ export function Workbench({
             {status}
           </span>
           {!isWorkspace && <MainChip environment={view.environment} />}
-          {!isWorkspace && !isOrchestrate && (
+          {!isWorkspace && !isOrchestrate && !isPlanOnly && (
             <DeliveryActions
               path={path}
               view={view}
@@ -516,7 +496,7 @@ export function Workbench({
             >
               Project settings
             </button>
-            {!isWorkspace && !isOrchestrate && (
+            {!isWorkspace && !isOrchestrate && !isPlanOnly && (
               <ReviewActions
                 path={path}
                 view={view}
@@ -1058,6 +1038,7 @@ export function Workbench({
                     e.status !== "new" &&
                     !(e.status === "preparing" && !e.revision)
                   }
+                  readOnlyView={isOrchestrate || isPlanOnly}
                   memory={memory}
                   update={update}
                   action={action}
@@ -1077,6 +1058,7 @@ export function Workbench({
                   path={path}
                   view={view}
                   project={project}
+                  hasRuntime={!isWorkspace && !isOrchestrate && !isPlanOnly}
                   setup={setup}
                   action={action}
                 />

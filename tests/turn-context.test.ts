@@ -324,20 +324,51 @@ test("only writable turns are told of the operations only they may call", () => 
   for (const kind of ["turn", "repair", "integration"] as const) {
     j.execution.kind = kind;
     j.execution.editable = true;
-    assert.match(promptFor(j), /operation command/);
-    assert.match(promptFor(j), /operation commit_message/);
+    const prompt = promptFor(j);
+    assert.match(prompt, /operation command/);
+    assert.match(prompt, /operation commit_message/);
+    assert.match(prompt, /wait_preview/);
+    assert.match(prompt, /0\.0\.0\.0/);
+    assert.match(prompt, /app network alias/);
+    assert.match(prompt, /preview\.status stopped/);
+    assert.match(prompt, /For a small label or copy edit/);
+    assert.match(prompt, /Do not create a plan document/);
   }
   j.execution.kind = "turn";
   j.execution.editable = false;
-  assert.doesNotMatch(promptFor(j), writableOnly);
-  // What any turn may use stays, and so does what to do about a failed environment.
-  assert.match(promptFor(j), /operation wait_preview/);
-  assert.match(promptFor(j), /in a read-only turn, report the cause/);
+  const planPrompt = promptFor(j);
+  assert.doesNotMatch(planPrompt, writableOnly);
+  for (const omitted of [
+    /wait_preview/,
+    /0\.0\.0\.0/,
+    /app network alias/,
+    /preview\.status stopped/,
+    /For a small label or copy edit/,
+    /Do not create a plan document/,
+  ])
+    assert.doesNotMatch(planPrompt, omitted);
+  // What Plan turns keep: read-only inspection, diagnostics, artifacts, connections, failed env, sub-sessions.
+  assert.match(
+    planPrompt,
+    /diagnostics, logs, diff, or artifact \(described below\)/,
+  );
+  assert.match(planPrompt, /in a read-only turn, report the cause/);
+  assert.match(planPrompt, /does not start the session's runtime/);
+  assert.match(
+    planPrompt,
+    /Use artifacts for substantial plans or reusable results\./,
+  );
+  assert.match(planPrompt, /connection_catalogue/);
+  assert.match(planPrompt, /needs_owner/);
+  assert.match(planPrompt, /operation sessions/);
   j.session.readOnly = true;
   assert.doesNotMatch(promptFor(j), writableOnly);
   j.session.readOnly = false;
   j.execution.kind = "review";
-  assert.doesNotMatch(promptFor(j), writableOnly);
+  const reviewPrompt = promptFor(j);
+  assert.doesNotMatch(reviewPrompt, writableOnly);
+  assert.match(reviewPrompt, /operation wait_preview/);
+  assert.match(reviewPrompt, /0\.0\.0\.0/);
 });
 test("a project's Build turns tune its untuned environment, and read-only turns start no runtime", () => {
   const j = job();

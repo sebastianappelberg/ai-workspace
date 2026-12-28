@@ -21,6 +21,7 @@ test("terminal keeps the bottom prompt visible and accepts pasted input after re
       data: {
         projectId: project.id,
         prompt: "Check terminal sizing",
+        mode: "build",
         requestId: "terminal-sizing",
       },
     })
@@ -158,6 +159,7 @@ test("terminal shows why a shell is unavailable and retries only failures that c
       data: {
         projectId: project.id,
         prompt: "Check terminal reasons",
+        mode: "build",
         requestId: "terminal-reasons",
       },
     })
@@ -204,11 +206,27 @@ test("terminal shows why a shell is unavailable and retries only failures that c
 test("separate-origin embedded preview supports interaction and authenticated WebSockets", async ({
   page,
   browser,
+  request,
+  baseURL,
 }) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const project = state.projects.find((p: any) => p.name === "Garden");
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Interactive preview session",
+        mode: "build",
+        requestId: "interactive-preview-session",
+      },
+    })
+  ).json();
   await page.goto("/");
   await page
     .getByRole("button", {
-      name: "Explore a better garden planner",
+      name: session.title,
       exact: true,
     })
     .first()
@@ -1204,7 +1222,23 @@ test("screenshots and long results load when shown, not with the session view", 
 
 test("Changes groups the live diff by file and highlights wrapped edits", async ({
   page,
+  request,
+  baseURL,
 }) => {
+  const headers = { origin: baseURL! };
+  const state = await (await request.get("/api/state")).json();
+  const project = state.projects.find((p: any) => p.name === "Garden");
+  const session = await (
+    await request.post("/api/sessions", {
+      headers,
+      data: {
+        projectId: project.id,
+        prompt: "Diff grouping session",
+        mode: "build",
+        requestId: "diff-grouping-session",
+      },
+    })
+  ).json();
   const longLine = "veryLongSettingName".repeat(10);
   let content = [
     "diff --git a/src/settings.ts b/src/settings.ts",
@@ -1233,7 +1267,7 @@ test("Changes groups the live diff by file and highlights wrapped edits", async 
   await page.goto("/");
   await page
     .getByRole("button", {
-      name: "Explore a better garden planner",
+      name: session.title,
       exact: true,
     })
     .first()

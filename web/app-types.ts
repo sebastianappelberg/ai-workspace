@@ -9,6 +9,7 @@ import type {
   Project,
   ProviderQuota,
   RecentMerge,
+  SessionView,
   Settings,
   SnippetName,
   TurnMode,
@@ -208,5 +209,38 @@ export const readRecent = (): string[] => {
 
 /** No snippets yet: one empty list, so completion keeps its identity. */
 export const noSnippets: SnippetName[] = [];
+
+export function isPlanOnlySession(
+  view: SessionView,
+  project: Project,
+): boolean {
+  const { session: s, environment: e } = view;
+  const isWorkspace = !!project.scope;
+  const isOrchestrate = !!s.orchestrate;
+  const hasCodeChanges =
+    (!!e.revision && e.revision !== e.baseRevision) ||
+    view.checkpoints.some((cp) =>
+      cp.baseRevision
+        ? cp.revision !== cp.baseRevision
+        : cp.revision !== e.baseRevision,
+    );
+  return (
+    !isWorkspace &&
+    !isOrchestrate &&
+    !hasCodeChanges &&
+    !view.executions.some(
+      (x) => x.editable || x.kind !== "turn" || x.reviewAndFix,
+    ) &&
+    !view.delivery &&
+    !s.writer &&
+    e.status !== "ready" &&
+    e.status !== "preparing" &&
+    !e.services.length &&
+    !(
+      e.operation &&
+      (e.operation.status === "queued" || e.operation.status === "running")
+    )
+  );
+}
 
 export type ActionRunner = (fn: () => Promise<unknown>) => Promise<void>;
