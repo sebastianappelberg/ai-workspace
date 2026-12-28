@@ -158,6 +158,8 @@ const codeSourceSchema = z.discriminatedUnion("kind", [
     })
     .strict(),
 ]);
+/** The most bytes one code read or diff page returns, and its default. */
+export const codePageBytes = 8000;
 export const codeQuerySchema = z
   .object({
     action: z.enum(["tree", "read", "search", "diff"]),
@@ -166,7 +168,12 @@ export const codeQuerySchema = z
     cursor: z.string().max(3000).optional(),
     limit: z.number().int().min(1).max(200).default(200),
     offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
-    limitBytes: z.number().int().min(1).max(8000).default(8000),
+    limitBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(codePageBytes)
+      .default(codePageBytes),
     expectedVersion: z.string().max(200).optional(),
     query: z.string().max(256).default(""),
     caseSensitive: z.boolean().default(true),

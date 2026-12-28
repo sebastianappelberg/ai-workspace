@@ -317,6 +317,36 @@ test("a locked session is told it can only list and read its sub-sessions", () =
   j.execution.kind = "review";
   assert.doesNotMatch(promptFor(j), /operation sessions/);
 });
+test("only turns that may edit code are told how to revert a file without Git's index", () => {
+  const checkpoints =
+    /Git history is read-only; the worker creates checkpoints\./;
+  const revert = /git show HEAD:|git checkout --|git restore|index\.lock/;
+  const j = job();
+  for (const kind of ["turn", "repair", "integration"] as const) {
+    j.execution.kind = kind;
+    const prompt = promptFor(j);
+    assert.match(prompt, checkpoints);
+    assert.match(
+      prompt,
+      /git checkout -- <path> and git restore fail on \.git\/index\.lock/,
+    );
+    // HEAD:<path> is relative to the root, the redirect to the working directory.
+    assert.match(
+      prompt,
+      /git show HEAD:<path> > <path> from \/repo, with <path> relative to it/,
+    );
+  }
+  for (const [kind, editable] of [
+    ["turn", false],
+    ["review", false],
+    ["review", true],
+  ] as const) {
+    j.execution.kind = kind;
+    j.execution.editable = editable;
+    assert.match(promptFor(j), checkpoints);
+    assert.doesNotMatch(promptFor(j), revert);
+  }
+});
 test("only writable turns are told of the operations only they may call", () => {
   const writableOnly =
     /Writable turns can also use|operation command|WORKBENCH_TOOLCHAINS|Operation validate|commit_message|flag:\{reason\}/;

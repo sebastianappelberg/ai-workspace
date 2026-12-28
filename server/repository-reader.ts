@@ -495,7 +495,7 @@ export async function inspectRepository(
         try {
           const file = await runtime.codeFiles(
             id,
-            codeQuerySchema.parse({ action: "read", path, limitBytes: 8000 }),
+            codeQuerySchema.parse({ action: "read", path }),
           );
           content += `\nNew file: ${path}\n${file.content ?? "[binary content]"}\n`;
           if (!file.eof) {

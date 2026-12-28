@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { entity } from "../server/store.ts";
 import { createApp } from "../server/app.ts";
+import { codeQuerySchema } from "../server/protocol.ts";
 import type { GitHubConnection } from "../server/github.ts";
 import type { Execution, GitHubConnectionState, Job } from "../shared/types.ts";
 import { contextFor, promptFor } from "../server/turn-context.ts";
@@ -269,6 +270,18 @@ test("workspace turns get their own prompt and a bounded view of the workspace, 
   assert.match(prompt, /operation needs_owner/);
   assert.match(prompt, /"operation":"workspace"/);
   assert.match(prompt, /followUp:true/);
+  // The limit it states for code reads and diffs is the one the schema enforces.
+  const stated = Number(
+    /repo_read takes [^;]*limitBytes\? \(at most (\d+) bytes/.exec(prompt)?.[1],
+  );
+  assert.match(prompt, /repo_diff takes [^.]*limitBytes\? \(same limit\)/);
+  for (const action of ["read", "diff"]) {
+    const accepts = (limitBytes?: number) =>
+      codeQuerySchema.safeParse({ action, path: "a.ts", limitBytes });
+    assert.equal(accepts().data?.limitBytes, stated);
+    assert.equal(accepts(stated).success, true);
+    assert.equal(accepts(stated + 1).success, false);
+  }
   assert.match(prompt, /connection_logs \{projectId/);
   assert.match(prompt, /create_project \{[^}]*newRepository\?:\{name/);
   assert.match(prompt, /normally get a new private GitHub repository/);
