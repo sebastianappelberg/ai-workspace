@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { api, ApiError, transient, unreachable } from "../web/ui.tsx";
+import { api, ApiError, transient, unreachable } from "../web/api.ts";
 import { createRefresher, PartsFailed } from "../web/refresh.ts";
 
 type Answer = Response | Error;

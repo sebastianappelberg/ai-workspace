@@ -103,8 +103,6 @@ test("a command-scoped assignment with a long value is classified promptly", () 
   const r = spawnSync(
     process.execPath,
     [
-      "--import",
-      "tsx",
       "--input-type=module",
       "-e",
       `const { artifactName } = await import(${JSON.stringify(

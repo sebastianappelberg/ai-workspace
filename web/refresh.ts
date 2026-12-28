@@ -1,4 +1,4 @@
-import { unreachable } from "./ui.tsx";
+import { unreachable } from "./api.ts";
 
 /**
  * What a refresh reloads: the workbench state, the open session's view, or

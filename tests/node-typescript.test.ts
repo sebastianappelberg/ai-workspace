@@ -45,6 +45,8 @@ test("systemd units, package scripts, and local launcher invoke plain node witho
     "dev",
     "start",
     "worker",
+    "test",
+    "test:unit",
     "test:launcher",
     "test:containers",
     "test:operations",
