@@ -143,13 +143,8 @@ export function registerSettingsRoutes(app: App, deps: AppDeps) {
     );
     return c.json({ ok: true });
   });
-  app.put("/api/push/subscriptions/:id/presence", async (c) => {
-    const report = presenceSchema.parse(await c.req.json());
-    ensure(
-      push.present(owner(c), c.req.param("id"), report),
-      "Device not found",
-      404,
-    );
+  app.put("/api/push/presence", async (c) => {
+    push.present(owner(c), presenceSchema.parse(await c.req.json()));
     return c.json({ ok: true });
   });
   app.post("/api/push/subscriptions/:id/test", async (c) => {

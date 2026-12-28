@@ -25,8 +25,10 @@ import {
 } from "../server/push.ts";
 import {
   deliveryNotification,
+  mergeNotification,
   turnNotification,
 } from "../shared/notifications.ts";
+import { signals } from "../server/signals.ts";
 import { closeAfterTest, configured, rated } from "./fixtures.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
@@ -190,6 +192,81 @@ test("turn notifications follow busy sessions that stop where the owner is neede
     );
 });
 
+test("a session still awaiting, or an automation's work, alerts only when it needs the owner", () => {
+  const awaiting = {
+    sessionIds: ["child"],
+    requestedAt: "",
+    executionId: "e",
+    mode: "build" as const,
+  };
+  for (const quiet of [{ awaiting }, { automated: true }]) {
+    assert.equal(
+      turnNotification("working", { status: "idle", ...quiet }),
+      undefined,
+    );
+    for (const status of ["question", "review", "blocked", "paused"] as const)
+      assert.equal(
+        turnNotification("working", { status, ...quiet }),
+        turnNotification("working", { status }),
+      );
+  }
+  // The owner's own message to a waiting session is answered as usual, but
+  // not by the turn that set the await, nor when an automation did the work.
+  const finished = (fields: object) =>
+    turnNotification("working", { status: "idle", ...fields });
+  assert.equal(finished({ awaiting, typedTurn: "later" }), "Turn finished");
+  assert.equal(finished({ awaiting, typedTurn: "e" }), undefined);
+  assert.equal(
+    finished({ awaiting, typedTurn: "later", automated: true }),
+    undefined,
+  );
+});
+
+test("an awaited delivery's outcomes are left to the parent's continuation", () => {
+  for (const status of ["blocked", "draft"] as const) {
+    const d = { mode: "draft_pr" as const, status, findings: 0 };
+    assert.ok(deliveryNotification("ready", d, { status: "review" }));
+    assert.equal(
+      deliveryNotification(
+        "ready",
+        { ...d, toParent: true },
+        { status: "review" },
+      ),
+      undefined,
+    );
+  }
+  // A tab may miss every step between the review running and the outcome: it
+  // asks about the turn first, then about the delivery.
+  const skipped = (
+    status: "review" | "question" | "paused",
+    delivery: object,
+  ) => {
+    const s = {
+      status,
+      delivery: {
+        mode: "draft_pr" as const,
+        status: "draft" as const,
+        findings: 0,
+        ownsLastTurn: true,
+        toParent: true,
+        ...delivery,
+      },
+    };
+    return (
+      turnNotification("working", s) ??
+      deliveryNotification("reviewing", s.delivery, s)
+    );
+  };
+  for (const status of ["ready", "draft", "checks", "owner_review"] as const)
+    assert.equal(skipped("review", { status }), undefined, status);
+  assert.equal(skipped("question", {}), "Agent has a question");
+  assert.equal(skipped("paused", {}), "Paused: resume when ready");
+  assert.equal(skipped("review", { ownsLastTurn: false }), "Review ready");
+  assert.equal(skipped("review", { toParent: undefined }), "Review ready");
+  assert.equal(mergeNotification({}), "Merged");
+  assert.equal(mergeNotification({ toParent: true }), undefined);
+});
+
 test("a delivery's step leaves the alert to the delivery, unless it needs the owner", () => {
   const delivery = (status: "ready" | "blocked" | "owner_review") => ({
     status,
@@ -321,7 +398,10 @@ const config: Config = {
   dataDir: "",
 };
 const endpoint = "https://fcm.googleapis.com/fcm/send/device-1";
-function setup(t: TestContext, answer: (url: string) => number = () => 201) {
+function setup(
+  t: TestContext,
+  answer: (url: string) => number | Promise<number> = () => 201,
+) {
   const domain = new Domain(closeAfterTest(t, new Store())),
     store = domain.store;
   const dataDir = mkdtempSync(join(tmpdir(), "push-app-"));
@@ -347,7 +427,7 @@ function setup(t: TestContext, answer: (url: string) => number = () => 201) {
       headers: new Headers(init.headers),
       message: JSON.parse(decrypt(init.body as Buffer, receiver)),
     });
-    return new Response(null, { status: answer(url) });
+    return new Response(null, { status: await answer(url) });
   }) as typeof fetch;
   const gateway: Gateway = { call: async () => ({ ok: true }) };
   const app = createApp(
@@ -512,97 +592,165 @@ test("a report-back turn pushes nothing, while the owner's turns around it still
   assert.deepEqual(await run("succeeded"), ["Turn finished"]);
 });
 
-test("a device showing the session in a focused window gets no push about it", async (t) => {
+test("an automation's work that simply finished pushes nothing, whoever's session it is in", async (t) => {
+  const { domain, store, session, request, sent, subscription } = setup(t);
+  await request("/api/push/subscriptions", "POST", subscription);
+  const kinds: string[] = [];
+  signals(store).subscribe("seen", (signal) => kinds.push(signal.kind));
+  const run = async (
+    automated: boolean,
+    result: { status?: "succeeded" | "failed" | "paused"; question?: true },
+  ) => {
+    domain.message(session.id, "local-owner", {
+      content: "Go on",
+      attachments: [],
+      requestId: crypto.randomUUID(),
+      intent: "discuss",
+      ...(automated
+        ? {
+            origin: {
+              kind: "automation" as const,
+              automationId: "a",
+              runId: "r",
+              grant: "read" as const,
+              depth: 0,
+            },
+          }
+        : { typed: true }),
+    });
+    const job = domain.claim()!;
+    domain.complete(job.execution.id, job.execution.leaseToken!, {
+      status: "succeeded",
+      output: "Done",
+      ...result,
+    });
+    await settle();
+    return sent.splice(0).map((p) => p.message.body);
+  };
+  const first = domain.claim()!;
+  domain.complete(first.execution.id, first.execution.leaseToken!, {
+    status: "succeeded",
+    output: "Done",
+  });
+  await settle();
+  sent.length = 0;
+  kinds.length = 0;
+  store.put("automations", {
+    id: "a",
+    createdAt: "",
+    updatedAt: "",
+    ownerId: "local-owner",
+    projectId: session.projectId,
+    name: "Check",
+    enabled: true,
+    grant: "read",
+  } as never);
+  assert.deepEqual(await run(true, {}), []);
+  assert.deepEqual(kinds, ["turn.finished"], "the signal is still raised");
+  assert.deepEqual(await run(false, {}), ["Turn finished"]);
+  assert.deepEqual(await run(true, { question: true }), [
+    "Agent has a question",
+  ]);
+  assert.deepEqual(await run(true, { status: "failed" }), ["Turn failed"]);
+  assert.deepEqual(await run(true, { status: "paused" }), [
+    "Paused: resume when ready",
+  ]);
+});
+
+test("a session on screen in any of the owner's windows is pushed to none of their devices", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const { store, session, request, sent, subscription } = setup(t);
-  const phone = (
-    await (
-      await request("/api/push/subscriptions", "POST", subscription)
-    ).json()
-  ).id;
-  const laptop = (
-    await (
-      await request("/api/push/subscriptions", "POST", {
-        ...subscription,
-        endpoint: `${endpoint}-laptop`,
-      })
-    ).json()
-  ).id;
-  const present = (id: string, sessionId: string | null, tab = "tab-1") =>
-    request(`/api/push/subscriptions/${id}/presence`, "PUT", {
-      tab,
-      sessionId,
-    });
-  const stop = async () => {
-    const s = store.require("sessions", session.id);
+  await request("/api/push/subscriptions", "POST", subscription);
+  await request("/api/push/subscriptions", "POST", {
+    ...subscription,
+    endpoint: `${endpoint}-tablet`,
+  });
+  // The reporting window names no device: a laptop without push counts too.
+  const present = (
+    body: { tab?: string; sessionId: string | null },
+    headers?: Record<string, string>,
+  ) => request("/api/push/presence", "PUT", { tab: "tab-1", ...body }, headers);
+  const pushed = async (ownerId = "local-owner") => {
+    const s = { ...store.require("sessions", session.id), ownerId };
     store.put("sessions", { ...s, status: "working" });
     store.put("sessions", { ...s, status: "idle" });
     await settle();
+    return sent.splice(0).length;
   };
-  const reached = () => sent.splice(0).map((p) => p.url);
 
-  assert.equal((await present(phone, session.id)).status, 200);
-  await stop();
-  assert.deepEqual(reached(), [`${endpoint}-laptop`], "only the phone looks");
-  assert.equal(store.all("pushes").length, 0, "a skipped device is done");
+  assert.equal((await present({ sessionId: session.id })).status, 200);
+  assert.equal(await pushed(), 0);
+  assert.equal(store.all("pushes").length, 0, "a skipped notice is done");
 
-  await present(phone, "another-session");
-  await stop();
-  assert.deepEqual(reached().sort(), [endpoint, `${endpoint}-laptop`]);
-
-  await present(phone, session.id);
-  await present(phone, null);
-  await stop();
-  assert.equal(reached().length, 2, "leaving the session clears it");
+  await present({ sessionId: "another-session" });
+  assert.equal(await pushed(), 2);
+  await present({ sessionId: session.id });
+  await present({ sessionId: null });
+  assert.equal(await pushed(), 2, "leaving the session clears it");
 
   // Switching tabs: the tab that lost focus reports after the one that
   // gained it, and its late report clears only its own.
-  await present(phone, "another-session", "tab-1");
-  await present(phone, session.id, "tab-2");
-  await present(phone, null, "tab-1");
-  await stop();
-  assert.deepEqual(reached(), [`${endpoint}-laptop`], "tab 2 still shows it");
-  await present(phone, null, "tab-2");
-  await stop();
-  assert.equal(reached().length, 2);
+  await present({ sessionId: "another-session" });
+  await present({ sessionId: session.id, tab: "tab-2" });
+  await present({ sessionId: null });
+  assert.equal(await pushed(), 0, "tab 2 still shows it");
 
   // A report lapses unless the window renews it.
-  await present(phone, session.id);
-  t.mock.timers.tick(30_000);
-  await stop();
-  assert.equal(reached().length, 1);
-  t.mock.timers.tick(16_000);
-  await stop();
-  assert.equal(reached().length, 2, "a suspended app stops counting");
+  t.mock.timers.tick(44_000);
+  assert.equal(await pushed(), 0);
+  t.mock.timers.tick(2_000);
+  assert.equal(await pushed(), 2, "a suspended window stops counting");
 
-  store.put("pushSubscriptions", {
-    ...store.require("pushSubscriptions", laptop),
-    id: "someone-else",
-    ownerId: "other",
-  });
-  assert.equal((await present("someone-else", session.id)).status, 404);
-  assert.equal((await present("unknown", session.id)).status, 404);
-  assert.equal((await present(phone, "")).status, 400);
+  // It speaks only for the owner who reported it.
+  await present({ sessionId: session.id });
+  for (const d of store.all("pushSubscriptions"))
+    store.put("pushSubscriptions", { ...d, ownerId: "other" });
+  assert.equal(await pushed("other"), 2);
+
+  assert.equal((await present({ sessionId: "" })).status, 400);
   assert.equal(
-    (
-      await request(`/api/push/subscriptions/${phone}/presence`, "PUT", {
-        sessionId: session.id,
-      })
-    ).status,
+    (await request("/api/push/presence", "PUT", { sessionId: session.id }))
+      .status,
     400,
     "a report names its tab",
   );
   assert.equal(
     (
-      await request(
-        `/api/push/subscriptions/${phone}/presence`,
-        "PUT",
+      await present(
         { sessionId: session.id },
         { origin: "https://attacker.example" },
       )
     ).status,
     403,
   );
+  assert.equal(
+    (await present({ sessionId: session.id }, { cookie: "" })).status,
+    401,
+  );
+});
+
+test("opening the session while a push is being sent spares the remaining devices", async (t) => {
+  let answer!: (status: number) => void;
+  const first = new Promise<number>((resolve) => (answer = resolve));
+  const { store, session, request, sent, subscription } = setup(t, () => first);
+  for (const device of ["", "-tablet"])
+    await request("/api/push/subscriptions", "POST", {
+      ...subscription,
+      endpoint: endpoint + device,
+    });
+  const s = store.require("sessions", session.id);
+  store.put("sessions", { ...s, status: "working" });
+  store.put("sessions", { ...s, status: "idle" });
+  await settle();
+  assert.equal(sent.length, 1, "the first device's push is under way");
+  await request("/api/push/presence", "PUT", {
+    tab: "tab-1",
+    sessionId: session.id,
+  });
+  answer(201);
+  await settle();
+  assert.equal(sent.length, 1, "the second device stays quiet");
+  assert.equal(store.all("pushes").length, 0, "the notice is done");
 });
 
 test("push subscriptions only reach known push services and unsubscribe when gone", async (t) => {

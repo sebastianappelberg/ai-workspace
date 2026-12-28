@@ -16,8 +16,6 @@ const turnEnded: Partial<Record<SessionStatus, string>> = {
   paused: "Paused: resume when ready",
 };
 const busy = new Set<SessionStatus | undefined>(["queued", "working"]);
-/** Sent when a session's delivery merges, whether or not it was archived. */
-export const mergedNotice = "Merged";
 
 // While a delivery runs or has just stopped, its outcome is the news, not the
 // turn: a review that passed on the way to a merge is not worth an alert.
@@ -40,13 +38,24 @@ const published = new Set<Delivery["status"]>([
 /**
  * What to tell the owner when a session moved from `was` to its current
  * status, or nothing: only a busy session that stopped where it needs them,
- * unless its delivery's own notification or the reported sessions' own
- * notifications cover this turn.
+ * unless its delivery's own notification, the reported sessions' own
+ * notifications or a coming continuation cover this turn, or an automation's
+ * work simply finished.
  */
 export function turnNotification(
   was: SessionStatus | undefined,
-  s: Pick<Session, "status" | "archivedAt" | "reportTurn" | "toParent"> & {
-    delivery?: Pick<DeliverySignal, "status" | "ownsLastTurn">;
+  s: Pick<
+    Session,
+    | "status"
+    | "archivedAt"
+    | "reportTurn"
+    | "toParent"
+    | "awaiting"
+    | "automated"
+    | "typedTurn"
+  > & {
+    delivery?: Pick<DeliverySignal, "status" | "ownsLastTurn"> &
+      Partial<Pick<DeliverySignal, "toParent">>;
   },
 ): string | undefined {
   if (!busy.has(was) || s.archivedAt) return;
@@ -56,9 +65,19 @@ export function turnNotification(
   // An awaited sub-session's turn is told by its parent's continuation, but a
   // question or a pause waits on the owner, so it alerts them itself.
   if (s.toParent && !waitsOnOwner.has(s.status)) return;
+  // A session still awaiting its sub-sessions continues by itself, and that
+  // turn's end is the news, unless this turn answered the owner's own message
+  // while an earlier turn's await stood; an automation's work reports only
+  // what needs the owner. A question, a review, a failure or a pause still
+  // alerts.
+  const answersOwner = !!s.typedTurn && s.typedTurn !== s.awaiting?.executionId;
+  if (s.status === "idle" && ((s.awaiting && !answersOwner) || s.automated))
+    return;
+  // The parent's continuation tells an awaited delivery's outcome, whatever
+  // its status is by the time a tab looks.
   if (
     s.delivery?.ownsLastTurn &&
-    speaksForTurn.has(s.delivery.status) &&
+    (s.delivery.toParent || speaksForTurn.has(s.delivery.status)) &&
     !waitsOnOwner.has(s.status)
   )
     return;
@@ -67,15 +86,18 @@ export function turnNotification(
 /**
  * What to tell the owner when a delivery moved from `was` to its current
  * status, or nothing. An automatic retry never reaches `blocked` first, so it
- * stays silent until its outcome.
+ * stays silent until its outcome. The outcome of an awaited sub-session's
+ * delivery is told by its parent's continuation.
  */
 export function deliveryNotification(
   was: Delivery["status"] | undefined,
   d: Pick<DeliverySignal, "mode" | "status" | "findings"> &
-    Partial<Pick<DeliverySignal, "changedByOwner" | "testsFailed">>,
+    Partial<
+      Pick<DeliverySignal, "changedByOwner" | "testsFailed" | "toParent">
+    >,
   s: Pick<Session, "status" | "archivedAt">,
 ): string | undefined {
-  if (s.archivedAt || waitsOnOwner.has(s.status)) return;
+  if (s.archivedAt || d.toParent || waitsOnOwner.has(s.status)) return;
   if (d.status === "blocked" && was !== "blocked") {
     // The owner's own change stopped it: the session shows that, but it is no
     // failure, and it happens as their next turn starts.
@@ -88,6 +110,13 @@ export function deliveryNotification(
   if (d.status === "draft" && !(was && published.has(was)))
     return "Draft PR ready";
 }
+/**
+ * What to tell the owner when a session's delivery merged, whether or not that
+ * archived the session, or nothing when its parent's continuation tells them.
+ */
+export const mergeNotification = (
+  d: Pick<DeliverySignal, "toParent">,
+): string | undefined => (d.toParent ? undefined : "Merged");
 /** One notification per session: later turns replace it. */
 export const turnTag = (sessionId: string) => `turn:${sessionId}`;
 /** Opens the session in the workspace (web/notifications.ts reads it). */

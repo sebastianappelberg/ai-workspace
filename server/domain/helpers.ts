@@ -323,6 +323,42 @@ export function lastStep(store: Store, d: Delivery) {
   })[0];
 }
 
+/** Whether a session's parent awaits it now. */
+export function awaitedByParent(
+  store: Store,
+  s: Pick<Session, "id" | "parentId">,
+) {
+  const parent = s.parentId && store.get("sessions", s.parentId);
+  return (
+    !!parent &&
+    !parent.archivedAt &&
+    !!parent.awaiting?.sessionIds.includes(s.id)
+  );
+}
+
+/**
+ * Saves a delivery where its status may become an outcome, with whether the
+ * session's parent awaits it at that moment. A cycle the owner asked for
+ * themselves tells them its outcome as always, as their own turns do
+ * (`awaitedTurn`): one that no other session and no agent requested. A
+ * published draft PR's checks are no new outcome, so they keep its mark.
+ */
+export function putDelivery(store: Store, d: Delivery) {
+  if (
+    store.get("deliveries", d.id)?.status !== d.status &&
+    d.status !== "checks" &&
+    d.status !== "owner_review"
+  )
+    d = {
+      ...d,
+      toParent:
+        (!!(d.fromSession || d.origin) &&
+          awaitedByParent(store, store.require("sessions", d.sessionId))) ||
+        undefined,
+    };
+  return store.put("deliveries", d);
+}
+
 /** Whether one of a delivery's steps is still queued or running. */
 export function stepPending(store: Store, d: Delivery) {
   return (["queued", "running"] as const).some(

@@ -37,6 +37,7 @@ import {
   lastStep,
   openDelivery,
   openDeliveryStatuses,
+  putDelivery,
   stepPending,
   stoppedDeliveryError,
   systemMessage,
@@ -183,7 +184,7 @@ export function createDeliveries(
       })) {
         if (stepPending(store, d)) continue;
         const s = store.require("sessions", d.sessionId);
-        const value = store.put("deliveries", {
+        const value = putDelivery(store, {
           ...d,
           status: "blocked",
           error: stoppedDeliveryError(d, lastStep(store, d)),
@@ -354,6 +355,7 @@ export function createDeliveries(
         sessionId: id,
         requestedBy: owner,
         origin: origin ?? m.origin,
+        fromSession: sender.fromSession,
         mode,
         status:
           mode === "merge_main"
@@ -509,7 +511,7 @@ export function createDeliveries(
     const allowed = may(undefined, effectiveOrigin(store, d.origin), {
       deliver: d.mode ?? "draft_pr",
     });
-    const value = store.put("deliveries", {
+    const value = putDelivery(store, {
       ...d,
       status: "blocked",
       awaitingStep: undefined,
@@ -529,7 +531,7 @@ export function createDeliveries(
   function stopReady(id: string, error: string) {
     const d = store.get("deliveries", id);
     if (d?.status !== "ready" || d.leaseToken) return;
-    const value = store.put("deliveries", { ...d, status: "blocked", error });
+    const value = putDelivery(store, { ...d, status: "blocked", error });
     store.event("delivery.updated", value, d.projectId, d.sessionId);
   }
 
@@ -621,6 +623,7 @@ export function createDeliveries(
       const value = store.put("deliveries", {
         ...retry.delivery,
         origin,
+        fromSession,
       });
       const m = store.put("messages", {
         ...entity(),
@@ -647,7 +650,7 @@ export function createDeliveries(
     const ds = store.all("deliveries", { sessionId: s.id });
     for (const d of ds)
       if (d.reviewedRevision && !["merged", "closed"].includes(d.status)) {
-        store.put("deliveries", {
+        putDelivery(store, {
           ...d,
           ...reviewEnded,
           status: "blocked",
@@ -691,7 +694,7 @@ export function createDeliveries(
       // Feedback has no review rounds to converge on, so it gets one
       // automatic repair, and only while the request has spent none.
       const repair = d.repairs === 0;
-      const value = store.put("deliveries", {
+      const value = putDelivery(store, {
         ...d,
         status: repair ? "repairing" : "blocked",
         repairs: repair ? 1 : d.repairs,

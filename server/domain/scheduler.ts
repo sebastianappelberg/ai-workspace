@@ -21,6 +21,7 @@ import {
   lastFinished,
   lastMerge,
   nextRun,
+  putDelivery,
   summaryMerged,
   latestCi,
   openDelivery,
@@ -208,6 +209,8 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
           ...s,
           status: "paused",
           reportTurn: askedMessage?.origin?.kind === "report" || undefined,
+          automated: !!causeOf(e.origin) || undefined,
+          typedTurn: askedMessage?.typed && e.id,
         });
         store.event("execution.paused", { id: e.id }, s.projectId, s.id);
         // A delivery step that never ran ends its cycle here.
@@ -265,6 +268,8 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         activeExecutionId: e.id,
         reportTurn: asked?.origin?.kind === "report" || undefined,
         toParent: deps.reports.awaitedTurn(s, e, asked),
+        automated: !!causeOf(e.origin) || undefined,
+        typedTurn: asked?.typed && e.id,
       });
       store.event("execution.started", publicExecution(e), s.projectId, s.id);
       const p = store.require("projects", s.projectId);
@@ -405,7 +410,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
           store.event("delivery.updated", value, s.projectId, s.id);
           continue;
         }
-        store.put("deliveries", {
+        putDelivery(store, {
           ...d,
           ...releasedLease,
           status: "blocked",

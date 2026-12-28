@@ -12,6 +12,7 @@ import {
 } from "../../shared/types.ts";
 import { entity, now, type Store } from "../store.ts";
 import {
+  awaitedByParent,
   awaitedRequest,
   clip,
   excerpt,
@@ -288,11 +289,7 @@ export function createReports(
    */
   function awaitedTurn(s: Session, e: Execution, m?: Message) {
     if (!s.parentId || e.kind !== "turn" || e.deliveryId || m?.typed) return;
-    const parent = store.get("sessions", s.parentId);
-    return (
-      (!parent?.archivedAt && parent?.awaiting?.sessionIds.includes(s.id)) ||
-      undefined
-    );
+    return awaitedByParent(store, s) || undefined;
   }
 
   /**

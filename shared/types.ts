@@ -211,6 +211,17 @@ export interface Session extends Entity {
    */
   toParent?: boolean;
   /**
+   * The session's latest turn, queued or claimed, is an automation run's work
+   * (`causeOf` its origin): that it simply finished alerts nobody.
+   */
+  automated?: boolean;
+  /**
+   * The execution of the session's latest turn, queued or claimed, when it
+   * answers a message the owner typed: they hear when it finishes, even while
+   * an await an earlier turn set (`awaiting.executionId`) still stands.
+   */
+  typedTurn?: string;
+  /**
    * The session's latest turn, queued or claimed, reports other sessions'
    * outcomes back to it. Those outcomes already alerted the owner, so its end
    * alerts nobody.
@@ -233,6 +244,8 @@ export interface DeliverySignal {
   ownsLastTurn: boolean;
   /** It stopped because the owner's work changed files after its review. */
   changedByOwner: boolean;
+  /** The parent's continuation tells the owner its outcome (`Delivery`). */
+  toParent?: boolean;
 }
 /** A session as the workbench state lists it. */
 export type ListedSession = Session & { delivery?: DeliverySignal };
@@ -241,6 +254,8 @@ export interface RecentMerge {
   sessionId: string;
   title: string;
   mergedAt: string;
+  /** The parent's continuation tells the owner about it (`Delivery`). */
+  toParent?: boolean;
 }
 /** How far an automation's runs may go: each level allows the ones before it. */
 export const grants = [
@@ -807,6 +822,15 @@ export interface TestedCode {
 export interface Delivery extends Entity {
   /** Origin of the currently authorized delivery cycle, inherited by automatic work. */
   origin?: Origin;
+  /** The parent session whose agent asked for that cycle, when one did. */
+  fromSession?: Message["fromSession"];
+  /**
+   * The session's parent awaited it when the delivery reached its current
+   * status, so the parent's continuation, not the outcome itself, tells the
+   * owner. Stored with the status (`putDelivery`), because the same
+   * transaction may end the await.
+   */
+  toParent?: boolean;
   projectId: string;
   sessionId: string;
   requestedBy: string;

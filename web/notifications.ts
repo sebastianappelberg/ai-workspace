@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { ListedSession, RecentMerge } from "../shared/types.ts";
 import {
   deliveryNotification,
-  mergedNotice,
+  mergeNotification,
   turnNotification,
   turnTag,
 } from "../shared/notifications.ts";
@@ -111,9 +111,11 @@ export function turnWatcher(open: (id: string) => void) {
           deliveryNotification(was.delivery?.status, s.delivery, s));
       if (body) show(s.id, s.title, body, s.updatedAt);
     }
-    for (const m of merges)
-      if (!mergedBefore?.has(m.mergedAt + m.sessionId))
-        show(m.sessionId, m.title, mergedNotice, m.mergedAt);
+    for (const m of merges) {
+      const body = mergeNotification(m);
+      if (body && !mergedBefore?.has(m.mergedAt + m.sessionId))
+        show(m.sessionId, m.title, body, m.mergedAt);
+    }
   };
 }
 
@@ -205,7 +207,6 @@ let push: PushStatus = !pushSupported
 const setPushStatus = (next: PushStatus) => {
   push = next;
   for (const listener of pushListeners) listener();
-  reportPresence();
 };
 async function readPush() {
   if (!pushSupported) return;
@@ -236,19 +237,18 @@ export function forgetPushDevice() {
   void readPush().catch(() => {});
 }
 
-// A device with push tells the workspace which session its focused window
-// shows, renewing it while it stays there. Each tab reports for itself, so a
-// late blur in one tab never clears another's report. The workspace skips pushes
-// about that session to it (server/push.ts). The service worker cannot do
-// this itself: iOS has already sounded a notification before it could close
-// it, and drops subscriptions whose pushes show nothing.
+// Every signed-in window, with push or not, tells the workspace which session
+// it shows while focused, renewing it while it stays there. Each tab reports
+// for itself, so a late blur in one tab never clears another's report. The
+// workspace then pushes nothing about that session (server/push.ts). The
+// service worker cannot do this itself: iOS has already sounded a notification
+// before it could close it, and drops subscriptions whose pushes show nothing.
 const presenceRenewal = 30_000;
 let presence: string | null = null,
   presenceAt = 0,
   presenceTimer: ReturnType<typeof setTimeout> | undefined;
 function reportPresence(leaving = false) {
-  const id = push === "on" ? pushDevice() : undefined,
-    sessionId = (!leaving && id && windowFocused() && selected) || null;
+  const sessionId = (!leaving && windowFocused() && selected) || null;
   clearTimeout(presenceTimer);
   if (sessionId) presenceTimer = setTimeout(reportPresence, presenceRenewal);
   // Focus events come in bursts: repeat a report only to renew it.
@@ -257,17 +257,15 @@ function reportPresence(leaving = false) {
     (!sessionId || Date.now() - presenceAt < presenceRenewal / 2)
   )
     return;
-  const device = id ?? pushDevice();
   presence = sessionId;
   presenceAt = Date.now();
-  if (device)
-    void fetch(`/api/push/subscriptions/${device}/presence`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tab, sessionId }),
-      // Still sent when the page is closing.
-      keepalive: true,
-    }).catch(() => {});
+  void fetch("/api/push/presence", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tab, sessionId }),
+    // Still sent when the page is closing.
+    keepalive: true,
+  }).catch(() => {});
 }
 
 type Call = <T = unknown>(

@@ -531,6 +531,7 @@ export function createSessions(
           ...pending,
           status: kind === "integration" ? "integrating" : "repairing",
           origin: input.origin,
+          fromSession: input.fromSession,
           error: undefined,
         });
         const execution = host.enqueue(s, m, kind, delivery);

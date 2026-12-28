@@ -19,7 +19,7 @@ import {
 } from "../contract/operations.ts";
 import {
   deliveryNotification,
-  mergedNotice,
+  mergeNotification,
   turnNotification,
 } from "../shared/notifications.ts";
 import { ciHeadline } from "../shared/ci.ts";
@@ -44,6 +44,7 @@ export function deliverySignal(
     ...(d.testsFailed && { testsFailed: true }),
     ownsLastTurn: last?.deliveryId === d.id,
     changedByOwner: d.error === filesChangedAfterReview,
+    ...(d.toParent && { toParent: true }),
   };
 }
 /** The settled state a derivation reads besides the change itself. */
@@ -220,19 +221,21 @@ export const deliverySignals: Derivation<"deliveries"> = (
   if (before?.status === after.status) return [];
   // A merge usually archives its session, which turn notices leave out, and
   // its notice is how the owner finds it again to continue.
-  if (after.status === "merged")
+  if (after.status === "merged") {
+    const summary = mergeNotification(after);
     return [
       {
         kind: "delivery.merged",
         ...common,
         dedupeKey: `merged:${after.id}`,
-        summary: mergedNotice,
+        ...(summary && { summary }),
         facts: {
           ...facts,
           ...(after.revision && { revision: after.revision }),
         },
       },
     ];
+  }
   const summary = deliveryNotification(
     before?.status,
     deliverySignal(view, after),

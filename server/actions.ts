@@ -234,7 +234,12 @@ export function createActions(
       return value;
     });
   }
-  /** The owner's active sessions, each with its open delivery if it has one. */
+  /**
+   * The owner's active sessions, each with its open delivery if it has one. A
+   * delivery that ended is not listed, so when its last step was the session's
+   * latest turn and the parent's continuation tells its outcome, the session
+   * says so itself.
+   */
   function listedSessions(owner: string): ListedSession[] {
     const open = new Map(
       store
@@ -250,7 +255,17 @@ export function createActions(
       })
       .map((s) => {
         const d = open.get(s.id);
-        return d ? { ...s, delivery: deliverySignal(store, d) } : s;
+        if (d) return { ...s, delivery: deliverySignal(store, d) };
+        const [ended] = s.parentId
+          ? store.list("deliveries", {
+              sessionId: s.id,
+              newest: true,
+              limit: 1,
+            })
+          : [];
+        return ended?.toParent && deliverySignal(store, ended).ownsLastTurn
+          ? { ...s, toParent: true }
+          : s;
       });
   }
   /** The latest merges: merging usually archives a session out of that list. */
@@ -260,7 +275,14 @@ export function createActions(
       .flatMap((d) => {
         const s = store.get("sessions", d.sessionId);
         return s?.ownerId === owner && d.mergedAt
-          ? [{ sessionId: s.id, title: s.title, mergedAt: d.mergedAt }]
+          ? [
+              {
+                sessionId: s.id,
+                title: s.title,
+                mergedAt: d.mergedAt,
+                ...(d.toParent && { toParent: true }),
+              },
+            ]
           : [];
       });
   }

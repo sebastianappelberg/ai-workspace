@@ -19,7 +19,13 @@ import type { Operations } from "../operations.ts";
 import type { DeliveryTarget } from "../protocol.ts";
 import { now, type Store } from "../store.ts";
 import type { Deliveries } from "./deliveries.ts";
-import { lastMerge, publicDelivery, summaryMerged, turnOf } from "./helpers.ts";
+import {
+  lastMerge,
+  publicDelivery,
+  putDelivery,
+  summaryMerged,
+  turnOf,
+} from "./helpers.ts";
 import type { Landing } from "./landing.ts";
 import type { Sessions } from "./sessions.ts";
 import type { DeliveryUpdateInput } from "./types.ts";
@@ -237,8 +243,8 @@ export function createDeliveryPublication(
         store.put("deliveries", { ...d, ...releasedLease });
         return deps.deliveries.reintegrateMain(d.id, b.mainRevision);
       }
-      const value = store.put(
-        "deliveries",
+      const value = putDelivery(
+        store,
         b.status
           ? {
               ...d,

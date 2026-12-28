@@ -19,6 +19,7 @@ import {
 } from "../delivery-machine.ts";
 import { releasedLease, renewLease } from "../leases.ts";
 import { turnStateSchema, type TurnState } from "../protocol.ts";
+import { causeOf } from "../signals.ts";
 import { entity, now, type Store } from "../store.ts";
 import type { Artifacts } from "./artifacts.ts";
 import type { Deliveries } from "./deliveries.ts";
@@ -30,6 +31,7 @@ import {
   leased,
   pauseRetryAt,
   publicExecution,
+  putDelivery,
   redactParts,
   redactReview,
   replyGeneration,
@@ -130,6 +132,8 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       if (s.status !== "queued") {
         s.reportTurn = m.origin?.kind === "report" || undefined;
         s.toParent = deps.reports.awaitedTurn(s, execution, m);
+        s.automated = !!causeOf(execution.origin) || undefined;
+        s.typedTurn = m.typed && execution.id;
       }
       s.status = "queued";
       store.put("sessions", s);
@@ -532,7 +536,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
             e,
           );
         const delivery = retry?.delivery ?? t.delivery;
-        store.put("deliveries", delivery);
+        putDelivery(store, delivery);
         store.event("delivery.updated", delivery, s.projectId, s.id);
         // With nobody ahead it goes on now, not at the worker's next pass.
         if (delivery.status === "ready" && delivery.mode === "merge_main")
