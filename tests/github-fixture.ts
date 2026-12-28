@@ -381,10 +381,7 @@ export function logStore(state: GitHubState) {
   });
   return { server, requests };
 }
-export async function listen(server: Server) {
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  return (server.address() as { port: number }).port;
-}
+export { listen } from "./fixtures.ts";
 export const close = (server: Server) =>
   new Promise<void>((done) => {
     server.closeAllConnections();

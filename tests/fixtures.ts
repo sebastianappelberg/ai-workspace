@@ -1,4 +1,7 @@
 // What most application and domain tests start from.
+import assert from "node:assert/strict";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Config } from "../server/auth.ts";
 import type { Store } from "../server/store.ts";
 import type { Provider } from "../shared/types.ts";
@@ -12,6 +15,35 @@ export function closeAfterTest<
     if (resource.db.isOpen) resource.close();
   });
   return resource;
+}
+
+/** Binds a server to a free loopback port and answers that port. */
+export async function listen(server: Server) {
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  return (server.address() as AddressInfo).port;
+}
+
+/** The ISO timestamp this many days from now; negative days are past. */
+export const laterDays = (days: number) =>
+  new Date(Date.now() + days * 24 * 3600_000).toISOString();
+
+/**
+ * Polls every `every` ms until `ready` answers something truthy, and returns
+ * that; fails naming `what` after `ms`.
+ */
+export async function until<T>(
+  what: string,
+  ready: () => T | Promise<T>,
+  ms = 60_000,
+  every = 50,
+): Promise<Exclude<T, false | undefined | null | 0 | "">> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await ready();
+    if (value) return value as Exclude<T, false | undefined | null | 0 | "">;
+    assert.ok(Date.now() < deadline, `Timed out waiting: ${what}`);
+    await new Promise((done) => setTimeout(done, every));
+  }
 }
 
 export const config: Config = {

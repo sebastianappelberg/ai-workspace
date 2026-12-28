@@ -11,18 +11,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { killChild, waitExit } from "../server/child-process.ts";
 import { writeFakeDocker } from "./fake-docker.ts";
 import { defaultDefinition } from "../shared/types.ts";
-
-async function until(check: () => boolean, timeoutMs = 30_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() >= deadline) throw new Error("Fix round test deadline");
-    await delay(20);
-  }
-}
+import { until } from "./fixtures.ts";
 
 /**
  * Runs one Build turn whose agent fixes the test after `fixesOn` resumes. With
@@ -248,8 +240,11 @@ exec '${git}' "$@"
   c.stdout!.on("data", (b) => (output += b));
   c.stderr!.on("data", (b) => (output += b));
   try {
-    await until(() =>
-      requests.some((r) => r.path === "/executions/fix-execution/complete"),
+    await until(
+      "the turn to complete",
+      () =>
+        requests.some((r) => r.path === "/executions/fix-execution/complete"),
+      30_000,
     ).catch(() => {
       throw new Error(output);
     });

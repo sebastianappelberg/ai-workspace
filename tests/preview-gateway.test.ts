@@ -2,15 +2,14 @@
 // application behind it receives.
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { createServer, request, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer, request } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { Domain } from "../server/domain.ts";
 import { Store } from "../server/store.ts";
 import type { Config } from "../server/auth.ts";
 import { previewGateway } from "../server/preview.ts";
 import { previewGrant, previewHost } from "../server/preview-grants.ts";
-import { closeAfterTest, config } from "./fixtures.ts";
+import { closeAfterTest, config, listen } from "./fixtures.ts";
 
 const hosted: Config = {
   ...config,
@@ -19,12 +18,6 @@ const hosted: Config = {
   devAuth: false,
   allowedLogin: "local-owner",
 };
-const listen = (server: Server) =>
-  new Promise<number>((done) =>
-    server.listen(0, "127.0.0.1", () =>
-      done((server.address() as AddressInfo).port),
-    ),
-  );
 /** A gateway in front of an application that records the cookies it receives. */
 async function setup(t: TestContext, settings: Config) {
   const domain = new Domain(closeAfterTest(t, new Store())),

@@ -28,10 +28,9 @@ import type {
   JobOutput,
 } from "../contract/runner-protocol.ts";
 import { passkeyRequest, softwarePasskey } from "./passkey-fixture.ts";
+import { laterDays } from "./fixtures.ts";
 
 const origin = "https://work.example.com";
-const later = (days: number) =>
-  new Date(Date.now() + days * 24 * 3600_000).toISOString();
 const scope = (s: Partial<AccessScope> = {}): AccessScope => ({
   resources: [{ id: "folder-1", address: "https://drive.example/f1" }],
   reads: ["list", "fetch"],
@@ -99,7 +98,7 @@ function setup(t: test.TestContext) {
     extra: { id?: string; expiresAt?: string; credential?: string } = {},
   ): Omit<JobAccess, "resourceId" | "for"> => {
     const id = extra.id ?? crypto.randomUUID();
-    const expiresAt = extra.expiresAt ?? later(90);
+    const expiresAt = extra.expiresAt ?? laterDays(90);
     const credential = extra.credential ?? "conn-drive";
     return {
       id,
@@ -202,12 +201,12 @@ test("a job that isn't built in runs only inside a signed grant, as far as it re
     ],
     [
       "a grant past its expiry",
-      read("list", sign(scope(), { expiresAt: later(-1) })),
+      read("list", sign(scope(), { expiresAt: laterDays(-1) })),
       /expired/,
     ],
     [
       "a grant claiming more than a year",
-      read("list", sign(scope(), { expiresAt: later(400) })),
+      read("list", sign(scope(), { expiresAt: laterDays(400) })),
       /more than a year/,
     ],
     [

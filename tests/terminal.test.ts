@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { connect as tcp, type AddressInfo } from "node:net";
+import { connect as tcp } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
@@ -19,15 +19,9 @@ import {
   terminalClose,
   terminalRetries,
 } from "../shared/terminal.ts";
-import { config } from "./fixtures.ts";
+import { config, listen } from "./fixtures.ts";
 
 const cookie = `${localOwnerCookie(config.origin)}=${localOwnerKey(config.workerToken!)}`;
-const listen = (server: Server) =>
-  new Promise<number>((done) =>
-    server.listen(0, "127.0.0.1", () =>
-      done((server.address() as AddressInfo).port),
-    ),
-  );
 /** Connects like a browser and collects what arrives until the socket closes. */
 function open(url: string, headers: Record<string, string>, send?: string) {
   return new Promise<{ code: number; reason: string; received: string }>(

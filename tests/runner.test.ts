@@ -53,6 +53,7 @@ import {
   logsProblems,
   type ContractKey,
 } from "../docs/operations/check.mjs";
+import { listen, until } from "./fixtures.ts";
 
 /** Runs one job as the runner would, without an application. */
 const runWork = (
@@ -68,26 +69,11 @@ const runWork = (
   });
 
 const root = resolve(import.meta.dirname, "..");
-const listen = (server: Server) =>
-  new Promise<number>((done) =>
-    server.listen(0, "127.0.0.1", () =>
-      done((server.address() as { port: number }).port),
-    ),
-  );
 const close = (server: Server) =>
   new Promise((done) => {
     server.closeAllConnections();
     server.close(done);
   });
-const until = async (what: string, ready: () => unknown, ms = 60_000) => {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = await ready();
-    if (value) return value;
-    assert.ok(Date.now() < deadline, `Timed out waiting: ${what}`);
-    await new Promise((done) => setTimeout(done, 50));
-  }
-};
 
 /** A contract app whose faults a test chooses. */
 function fakeApp(

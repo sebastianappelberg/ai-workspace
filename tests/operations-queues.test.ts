@@ -50,33 +50,15 @@ import {
   softwarePasskey,
   type SoftwarePasskey,
 } from "./passkey-fixture.ts";
+import { listen, until } from "./fixtures.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const owner = "local-owner";
-const listen = (server: Server) =>
-  new Promise<number>((done) =>
-    server.listen(0, "127.0.0.1", () =>
-      done((server.address() as { port: number }).port),
-    ),
-  );
 const close = (server: Server) =>
   new Promise((done) => {
     server.closeAllConnections();
     server.close(done);
   });
-const until = async <T>(
-  what: string,
-  ready: () => T | Promise<T>,
-  ms = 30_000,
-): Promise<Exclude<T, false | undefined | null | 0 | "">> => {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    const value = await ready();
-    if (value) return value as Exclude<T, false | undefined | null | 0 | "">;
-    assert.ok(Date.now() < deadline, `Timed out waiting: ${what}`);
-    await new Promise((done) => setTimeout(done, 50));
-  }
-};
 const exited = (child: ChildProcess) =>
   new Promise((done) => child.once("exit", done));
 

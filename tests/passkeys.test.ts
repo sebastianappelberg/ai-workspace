@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  mkdtempDisposableSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -168,7 +169,8 @@ test("a registration is refused from anywhere but the workbench, or without the 
   );
   assert.equal(passkeys.list().length, 0);
   // Without its own address, the runner checks nothing at all.
-  const blind = createPasskeys(mkdtempSync(resolve(tmpdir(), "passkeys-")));
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "passkeys-"));
+  const blind = createPasskeys(dir.path);
   refused(() => enroll(blind, key), /RUNNER_APP_ORIGIN/);
 });
 

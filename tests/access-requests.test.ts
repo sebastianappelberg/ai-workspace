@@ -10,6 +10,7 @@ import { entity } from "../server/store.ts";
 import { accessResourcesNone, type AccessScope } from "../contract/access.ts";
 import type { Job, JobOf } from "../contract/runner-protocol.ts";
 import type { OperationSpec } from "../contract/operations.ts";
+import { laterDays } from "./fixtures.ts";
 
 const assertion = {
   credentialId: "cred",
@@ -17,8 +18,6 @@ const assertion = {
   authenticatorData: "auth",
   signature: "sig",
 };
-const later = (days: number) =>
-  new Date(Date.now() + days * 24 * 3600_000).toISOString();
 const op = (id: string, kind: "read" | "write", more = {}): OperationSpec =>
   ({
     id,
@@ -94,7 +93,7 @@ function world() {
     access.grant(owner, connection.id, {
       id,
       scope,
-      expiresAt: extra.expiresAt ?? later(90),
+      expiresAt: extra.expiresAt ?? laterDays(90),
       assertion,
       ...(extra.request && { request: extra.request }),
     });
@@ -176,7 +175,7 @@ test("a request is answered only once the runner verifies its signature", () => 
   };
   const listed = () =>
     w.access.overview(owner).requests.some((x) => x.id === r.id);
-  const sign = (expiresAt = later(90)) => {
+  const sign = (expiresAt = laterDays(90)) => {
     const id = crypto.randomUUID();
     w.access.grant(owner, w.connection.id, {
       id,
@@ -235,7 +234,7 @@ test("a request whose grant expired before the runner checked it still waits", (
   w.access.grant(owner, w.connection.id, {
     id,
     scope: r.scope,
-    expiresAt: later(1),
+    expiresAt: laterDays(1),
     assertion,
     request: r.id,
   });
@@ -294,7 +293,7 @@ test("the inbox offers renewing a grant near its expiry, until it's renewed or t
     to: { projects: ["garden"], automations: [] },
   };
   const far = w.active(scope);
-  const near = w.active(scope, { expiresAt: later(5) });
+  const near = w.active(scope, { expiresAt: laterDays(5) });
   const open = w.approvals.list(owner, { status: "open" });
   assert.deepEqual(
     open.map((a) => a.id),
@@ -363,7 +362,7 @@ test("signing again after a lost answer never passes other choices for what was 
   const first = {
     id: crypto.randomUUID(),
     scope,
-    expiresAt: later(90),
+    expiresAt: laterDays(90),
     assertion,
   };
   const sign = (more: object = {}) =>
@@ -377,7 +376,7 @@ test("signing again after a lost answer never passes other choices for what was 
   // Anything else is refused, and the first stands as signed.
   for (const other of [
     { scope: { ...scope, writes: [], autoApprove: [] } },
-    { expiresAt: later(30) },
+    { expiresAt: laterDays(30) },
     { replaces: crypto.randomUUID() },
   ])
     assert.throws(() => sign(other), {
@@ -402,7 +401,7 @@ test("access isn't narrowed while a signature replacing it is checked", () => {
   w.access.grant(owner, w.connection.id, {
     id: wider,
     scope: { ...scope, autoApprove: ["rename"] },
-    expiresAt: later(90),
+    expiresAt: laterDays(90),
     assertion,
     replaces: g.id,
   });

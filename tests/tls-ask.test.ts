@@ -13,7 +13,7 @@ import { frontDoor } from "../server/front-door.ts";
 import { previewHost } from "../server/preview-grants.ts";
 import { Store } from "../server/store.ts";
 import { listenTlsAsk, servesHostname, tlsAsk } from "../server/tls-ask.ts";
-import { closeAfterTest, config } from "./fixtures.ts";
+import { closeAfterTest, config, listen } from "./fixtures.ts";
 
 const hosted: Config = {
   ...config,
@@ -21,16 +21,13 @@ const hosted: Config = {
   previewOrigin: "https://preview.example.com",
   devAuth: false,
 };
-const listen = async (t: TestContext, server: Server) => {
-  if (!server.listening) {
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-  }
+/** Closes the server after this test, even one that already listens. */
+const closing = (t: TestContext, server: Server) => {
   t.after(() => {
     server.close();
     server.closeAllConnections();
   });
-  return (server.address() as AddressInfo).port;
+  return server;
 };
 /** One answer, whole: status, headers but the date, and body. */
 const get = (port: number, path: string, options = {}) =>
@@ -118,7 +115,7 @@ test("certificates are for the application and declared ports of sessions that a
 
 test("the certificate check answers yes or no, and the same no to everything else", async (t) => {
   const { store, name } = workbench(t);
-  const port = await listen(t, tlsAsk(store, hosted));
+  const port = await listen(closing(t, tlsAsk(store, hosted)));
   const ask = (domain: string) =>
     get(port, `/tls/ask?domain=${encodeURIComponent(domain)}`);
   for (const domain of ["work.example.com", name(5173), "WORK.Example.com"]) {
@@ -143,15 +140,14 @@ test("the certificate check answers yes or no, and the same no to everything els
     no,
   );
   // It is on this computer only, whatever HOST the application listens on.
-  const listening = listenTlsAsk(store, hosted, 0);
+  const listening = closing(t, listenTlsAsk(store, hosted, 0));
   await once(listening, "listening");
-  await listen(t, listening);
   assert.equal((listening.address() as AddressInfo).address, "127.0.0.1");
 });
 
 test("a certificate check whose port is taken leaves the application running", async (t) => {
   const { store } = workbench(t);
-  const port = await listen(t, createServer());
+  const port = await listen(closing(t, createServer()));
   const said = t.mock.method(console, "error", () => {});
   const server = listenTlsAsk(store, hosted, port);
   await once(server, "error");
@@ -166,7 +162,7 @@ test("the proxy check shows the Host that arrived, over HTTP and WebSocket, and 
   server.on("upgrade", (req, socket, head) => {
     if (!door.upgrade(req, socket, head)) socket.destroy();
   });
-  const port = await listen(t, server);
+  const port = await listen(closing(t, server));
   const ask = (host: string, path = "/api/front-door") =>
     get(port, path, { headers: { host } });
   const first = JSON.parse((await ask("work.example.com")).body);

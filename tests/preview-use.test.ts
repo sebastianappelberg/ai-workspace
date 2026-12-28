@@ -1,7 +1,7 @@
 // Who may start a stopped preview, and how long one counts as used.
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { createServer, request, type Server } from "node:http";
+import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import {
@@ -15,14 +15,8 @@ import { previewGrant, previewHost } from "../server/preview-grants.ts";
 import { createPreviews } from "../server/preview-use.ts";
 import { entity } from "../server/store.ts";
 import { setup } from "./api-fixture.ts";
-import { config } from "./fixtures.ts";
+import { config, listen } from "./fixtures.ts";
 
-const listen = (server: Server) =>
-  new Promise<number>((done) =>
-    server.listen(0, "127.0.0.1", () =>
-      done((server.address() as AddressInfo).port),
-    ),
-  );
 const page = { "sec-fetch-mode": "navigate", accept: "text/html" };
 
 /** A session whose preview the gateway and its own door serve. */

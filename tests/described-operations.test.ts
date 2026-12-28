@@ -25,6 +25,7 @@ import {
 import type { Job, JobOf } from "../contract/runner-protocol.ts";
 import type { HostOrigin } from "../contract/records.ts";
 import { catalogueStamp, destinationOf } from "../contract/operations.ts";
+import { laterDays } from "./fixtures.ts";
 
 const assertion = {
   credentialId: "cred",
@@ -33,8 +34,6 @@ const assertion = {
   signature: "sig",
 };
 const soon = () => new Date(Date.now() + 5 * 60_000).toISOString();
-const later = (days: number) =>
-  new Date(Date.now() + days * 24 * 3600_000).toISOString();
 const proposer: HostOrigin = { kind: "automation", automationId: "nightly" };
 
 function world(t: test.TestContext) {
@@ -121,7 +120,7 @@ function world(t: test.TestContext) {
         to: { projects: ["garden"], automations: [] },
         ...s,
       },
-      expiresAt: later(90),
+      expiresAt: laterDays(90),
       assertion,
     });
     const job = take(`access:${g.id}`)!;

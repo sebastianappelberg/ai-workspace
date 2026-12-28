@@ -23,6 +23,7 @@ import {
 } from "../server/child-process.ts";
 import { Runtime } from "../server/runtime.ts";
 import { writeFakeDocker } from "./fake-docker.ts";
+import { until as poll } from "./fixtures.ts";
 import { freeLauncherPort } from "./launcher-fixture.ts";
 import { defaultDefinition } from "../shared/types.ts";
 
@@ -42,14 +43,9 @@ async function within<T>(promise: Promise<T>, ms = 5000): Promise<T> {
     clearTimeout(timer!);
   }
 }
-async function until(check: () => boolean, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() >= deadline)
-      throw new Error("Shutdown test deadline exceeded");
-    await delay(20);
-  }
-}
+/** Stopping is quick, so these waits are short and check often. */
+const until = (check: () => boolean, ms = 5000) =>
+  poll("a shutdown step", check, ms, 20);
 /**
  * Waits for what a new worker does first. Several start side by side, which
  * takes a slow CI machine many seconds and says nothing about how they stop.

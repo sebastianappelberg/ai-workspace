@@ -10,6 +10,7 @@ import { putResource } from "./resource-fixture.ts";
 import type { AccessScope } from "../contract/access.ts";
 import type { Job, JobOf } from "../contract/runner-protocol.ts";
 import type { OperationSpec } from "../contract/operations.ts";
+import { laterDays } from "./fixtures.ts";
 
 const assertion = {
   credentialId: "cred",
@@ -17,8 +18,6 @@ const assertion = {
   authenticatorData: "auth",
   signature: "sig",
 };
-const later = (days: number) =>
-  new Date(Date.now() + days * 24 * 3600_000).toISOString();
 const write = (id: string, more: Partial<OperationSpec> = {}): OperationSpec =>
   ({
     id,
@@ -78,7 +77,7 @@ function world() {
     access.grant(owner, app.connectionId, {
       id: crypto.randomUUID(),
       scope: s,
-      expiresAt: later(90),
+      expiresAt: laterDays(90),
       assertion,
       ...extra,
     });
@@ -196,7 +195,7 @@ test("access names only what exists, and is active only once the runner verified
       w.access.grant(owner, w.app.connectionId, {
         id: crypto.randomUUID(),
         scope: w.scope(),
-        expiresAt: later(400),
+        expiresAt: laterDays(400),
         assertion,
       }),
     /a year at most/,

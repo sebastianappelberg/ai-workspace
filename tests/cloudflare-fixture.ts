@@ -408,12 +408,7 @@ export function cloudflareApi(state: CloudflareState) {
   });
   return server;
 }
-export const listen = (server: Server) =>
-  new Promise<number>((done) =>
-    server.listen(0, "127.0.0.1", () =>
-      done((server.address() as { port: number }).port),
-    ),
-  );
+export { listen } from "./fixtures.ts";
 export const close = (server: Server) =>
   new Promise((done) => {
     server.closeAllConnections();
