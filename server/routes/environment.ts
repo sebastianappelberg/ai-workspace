@@ -97,8 +97,15 @@ export function registerEnvironmentRoutes(app: App, deps: AppDeps) {
     const action = z
       .enum(["prepare", "sleep", "reset-data"])
       .parse(c.req.param("action"));
+    // The panel names its wake, to recognise it when the answer is lost.
+    const operationId = z.uuid().optional().parse(c.req.query("operation"));
     return c.json(
-      await actions.environmentAction(owner(c), c.req.param("id"), action),
+      await actions.environmentAction(
+        owner(c),
+        c.req.param("id"),
+        action,
+        operationId,
+      ),
       action === "sleep" ? 200 : 202,
     );
   });

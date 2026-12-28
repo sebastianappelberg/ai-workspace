@@ -227,7 +227,7 @@ test("a failed preview shows its error to the owner alone and never starts by re
     assert.doesNotMatch(visitor.body, /SECRET/);
   }
   assert.deepEqual(f.starts, []);
-  // The panel in view asks too, but only Start again asks for a retry.
+  // Start preview asks too, but only Start again asks for a retry.
   await f.previews.start(f.session.id);
   assert.deepEqual(f.starts, []);
   await f.previews.start(f.session.id, true);
@@ -334,9 +334,18 @@ test("the application records a stop only for the current, unused preview of an 
   assert.deepEqual(after.preview, { status: "stopped", attempt: "a" });
   assert.equal(after.status, "ready");
   assert.equal(after.services.length, 1);
-  // The owner's panel starts it again; the owner alone may ask.
+  // A panel merely showing it starts nothing and is no use of it.
   f.calls.length = 0;
-  await use();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(await (await use()).json(), { waiting: false });
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(f.store.require("environments", f.session.id), after);
+  // Start preview starts it and is use; the owner alone may ask.
+  assert.equal((await use({ start: true })).status, 200);
+  assert.equal(
+    previewInUse(f.store.require("environments", f.session.id)),
+    true,
+  );
   assert.deepEqual(
     f.calls.map((c) => c.op),
     ["start-preview"],
@@ -346,7 +355,7 @@ test("the application records a stop only for the current, unused preview of an 
       await f.request(
         `/api/sessions/${f.session.id}/preview/use`,
         "POST",
-        {},
+        { start: true },
         { cookie: "" },
       )
     ).status,

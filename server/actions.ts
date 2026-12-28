@@ -580,6 +580,7 @@ export function createActions(
     owner: string,
     id: string,
     action: "prepare" | "sleep" | "reset-data",
+    operationId?: string,
   ): Promise<Environment> {
     const s = domain.session(id, owner);
     domain.ensureNotProving(s);
@@ -589,7 +590,7 @@ export function createActions(
         "Orchestration sessions have no runtime or data; use a sub-session",
         409,
       );
-      domain.operations.request(s, action);
+      domain.operations.request(s, action, {}, operationId);
       return Promise.resolve(env(s));
     }
     ensure(

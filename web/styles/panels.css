@@ -75,6 +75,10 @@
   color: var(--muted);
   flex-shrink: 0;
 }
+/* A stopped preview adds its start button, which a phone has no room for. */
+.panel-toolbar.wraps {
+  flex-wrap: wrap;
+}
 .panel-toolbar > span:first-child {
   flex: 1;
   display: flex;

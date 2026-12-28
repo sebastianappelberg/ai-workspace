@@ -7,7 +7,7 @@ import { now, type Store } from "./store.ts";
 
 export function createPreviews(store: Store, gateway?: Gateway) {
   const starts = new Map<string, Promise<{ waiting: boolean }>>();
-  /** A request with access, or the owner looking at the panel. */
+  /** A request with access, or the owner looking at or starting the preview. */
   function use(id: string) {
     if (store.get("sessions", id)?.orchestrate) return;
     const environment = store.get("environments", id);

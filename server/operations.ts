@@ -140,8 +140,15 @@ export function createOperations(store: Store, domain: OperationsHost) {
     s: Session,
     kind: Operation["kind"],
     input: Record<string, unknown> = {},
+    /** Chosen by a caller that must recognise it even if the answer is lost. */
+    id?: string,
   ) {
     return store.transaction(() => {
+      ensure(
+        !id || !store.get("operations", id),
+        "This operation was already requested",
+        409,
+      );
       const current = store.require("sessions", s.id);
       ensure(
         kind === "repository-read" || !current.orchestrate,
@@ -159,7 +166,7 @@ export function createOperations(store: Store, domain: OperationsHost) {
         409,
       );
       const op = store.put("operations", {
-        ...entity(),
+        ...entity(id),
         projectId: s.projectId,
         sessionId: s.id,
         kind,

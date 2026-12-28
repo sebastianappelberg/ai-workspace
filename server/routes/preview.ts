@@ -20,16 +20,20 @@ export function registerPreviewRoutes(app: App, deps: AppDeps) {
       409,
     );
 
-  // The owner has the preview in view: that counts as use, and starts it if it
-  // stopped. One that failed starts again only when they ask with `retry`.
+  // The owner has the preview in view: that counts as use, unless it is
+  // stopped, and never starts it. Only an explicit `start` does, or `retry`
+  // for one that failed.
   app.post("/api/sessions/:id/preview/use", async (c) => {
     const s = session(deps, c);
     ensurePreviewSession(s);
-    const { retry } = z
-      .object({ retry: z.boolean().optional() })
+    const { start, retry } = z
+      .object({ start: z.boolean().optional(), retry: z.boolean().optional() })
       .parse(await c.req.json());
-    previews.use(s.id);
-    return c.json(await previews.start(s.id, retry));
+    const asked = start || retry;
+    if (asked || env(s).preview?.status !== "stopped") previews.use(s.id);
+    return c.json(
+      asked ? await previews.start(s.id, retry) : { waiting: false },
+    );
   });
   app.post("/api/sessions/:id/preview", async (c) => {
     const s = session(deps, c);

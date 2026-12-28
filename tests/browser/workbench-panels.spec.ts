@@ -1,7 +1,6 @@
 import { test, expect } from "./fixtures.ts";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { quiet } from "./workbench-helpers.ts";
-import { answered } from "./workbench-live-sync-helpers.ts";
 
 test("terminal keeps the bottom prompt visible and accepts pasted input after resizing", async ({
   page,
@@ -1683,7 +1682,20 @@ async function stoppedPreview(
   return { session, stop, starts };
 }
 
-test("opening the panel starts a stopped preview and shows it once it answers", async ({
+/** The panel's own texts and button for a preview that is stopped. */
+async function showsStopped(page: Page) {
+  await expect(
+    page.getByRole("button", { name: "Start preview", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Preview stopped", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Your preview is stopped.", { exact: true }),
+  ).toBeVisible();
+}
+
+test("viewing a stopped preview starts nothing; Start preview does and shows it once it answers", async ({
   page,
   request,
   baseURL,
@@ -1699,35 +1711,104 @@ test("opening the panel starts a stopped preview and shows it once it answers", 
   );
   await page.goto("/");
   const frame = page.frameLocator('iframe[title="Live application preview"]');
-  await expect(
-    frame.getByRole("heading", { name: "Interactive preview" }),
-  ).toBeVisible();
+  const start = page.getByRole("button", {
+    name: "Start preview",
+    exact: true,
+  });
+  await showsStopped(page);
   await page.getByRole("tab", { name: "Context", exact: true }).click();
-  // Another panel needs no preview.
-  const stopped = answered(page, `/api/sessions/${session.id}`);
-  await stop();
-  await stopped;
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  await showsStopped(page);
   await quiet(page);
   expect(await starts()).toBe(0);
-  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  // The first answers say that tests run: it asks again without a click,
+  // also while another panel is open.
+  let waits = 0;
+  await page.route(`**/api/sessions/${session.id}/preview/use`, (route) =>
+    route.request().postDataJSON().start && waits++ < 2
+      ? route.fulfill({ json: { waiting: true } })
+      : route.continue(),
+  );
+  await start.click();
   await expect(
-    page.getByText("Your preview is starting.", { exact: true }),
+    page.getByText(
+      "It starts once the tests or other work running in this session finish.",
+      { exact: true },
+    ),
   ).toBeVisible();
   await expect(
     page.getByText("Preview starting", { exact: true }),
   ).toBeVisible();
+  await expect(start).toHaveCount(0);
+  await page.getByRole("tab", { name: "Context", exact: true }).click();
+  await expect.poll(starts, { timeout: 15_000 }).toBe(1);
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
   await expect(
     frame.getByRole("heading", { name: "Interactive preview" }),
   ).toBeVisible();
   expect(await starts()).toBe(1);
-  // One that stops under the open panel starts again by itself.
+  // One that stops under the open panel stays stopped.
   await stop();
+  await showsStopped(page);
+  await page.waitForTimeout(3500);
+  expect(await starts()).toBe(0);
+});
+
+test("waking the environment from the panel starts its preview, waking it otherwise does not", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const { session, starts } = await stoppedPreview(
+    request,
+    baseURL!,
+    "preview-wakes",
+  );
+  const environment = (action: string) =>
+    request.post(`/api/sessions/${session.id}/environment/${action}`, {
+      headers: { origin: baseURL! },
+    });
+  await page.addInitScript(
+    (id) => localStorage.setItem("selected-session", id),
+    session.id,
+  );
+  await environment("sleep");
+  await page.goto("/");
+  const wake = page.getByRole("button", {
+    name: "Start environment",
+    exact: true,
+  });
+  await expect(wake).toBeVisible();
+  await environment("prepare");
+  await showsStopped(page);
+  await quiet(page);
+  expect(await starts()).toBe(0);
+  // A wake that never reached the server doesn't make a later one start it.
+  await environment("sleep");
+  await expect(wake).toBeVisible();
+  const prepare = `**/api/sessions/${session.id}/environment/prepare*`;
+  await page.route(prepare, (route) => route.abort());
+  await wake.click();
+  await expect(page.getByRole("alert").first()).toBeVisible();
+  await environment("prepare");
+  await showsStopped(page);
+  await quiet(page);
+  expect(await starts()).toBe(0);
+  // One whose answer is lost still leads to the preview.
+  await environment("sleep");
+  await expect(wake).toBeVisible();
+  await page.unroute(prepare);
+  await page.route(prepare, async (route) => {
+    await route.fetch();
+    await route.abort();
+  });
+  await wake.click();
   await expect(
-    page.getByText("Your preview is starting.", { exact: true }),
+    page
+      .frameLocator('iframe[title="Live application preview"]')
+      .getByRole("heading", { name: "Interactive preview" }),
   ).toBeVisible();
-  await expect(
-    frame.getByRole("heading", { name: "Interactive preview" }),
-  ).toBeVisible();
+  expect(await starts()).toBe(1);
 });
 
 test("a preview that fails to start says why and starts again only when asked", async ({
@@ -1747,6 +1828,9 @@ test("a preview that fails to start says why and starts again only when asked", 
     session.id,
   );
   await page.goto("/");
+  await page
+    .getByRole("button", { name: "Start preview", exact: true })
+    .click();
   await expect(page.getByText(error, { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByText(error, { exact: true })).toBeVisible();

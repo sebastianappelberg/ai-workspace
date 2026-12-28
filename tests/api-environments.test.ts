@@ -174,6 +174,29 @@ test("prepare waits for agent and delivery writers but stays available under man
   assert.equal(store.require("environments", session.id).status, "preparing");
 });
 
+test("a caller names its prepare operation once, so a lost answer leaves it recognisable", async (t) => {
+  const { request, store, session, runOperations } = setup(t);
+  store.put("sessions", {
+    ...store.require("sessions", session.id),
+    writer: null,
+    activeExecutionId: undefined,
+  });
+  const id = "3f0c2c1e-6a53-4c0f-9a70-0d8d2f6b7a11";
+  const prepare = (operation: string) =>
+    request(
+      `/api/sessions/${session.id}/environment/prepare?operation=${operation}`,
+      "POST",
+    );
+  assert.equal((await prepare("not-an-id")).status, 400);
+  assert.equal((await prepare(id)).status, 202);
+  await runOperations();
+  const { operation } = store.require("environments", session.id);
+  assert.deepEqual(operation, { id, kind: "prepare", status: "succeeded" });
+  // Reusing the name never replaces the recorded operation.
+  assert.equal((await prepare(id)).status, 409);
+  assert.equal(store.require("operations", id).status, "succeeded");
+});
+
 test("project data and the container engine are owner settings agents cannot change", async (t) => {
   const { request, domain, session, project, store, calls, runOperations } =
     setup(t);

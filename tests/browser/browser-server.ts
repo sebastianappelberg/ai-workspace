@@ -211,6 +211,7 @@ const gateway: Gateway = {
         ],
         definition: e.definition,
       };
+    if (op === "sleep") return { status: "sleeping" };
     // Like the worker, it reports the start and later how it went.
     if (op === "start-preview") {
       const start = previewStarts.get(session.id) ?? { asked: 0 };

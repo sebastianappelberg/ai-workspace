@@ -130,7 +130,8 @@ function EnvironmentForm({
         that it starts. Failures go back to the agent. Watching development
         servers can set <code>refreshOnPrepare: false</code>
         to skip the initial build while retaining explicit rebuilds. The preview
-        starts when someone opens it and stops after <code>idleMinutes</code>
+        starts with <b>Start preview</b> or a visit to its address and stops
+        after <code>idleMinutes</code>
         without use; set <code>previewAlwaysOn: true</code> to keep it running
         with the environment, for an application that is slow to start. To reuse
         installed dependencies across sessions, set <code>setupCache</code> with

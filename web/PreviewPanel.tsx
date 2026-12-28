@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Monitor, MoreHorizontal, RotateCw } from "lucide-react";
 import {
   previewOpen,
+  type Environment,
   type Session,
   type SessionView,
 } from "../shared/types.ts";
 import { PopoverMenu, closeMenu } from "./Primitives.tsx";
 import { operationLine, operationOpen } from "./Status.tsx";
-import type { ActionRunner, Panel } from "./app-types.ts";
+import { uuid, type ActionRunner, type Panel } from "./app-types.ts";
 import { Icon, Select, api } from "./ui.tsx";
 
 /** Whether this browser tab is the one shown, not one in the background. */
@@ -21,6 +22,62 @@ function usePageVisible() {
   return visible;
 }
 
+/**
+ * The owner's request to start this session's preview, by Start preview or by
+ * waking the environment from the panel. It lives beside the panels, so it
+ * outlasts looking at another one, and ends once the start begins.
+ */
+export function usePreviewStart(path: string, e: Environment) {
+  // `wakes` are the wakes to await: waking by anything else starts nothing.
+  const [request, setRequest] = useState<{ wakes?: string[] }>();
+  const [answer, setAnswer] = useState<{ waiting?: boolean; error?: string }>(
+    {},
+  );
+  const awake =
+    !!request &&
+    (!request.wakes ||
+      (!!e.operation &&
+        request.wakes.includes(e.operation.id) &&
+        !operationOpen(e)));
+  const asking =
+    awake && e.status === "ready" && e.preview?.status === "stopped";
+  useEffect(() => {
+    if (awake) setRequest(asking ? {} : undefined);
+  }, [awake, asking]);
+  useEffect(() => {
+    if (!asking) return;
+    let current = true;
+    setAnswer({});
+    const ask = () =>
+      api<{ waiting: boolean }>(`${path}/preview/use`, "POST", {
+        start: true,
+      }).then(
+        (v) => current && setAnswer(v),
+        (error) => current && setAnswer({ error: (error as Error).message }),
+      );
+    void ask();
+    // A start waiting for tests is asked for again until it begins.
+    const timer = setInterval(ask, 3000);
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [path, asking]);
+  return {
+    ...answer,
+    asking,
+    start: () => setRequest({}),
+    /** Prepares the environment, then starts its preview. */
+    wake: () => {
+      // Remembered before asking, because the answer may be lost. A refused
+      // wake never runs, so its id matches nothing; an earlier one still may.
+      const id = uuid();
+      setRequest((r) => ({ wakes: [...(r?.wakes ?? []), id] }));
+      return api(`${path}/environment/prepare?operation=${id}`, "POST");
+    },
+  };
+}
+
 export function PreviewPanel({
   path,
   session: s,
@@ -28,6 +85,7 @@ export function PreviewPanel({
   port,
   onPortChange,
   shown,
+  start,
   noPreview,
   select,
   setup,
@@ -39,6 +97,7 @@ export function PreviewPanel({
   port?: number;
   onPortChange: (port: number) => void;
   shown: boolean;
+  start: ReturnType<typeof usePreviewStart>;
   noPreview: boolean;
   select: (panel: Panel) => void;
   setup: () => void;
@@ -52,25 +111,20 @@ export function PreviewPanel({
   // Why Reload last failed; the page it meant to replace stays meanwhile.
   const [previewError, setPreviewError] = useState("");
   const status = e.preview?.status;
-  // In view, the preview starts if it stopped, and is kept from stopping.
+  // In view, a preview is kept from stopping; one that stopped stays so.
   const watched =
-    usePageVisible() && shown && e.status === "ready" && status !== "none";
-  const [start, setStart] = useState<{ waiting?: boolean; error?: string }>({});
+    usePageVisible() &&
+    shown &&
+    e.status === "ready" &&
+    status !== "none" &&
+    status !== "stopped";
   useEffect(() => {
     if (!watched) return;
-    let current = true;
     const use = () =>
-      api<{ waiting: boolean }>(`${path}/preview/use`, "POST", {}).then(
-        (v) => current && setStart(v),
-        (error) => current && setStart({ error: (error as Error).message }),
-      );
-    void use();
-    // A start waiting for tests is asked for again until it begins.
-    const timer = setInterval(use, status === "stopped" ? 3000 : 30_000);
-    return () => {
-      current = false;
-      clearInterval(timer);
-    };
+      void api(`${path}/preview/use`, "POST", {}).catch(() => undefined);
+    use();
+    const timer = setInterval(use, 30_000);
+    return () => clearInterval(timer);
   }, [path, watched, status]);
   /**
    * Asks for a preview address. Reloading keeps the page already shown,
@@ -119,10 +173,11 @@ export function PreviewPanel({
     e.previewRevision,
     port,
   ]);
-  const opening = status === "starting" || status === "stopped";
+  const opening = status === "starting" || start.asking;
+  const stopped = e.status === "ready" && status === "stopped" && !opening;
   return (
     <div className="preview-panel">
-      <div className="panel-toolbar">
+      <div className={`panel-toolbar ${stopped ? "wraps" : ""}`}>
         <span>
           <span
             className={`status-dot ${e.status === "ready" ? "idle" : "paused"}`}
@@ -130,32 +185,39 @@ export function PreviewPanel({
           {e.status === "ready"
             ? opening
               ? "Preview starting"
-              : status === "failed"
-                ? "Preview unavailable"
-                : "Environment running"
+              : stopped
+                ? "Preview stopped"
+                : status === "failed"
+                  ? "Preview unavailable"
+                  : "Environment running"
             : e.status}
         </span>
         {e.status === "ready" ? (
           <>
-            <Select
-              aria-label="Preview port"
-              value={port}
-              onChange={(ev) => onPortChange(Number(ev.target.value))}
-            >
-              {e.definition.ports.map((p) => (
-                <option key={p} value={p}>
-                  Port {p}
-                </option>
-              ))}
-            </Select>
-            <button
-              aria-label="Reload preview"
-              disabled={!previewOpen(e)}
-              title="Reload preview page"
-              onClick={() => void askPreview({ reload: true })}
-            >
-              <Icon icon={RotateCw} />
-            </button>
+            {stopped && <button onClick={start.start}>Start preview</button>}
+            {(!stopped || e.definition.ports.length > 1) && (
+              <Select
+                aria-label="Preview port"
+                value={port}
+                onChange={(ev) => onPortChange(Number(ev.target.value))}
+              >
+                {e.definition.ports.map((p) => (
+                  <option key={p} value={p}>
+                    Port {p}
+                  </option>
+                ))}
+              </Select>
+            )}
+            {!stopped && (
+              <button
+                aria-label="Reload preview"
+                disabled={!previewOpen(e)}
+                title="Reload preview page"
+                onClick={() => void askPreview({ reload: true })}
+              >
+                <Icon icon={RotateCw} />
+              </button>
+            )}
             {status !== "failed" &&
               (e.services.find((x) => x.port === port)?.url || preview) && (
                 <a
@@ -232,11 +294,7 @@ export function PreviewPanel({
             </PopoverMenu>
           </>
         ) : (
-          <button
-            onClick={() =>
-              void action(() => api(path + "/environment/prepare", "POST"))
-            }
-          >
+          <button onClick={() => void action(start.wake)}>
             {e.status === "sleeping" && e.startup
               ? "Wake environment"
               : "Start environment"}
@@ -277,7 +335,9 @@ export function PreviewPanel({
           <h3>
             {opening
               ? "Your preview is starting."
-              : "Your application, right here."}
+              : stopped
+                ? "Your preview is stopped."
+                : "Your application, right here."}
           </h3>
           <p>
             {e.preview?.error ||
@@ -287,7 +347,9 @@ export function PreviewPanel({
                   (start.waiting
                     ? "It starts once the tests or other work running in this session finish."
                     : "You can keep working while the application starts.")
-                : "") ||
+                : stopped
+                  ? "Start it when you want to see the application."
+                  : "") ||
               "Keep a preview open while you discuss, experiment, and make changes."}
           </p>
           {e.status === "ready" && status === "failed" && (

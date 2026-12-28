@@ -47,7 +47,7 @@ import {
   mainUpdates,
 } from "./Delivery.tsx";
 import { ModelFields } from "./Models.tsx";
-import { PreviewPanel } from "./PreviewPanel.tsx";
+import { PreviewPanel, usePreviewStart } from "./PreviewPanel.tsx";
 import { Markdown, PopoverMenu, Review, closeMenu } from "./Primitives.tsx";
 import {
   StatusDot,
@@ -351,6 +351,7 @@ export function Workbench({
   // would keep loading and running, spending the phone's data.
   const previewShown =
     panel === "preview" && (!tabbed || memory.mobile === "panel");
+  const previewStart = usePreviewStart(path, e);
   // Actions the workspace agent took, shown with the reply of their turn.
   const actions = view.actions || [];
   const replied = new Set(messages.map((m) => m.executionId));
@@ -1004,6 +1005,7 @@ export function Workbench({
                   port={port}
                   onPortChange={setPort}
                   shown={previewShown}
+                  start={previewStart}
                   noPreview={noPreview}
                   select={select}
                   setup={setup}
