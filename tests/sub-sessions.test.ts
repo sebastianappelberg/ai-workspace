@@ -1744,3 +1744,642 @@ test("pausing a held continuation on an idle or review nested orchestrator emits
     f.finish(f.claim(f.parent.id));
   }
 });
+
+test("archive_self archives cleanly after turn.finished and wakes an awaiting parent with its reply", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+  const heard = told(f);
+
+  // Top-level orchestrator archives itself after finishing cleanly.
+  const orch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Orchestrate and wrap up",
+    requestId: "orch-self-archive",
+    mode: "orchestrate",
+    typed: true,
+  });
+  const turn = f.claim(orch.id);
+  const scheduled = f.call(turn, "archive_self", {});
+  assert.equal(scheduled.result.sessionId, orch.id);
+  assert.equal(scheduled.result.archivedWhenDone, true);
+  assert.match(scheduled.title!, /Scheduled this session to archive/);
+  // Not archived yet while running.
+  assert.equal(f.store.require("sessions", orch.id).archivedAt, undefined);
+  assert.equal(
+    f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+    true,
+  );
+  // Survives saveTurn patches for other fields and clears on false.
+  f.domain.saveTurn(turn.execution.id, turn.execution.leaseToken!, {
+    needsOwner: { needed: false },
+  });
+  assert.equal(
+    f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+    true,
+  );
+  f.domain.saveTurn(turn.execution.id, turn.execution.leaseToken!, {
+    provider: {
+      harness: turn.execution.harness,
+      revision: "a".repeat(40),
+      output: "All wrapped up",
+    },
+  });
+  assert.equal(
+    f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+    true,
+  );
+  f.domain.saveTurn(turn.execution.id, turn.execution.leaseToken!, {
+    archiveSelf: false,
+  });
+  assert.equal(
+    f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+    undefined,
+  );
+  // Re-schedule and finish cleanly.
+  f.call(turn, "archive_self", {});
+  f.finish(turn, "All wrapped up");
+  assert.ok(f.store.require("sessions", orch.id).archivedAt);
+  assert.deepEqual(heard(orch.id), [["turn.finished", "Turn finished"]]);
+
+  // Nested orchestrator awaited by a parent orchestrator wakes the parent with outcome "finished" and reply intact.
+  const top = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Top orchestrator",
+    requestId: "top-orch-await-self",
+    mode: "orchestrate",
+    typed: true,
+  });
+  const topTurn = f.claim(top.id);
+  const nestedId = String(
+    f.call(topTurn, "start", {
+      prompt: "Nested orchestrator",
+      mode: "orchestrate",
+    }).result.sessionId,
+  );
+  f.call(topTurn, "await", { sessionIds: [nestedId] });
+  f.finish(topTurn, "Waiting on nested");
+  const nestedTurn = f.claim(nestedId);
+  f.call(nestedTurn, "archive_self", {});
+  f.finish(nestedTurn, "Nested work finished cleanly");
+  assert.ok(f.store.require("sessions", nestedId).archivedAt);
+  const [wake] = f.queued(top.id);
+  assert.equal(wake.m.reports?.[0].sessionId, nestedId);
+  assert.equal(wake.m.reports?.[0].outcome, "finished");
+  assert.match(wake.m.content, /Nested work finished cleanly/);
+  f.finish(f.claim(top.id));
+});
+
+test("archive_self refuses ineligible turns, authorities, and unfinished trees, and allows settled sub-sessions", (t) => {
+  const f = setup(t);
+  // Non-orchestrate Build turn refused.
+  const buildTurn = f.claim(f.parent.id);
+  assert.throws(
+    () => f.call(buildTurn, "archive_self", {}),
+    /Only an active Orchestrate turn/,
+  );
+  f.finish(buildTurn);
+
+  // Plan turn in an orchestration session refused.
+  const orch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Initial orchestrate",
+    requestId: "orch-guards",
+    mode: "orchestrate",
+    typed: true,
+  });
+  f.finish(f.claim(orch.id));
+  f.domain.message(orch.id, "owner", {
+    content: "Just plan",
+    attachments: [],
+    requestId: "orch-plan-turn",
+    mode: "plan",
+    typed: true,
+  });
+  const planTurn = f.claim(orch.id);
+  assert.throws(
+    () => f.call(planTurn, "archive_self", {}),
+    /without the read-only lock|Only an active Orchestrate turn/,
+  );
+  f.finish(planTurn);
+
+  // Active orchestrate turn: read-only lock refuses.
+  f.domain.message(orch.id, "owner", {
+    content: "Orchestrate checks",
+    attachments: [],
+    requestId: "orch-active-checks",
+    mode: "orchestrate",
+    typed: true,
+  });
+  const turn = f.claim(orch.id);
+  f.store.put("sessions", {
+    ...f.store.require("sessions", orch.id),
+    readOnly: true,
+  });
+  assert.throws(
+    () => f.call(turn, "archive_self", {}),
+    /without the read-only lock/,
+  );
+  f.store.put("sessions", {
+    ...f.store.require("sessions", orch.id),
+    readOnly: false,
+  });
+
+  // Disallowed automation grant (read) and disabled automation refuse.
+  f.store.put("automations", {
+    id: "auto-read",
+    ownerId: "owner",
+    projectId: f.project.id,
+    name: "Read only",
+    enabled: true,
+    trigger: { kind: "manual.run" },
+    action: { prompt: "Read", mode: "orchestrate" },
+    grant: "read",
+    limits: { concurrent: 1, perDay: 5, maxDepth: 1 },
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  f.store.put("executions", {
+    ...turn.execution,
+    origin: {
+      kind: "automation",
+      automationId: "auto-read",
+      runId: "r1",
+      grant: "read",
+      depth: 1,
+    },
+  });
+  assert.throws(() => f.call(turn, "archive_self", {}), /may only read/);
+  f.store.put("automations", {
+    ...f.store.require("automations", "auto-read"),
+    grant: "build",
+    enabled: false,
+  });
+  f.store.put("executions", {
+    ...turn.execution,
+    origin: {
+      kind: "automation",
+      automationId: "auto-read",
+      runId: "r2",
+      grant: "build",
+      depth: 1,
+    },
+  });
+  assert.throws(() => f.call(turn, "archive_self", {}), /may only read/);
+  f.store.put("executions", { ...turn.execution, origin: undefined });
+
+  // Blocker: queued follow-up turn on the orchestrator.
+  f.domain.message(orch.id, "owner", {
+    content: "Follow up",
+    attachments: [],
+    requestId: "orch-follow-up",
+    mode: "orchestrate",
+    typed: true,
+  });
+  assert.throws(
+    () => f.call(turn, "archive_self", {}),
+    /follow-up work is queued/,
+  );
+  for (const { e } of f.queued(orch.id))
+    f.store.put("executions", { ...e, status: "failed" });
+
+  // Blocker: open sub-session with queued work.
+  const subId = String(
+    f.call(turn, "start", { prompt: "Plan sub", mode: "plan" }).result
+      .sessionId,
+  );
+  assert.throws(() => f.call(turn, "archive_self", {}), /has queued work/);
+
+  // Blocker: orchestrator awaiting its sub-session.
+  f.call(turn, "await", { sessionIds: [subId] });
+  assert.throws(
+    () => f.call(turn, "archive_self", {}),
+    /while awaiting sub-sessions/,
+  );
+  f.store.put("sessions", {
+    ...f.store.require("sessions", orch.id),
+    awaiting: undefined,
+  });
+
+  // Blocker: sub-session actively running.
+  const subTurn = f.claim(subId);
+  assert.throws(() => f.call(turn, "archive_self", {}), /is still active/);
+  f.finish(subTurn);
+
+  // Blocker: sub-session holds a writer.
+  f.store.put("sessions", {
+    ...f.store.require("sessions", subId),
+    writer: "owner",
+  });
+  assert.throws(() => f.call(turn, "archive_self", {}), /is still active/);
+  f.store.put("sessions", {
+    ...f.store.require("sessions", subId),
+    writer: null,
+  });
+
+  // Blocker: sub-session awaiting its own sub-session.
+  f.store.put("sessions", {
+    ...f.store.require("sessions", subId),
+    awaiting: {
+      sessionIds: ["missing"],
+      requestedAt: new Date().toISOString(),
+      executionId: "e",
+      mode: "plan",
+    },
+  });
+  assert.throws(
+    () => f.call(turn, "archive_self", {}),
+    /awaiting its own sub-sessions/,
+  );
+  f.store.put("sessions", {
+    ...f.store.require("sessions", subId),
+    awaiting: undefined,
+  });
+
+  // Blocker: sub-session has an open environment operation.
+  const op = f.domain.operations.request(
+    f.store.require("sessions", subId),
+    "prepare",
+  );
+  assert.throws(
+    () => f.call(turn, "archive_self", {}),
+    /environment operation in progress/,
+  );
+  f.store.put("operations", { ...op, status: "failed" });
+
+  // Blocker: sub-session has a delivery in openDeliveryStatuses.
+  const d = f.domain.requestDelivery(subId, "owner", undefined, "draft_pr");
+  for (const { e } of f.queued(subId))
+    f.store.put("executions", { ...e, status: "failed" });
+  f.store.put("deliveries", { ...d, status: "reviewing" });
+  assert.throws(() => f.call(turn, "archive_self", {}), /delivery in progress/);
+
+  // Settled open sub-sessions (published draft PR, idle merged with archiveOnMerge: false, finished plan) are allowed and cascade.
+  f.store.put("deliveries", { ...d, status: "draft" });
+  f.store.put("projects", {
+    ...f.store.require("projects", f.project.id),
+    archiveOnMerge: false,
+  });
+  const mergedSubId = String(
+    f.call(turn, "start", { prompt: "Merged sub", mode: "build" }).result
+      .sessionId,
+  );
+  f.finish(f.claim(mergedSubId));
+  const mergedDelivery = f.domain.requestDelivery(
+    mergedSubId,
+    "owner",
+    undefined,
+    "merge_main",
+  );
+  for (const { e } of f.queued(mergedSubId))
+    f.store.put("executions", { ...e, status: "failed" });
+  f.store.put("deliveries", { ...mergedDelivery, status: "merged" });
+  f.store.put("sessions", {
+    ...f.store.require("sessions", mergedSubId),
+    status: "idle",
+  });
+  const planSubId = String(
+    f.call(turn, "start", { prompt: "Finished plan", mode: "plan" }).result
+      .sessionId,
+  );
+  f.finish(f.claim(planSubId));
+
+  // Calling await when all target sub-sessions already stopped does NOT cancel archive_self.
+  assert.equal(f.call(turn, "archive_self", {}).result.archivedWhenDone, true);
+  assert.deepEqual(
+    f.call(turn, "await", { sessionIds: [planSubId] }).result.awaiting,
+    [],
+  );
+  assert.equal(
+    f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+    true,
+  );
+  f.finish(turn, "Everything settled");
+  assert.ok(f.store.require("sessions", orch.id).archivedAt);
+  assert.ok(f.store.require("sessions", subId).archivedAt);
+  assert.ok(f.store.require("sessions", mergedSubId).archivedAt);
+  assert.ok(f.store.require("sessions", planSubId).archivedAt);
+});
+
+test("archive_self does not archive on incomplete completion, state drift, or subsequent sub-session work", (t) => {
+  const newOrch = (f: ReturnType<typeof setup>, tag: string) => {
+    const s = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      prompt: `Orch ${tag}`,
+      requestId: `orch-${tag}`,
+      mode: "orchestrate",
+      typed: true,
+    });
+    const turn = f.claim(s.id);
+    f.call(turn, "archive_self", {});
+    return { s, turn };
+  };
+
+  // Completion conditions that prevent archiving.
+  {
+    const f = setup(t);
+    f.finish(f.claim(f.parent.id));
+
+    // Failed turn.
+    const failed = newOrch(f, "failed");
+    f.domain.complete(
+      failed.turn.execution.id,
+      failed.turn.execution.leaseToken!,
+      {
+        status: "failed",
+        output: "Oops",
+        error: "Boom",
+      },
+    );
+    assert.equal(
+      f.store.require("sessions", failed.s.id).archivedAt,
+      undefined,
+    );
+
+    // Paused turn.
+    const paused = newOrch(f, "paused");
+    f.domain.complete(
+      paused.turn.execution.id,
+      paused.turn.execution.leaseToken!,
+      {
+        status: "paused",
+        output: "",
+        error: "Interrupted",
+      },
+    );
+    assert.equal(
+      f.store.require("sessions", paused.s.id).archivedAt,
+      undefined,
+    );
+
+    // Question turn.
+    const question = newOrch(f, "question");
+    f.domain.complete(
+      question.turn.execution.id,
+      question.turn.execution.leaseToken!,
+      {
+        status: "succeeded",
+        output: "Should I proceed?",
+        question: true,
+      },
+    );
+    assert.equal(
+      f.store.require("sessions", question.s.id).archivedAt,
+      undefined,
+    );
+
+    // Owner stops the orchestrator while a successful completion is in flight.
+    const interruptedS = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      prompt: "Orch interrupted",
+      requestId: "orch-interrupted",
+      mode: "orchestrate",
+      typed: true,
+    });
+    const interruptedTurn = f.claim(interruptedS.id);
+    const settledChild = String(
+      f.call(interruptedTurn, "start", {
+        prompt: "Settled child",
+        mode: "plan",
+      }).result.sessionId,
+    );
+    f.finish(f.claim(settledChild));
+    f.call(interruptedTurn, "archive_self", {});
+    assert.equal(
+      f.store.require("executions", interruptedTurn.execution.id).turn
+        ?.archiveSelf,
+      true,
+    );
+    f.domain.interrupt(interruptedS.id, "owner");
+    assert.equal(
+      f.store.require("executions", interruptedTurn.execution.id)
+        .interruptRequested,
+      true,
+    );
+    f.finish(interruptedTurn);
+    assert.equal(
+      f.store.require("sessions", interruptedS.id).archivedAt,
+      undefined,
+    );
+    assert.equal(
+      f.store.require("sessions", settledChild).archivedAt,
+      undefined,
+    );
+
+    // Becomes readOnly before completion.
+    const ro = newOrch(f, "readonly");
+    f.store.put("sessions", {
+      ...f.store.require("sessions", ro.s.id),
+      readOnly: true,
+    });
+    f.finish(ro.turn);
+    assert.equal(f.store.require("sessions", ro.s.id).archivedAt, undefined);
+
+    // Gets writer: "handoff" before completion.
+    const handoff = newOrch(f, "handoff");
+    f.store.put("sessions", {
+      ...f.store.require("sessions", handoff.s.id),
+      writer: "handoff",
+    });
+    f.finish(handoff.turn);
+    assert.equal(
+      f.store.require("sessions", handoff.s.id).archivedAt,
+      undefined,
+    );
+
+    // Gets a queued follow-up turn before completion.
+    const queuedTurn = newOrch(f, "queued");
+    f.domain.message(queuedTurn.s.id, "owner", {
+      content: "Wait one more",
+      attachments: [],
+      requestId: "queued-before-complete",
+      mode: "orchestrate",
+      typed: true,
+    });
+    f.finish(queuedTurn.turn);
+    assert.equal(
+      f.store.require("sessions", queuedTurn.s.id).archivedAt,
+      undefined,
+    );
+    f.finish(f.claim(queuedTurn.s.id));
+
+    // Gets an active sub-session / open delivery before completion.
+    const activeSub = newOrch(f, "active-sub");
+    const child = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      parentId: activeSub.s.id,
+      prompt: "Late child",
+      requestId: "late-child",
+      mode: "plan",
+      intent: "discuss",
+    });
+    f.finish(activeSub.turn);
+    assert.equal(
+      f.store.require("sessions", activeSub.s.id).archivedAt,
+      undefined,
+    );
+    f.finish(f.claim(child.id));
+
+    const deliveringSub = newOrch(f, "delivering-sub");
+    const dChild = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      parentId: deliveringSub.s.id,
+      prompt: "Delivering child",
+      requestId: "delivering-child",
+      mode: "plan",
+      intent: "discuss",
+    });
+    f.finish(f.claim(dChild.id));
+    const d = f.domain.requestDelivery(
+      dChild.id,
+      "owner",
+      undefined,
+      "draft_pr",
+    );
+    for (const { e } of f.queued(dChild.id))
+      f.store.put("executions", { ...e, status: "failed" });
+    f.store.put("deliveries", { ...d, status: "reviewing" });
+    f.finish(deliveringSub.turn);
+    assert.equal(
+      f.store.require("sessions", deliveringSub.s.id).archivedAt,
+      undefined,
+    );
+
+    // Loses automation authority before completion.
+    const autoOrigin = {
+      kind: "automation" as const,
+      automationId: "auto-build",
+      runId: "r-lost",
+      grant: "build" as const,
+      depth: 1,
+    };
+    f.store.put("automations", {
+      id: "auto-build",
+      ownerId: "owner",
+      projectId: f.project.id,
+      name: "Build auto",
+      enabled: true,
+      trigger: { kind: "manual.run" },
+      action: { prompt: "Orch", mode: "orchestrate" },
+      grant: "build",
+      limits: { concurrent: 1, perDay: 5, maxDepth: 1 },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const lostAuth = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      prompt: "Orch lost-auth",
+      requestId: "orch-lost-auth",
+      mode: "orchestrate",
+      intent: "discuss",
+      origin: autoOrigin,
+    });
+    const lostTurn = f.claim(lostAuth.id);
+    f.call(lostTurn, "archive_self", {});
+    assert.equal(
+      f.store.require("executions", lostTurn.execution.id).turn?.archiveSelf,
+      true,
+    );
+    f.store.put("automations", {
+      ...f.store.require("automations", "auto-build"),
+      enabled: false,
+    });
+    assert.equal(
+      f.store.require("executions", lostTurn.execution.id).turn?.archiveSelf,
+      true,
+    );
+    f.finish(lostTurn);
+    assert.equal(
+      f.store.require("sessions", lostAuth.id).archivedAt,
+      undefined,
+    );
+  }
+
+  // Subsequent sub-session actions clear archiveSelf in the same turn.
+  const actions: string[] = [
+    "start",
+    "message",
+    "resume",
+    "merge_main",
+    "open_draft_pr",
+    "review_fix",
+    "retry_review",
+    "await",
+  ];
+  for (const action of actions) {
+    const f = setup(t);
+    f.finish(f.claim(f.parent.id));
+    const orch = f.domain.createSession("owner", {
+      projectId: f.project.id,
+      prompt: `Orch clear ${action}`,
+      requestId: `orch-clear-${action}`,
+      mode: "orchestrate",
+      typed: true,
+    });
+    const turn = f.claim(orch.id);
+    const subId = String(
+      f.call(turn, "start", { prompt: "Helper sub", mode: "build" }).result
+        .sessionId,
+    );
+    const helperTurn = f.claim(subId);
+    if (action === "resume")
+      f.domain.complete(
+        helperTurn.execution.id,
+        helperTurn.execution.leaseToken!,
+        { status: "paused", output: "", error: "Paused" },
+      );
+    else f.finish(helperTurn);
+
+    if (action === "retry_review") {
+      const d = f.domain.requestDelivery(subId, "owner", undefined, "draft_pr");
+      for (const { e } of f.queued(subId))
+        f.store.put("executions", { ...e, status: "failed" });
+      f.store.put("sessions", {
+        ...f.store.require("sessions", subId),
+        status: "idle",
+      });
+      f.store.put("deliveries", { ...d, status: "blocked" });
+    }
+
+    f.call(turn, "archive_self", {});
+    assert.equal(
+      f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+      true,
+      `${action}: scheduled`,
+    );
+
+    if (action === "start")
+      f.call(turn, "start", { prompt: "New work", mode: "plan" });
+    else if (action === "message")
+      f.call(turn, "message", {
+        sessionId: subId,
+        content: "More work",
+        mode: "plan",
+      });
+    else if (action === "await") {
+      f.domain.message(subId, "owner", {
+        content: "External work",
+        attachments: [],
+        requestId: "ext-work",
+        mode: "plan",
+        typed: true,
+      });
+      assert.equal(
+        f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+        true,
+      );
+      f.call(turn, "await", { sessionIds: [subId] });
+    } else f.call(turn, action, { sessionId: subId });
+
+    assert.equal(
+      f.store.require("executions", turn.execution.id).turn?.archiveSelf,
+      undefined,
+      `${action}: cleared archiveSelf`,
+    );
+    f.finish(turn);
+    assert.equal(
+      f.store.require("sessions", orch.id).archivedAt,
+      undefined,
+      `${action}: not archived`,
+    );
+  }
+});

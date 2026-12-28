@@ -244,6 +244,9 @@ export class Domain {
   archive(id: string, owner: string, archived: boolean): Session {
     return this.sessions.archive(id, owner, archived);
   }
+  archiveSelfBlocker(s: Session): string | undefined {
+    return this.sessions.archiveSelfBlocker(s);
+  }
   archiveProject(id: string, owner: string, archived: boolean): Project {
     return this.sessions.archiveProject(id, owner, archived);
   }
@@ -428,6 +431,9 @@ export class Domain {
   }
   saveTurn(id: string, token: string, turn: TurnState) {
     return this.turns.saveTurn(id, token, turn);
+  }
+  setArchiveSelf(executionId: string, archiveSelf: boolean) {
+    return this.turns.setArchiveSelf(executionId, archiveSelf);
   }
   /** The session with its queued turns paused, as archiving leaves them. */
   held(s: Session) {

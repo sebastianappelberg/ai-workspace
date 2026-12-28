@@ -533,6 +533,11 @@ export const turnStateSchema = z
      * needs_owner). Null clears it: every run starts without one.
      */
     needsOwner: needsOwnerSchema.nullable().optional(),
+    /**
+     * Whether an active Orchestrate turn asked to archive its session once it
+     * finishes cleanly (sessions { action: "archive_self" }).
+     */
+    archiveSelf: z.boolean().optional(),
     attempts: z.array(attemptSchema).max(30).optional(),
     /**
      * Following main moved the code at the start of this turn: saved before

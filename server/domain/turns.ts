@@ -55,7 +55,10 @@ export interface TurnsDeps {
   >;
   artifacts: Pick<Artifacts, "systemArtifact">;
   environment: Pick<EnvironmentDomain, "markDefinition">;
-  sessions: Pick<Sessions, "session" | "ensureContinuable" | "touch">;
+  sessions: Pick<
+    Sessions,
+    "session" | "ensureContinuable" | "touch" | "archive" | "archiveSelfBlocker"
+  >;
   reports: Pick<Reports, "awaitedTurn" | "wakeParent">;
   landing: Pick<Landing, "land" | "behind" | "catchUp">;
   deliveries: Pick<
@@ -222,9 +225,11 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
             review: redactReview(turn.result.review, true),
           },
         };
+      const merged: TurnState = { ...turnOf(e), ...turn };
+      if (merged.archiveSelf === false) delete merged.archiveSelf;
       store.put("executions", {
         ...e,
-        turn: turnStateSchema.parse({ ...turnOf(e), ...turn }),
+        turn: turnStateSchema.parse(merged),
       });
       // An agent's definition attempt tunes the session unless it is the project's.
       const last = turn.attempts?.at(-1);
@@ -235,6 +240,18 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
           "agent",
         );
       return { ok: true as const };
+    });
+  }
+
+  /** Schedules or cancels self-archiving for an execution's turn state. */
+  function setArchiveSelf(executionId: string, archiveSelf: boolean) {
+    const e = store.require("executions", executionId);
+    const current = turnOf(e);
+    const next = archiveSelf || undefined;
+    if (current.archiveSelf === next) return;
+    store.put("executions", {
+      ...e,
+      turn: turnStateSchema.parse({ ...current, archiveSelf: next }),
     });
   }
 
@@ -568,6 +585,29 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         s.projectId,
         s.id,
       );
+      if (
+        result.status === "succeeded" &&
+        !result.question &&
+        !e.interruptRequested &&
+        e.kind === "turn" &&
+        e.mode === "orchestrate" &&
+        turnOf(e).archiveSelf
+      ) {
+        store.settle();
+        const current = store.require("sessions", s.id);
+        if (
+          current.orchestrate &&
+          current.status === "idle" &&
+          !current.readOnly &&
+          !current.archivedAt &&
+          !current.activeExecutionId &&
+          !current.writer &&
+          may(undefined, effectiveOrigin(store, e.origin), "start_session") ===
+            true &&
+          !deps.sessions.archiveSelfBlocker(current)
+        )
+          deps.sessions.archive(current.id, current.ownerId, true);
+      }
       return { ok: true };
     });
   }
@@ -685,6 +725,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
     enqueue,
     requeue,
     saveTurn,
+    setArchiveSelf,
     heartbeat,
     complete,
     interrupt,

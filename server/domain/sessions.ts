@@ -16,7 +16,12 @@ import { entity, now, type Store } from "../store.ts";
 import { fencedParts } from "../untrusted.ts";
 import { ensureWorkspace } from "../workspace-project.ts";
 import type { Artifacts } from "./artifacts.ts";
-import { inferIntent, openDelivery, ownerControls } from "./helpers.ts";
+import {
+  inferIntent,
+  openDelivery,
+  openDeliveryStatuses,
+  ownerControls,
+} from "./helpers.ts";
 import type { Models } from "./models.ts";
 import type { CreateSessionInput, MessageInput } from "./types.ts";
 
@@ -142,6 +147,43 @@ export function createSessions(
       archived: false,
     });
     return children.flatMap((c) => [c, ...openSubSessions(c)]);
+  }
+
+  /**
+   * Why an orchestration session cannot schedule or complete `archive_self`
+   * right now, or `undefined` when all work under it has settled.
+   */
+  function archiveSelfBlocker(s: Session): string | undefined {
+    if (s.awaiting)
+      return "Cannot archive this session while awaiting sub-sessions";
+    if (
+      store.list("executions", {
+        sessionId: s.id,
+        status: "queued",
+        limit: 1,
+      }).length > 0
+    )
+      return "Cannot archive this session while follow-up work is queued";
+    for (const sub of openSubSessions(s)) {
+      if (sub.activeExecutionId || sub.writer)
+        return `Cannot archive while sub-session “${sub.title}” is still active`;
+      if (sub.awaiting)
+        return `Cannot archive while sub-session “${sub.title}” is awaiting its own sub-sessions`;
+      if (host.openOperation(sub.id) || host.configuringEnvironment(sub.id))
+        return `Cannot archive while sub-session “${sub.title}” has an environment operation in progress`;
+      if (
+        store.list("executions", {
+          sessionId: sub.id,
+          status: "queued",
+          limit: 1,
+        }).length > 0
+      )
+        return `Cannot archive while sub-session “${sub.title}” has queued work`;
+      const d = openDelivery(store, sub.id);
+      if (d && (openDeliveryStatuses as readonly string[]).includes(d.status))
+        return `Cannot archive while sub-session “${sub.title}” has a delivery in progress`;
+    }
+    return undefined;
   }
 
   /** Whether `s` is a sub-session of `ancestorId`, at any level. */
@@ -597,6 +639,7 @@ export function createSessions(
     workspace,
     inWorkspace,
     openSubSessions,
+    archiveSelfBlocker,
     isSubSessionOf,
     createSession,
     touch,

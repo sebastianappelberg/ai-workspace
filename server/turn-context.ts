@@ -8,7 +8,7 @@ import {
 } from "../shared/types.ts";
 import { requiredPrior } from "../shared/review.ts";
 import { maxFixRounds } from "./environment-proof.ts";
-import { authoritySentence } from "./authority.ts";
+import { authoritySentence, may } from "./authority.ts";
 import { triggerKinds } from "../shared/signals.ts";
 import { fullContext } from "./fresh-start.ts";
 import { themeColors, themeFormat, themeMime } from "../shared/theme.ts";
@@ -300,13 +300,21 @@ function orchestratePrompt(job: Job) {
   const mode =
     job.execution.mode ?? (job.execution.editable ? "build" : "plan");
   const active = mode === "orchestrate" && !job.session.readOnly;
+  const canMerge =
+    may(job.execution, job.execution.origin, { deliver: "merge_main" }) ===
+    true;
+  const mergeFreedom = canMerge
+    ? " You are free to merge finished sub-sessions with merge_main on your own (each goes through the trusted delivery flow) without asking permission first; use your own judgement on when to merge, open a draft PR, or check with the owner."
+    : "";
+  const archiveSelf =
+    " When everything is done and no sub-session has active work or a delivery in progress, you can call archive_self {} so this session archives itself once your turn finishes cleanly.";
   const nested = job.session.parentId
     ? " This session is itself a sub-session (context.session.parent)."
     : "";
   const sessions = job.session.readOnly
     ? ` While this session's read-only lock is enabled you can only look at sub-sessions with operation sessions {action,input}: list {archived?} and read {sessionId,offset?}; any change needs the owner to disable the lock.${nested}`
     : active
-      ? ` All code changes, tests, and deliveries happen through sub-sessions via operation sessions {action,input}: list {archived?}, read {sessionId,offset?}, start {prompt,mode?:plan|build|orchestrate,model?,reviewModel?}, message {sessionId,content,mode?}, stop, resume, archive, merge_main, open_draft_pr, review_fix, retry_review and cancel_delivery {sessionId}, and await {sessionIds}. start defaults to build and may spawn nested orchestrate sub-sessions; message defaults to orchestrate for orchestration sub-sessions and build otherwise. Each sub-session gets its own branch, checkout, and runtime and is delivered on its own, at most ${subSessionLimits.depth} levels deep and ${subSessionLimits.open} open per session. start is non-blocking, so multiple independent sub-sessions can run concurrently; awaited sub-sessions finish quietly and report back to you (alerting the owner only on questions or pauses), while unawaited ones talk to the owner directly. context.subSessions shows where each stands, and read returns its latest reply whole (and the latest failed/paused execution error when blocked or paused). When you have more to do once some have stopped (finished, asked, failed, paused, or their delivery merged or stopped), await them and end your turn: you continue in one turn, marked reportBack, once all of them have stopped. To merge several finished sub-sessions, request merge_main on all of them in one turn, then await them; don't serialize them. They are reviewed in parallel and approved ones land one at a time by themselves: a delivery with waitsToLand is waiting its turn, not stuck.${nested}`
+      ? ` All code changes, tests, and deliveries happen through sub-sessions via operation sessions {action,input}: list {archived?}, read {sessionId,offset?}, start {prompt,mode?:plan|build|orchestrate,model?,reviewModel?}, message {sessionId,content,mode?}, stop, resume, archive, merge_main, open_draft_pr, review_fix, retry_review and cancel_delivery {sessionId}, await {sessionIds}, and archive_self {}. start defaults to build and may spawn nested orchestrate sub-sessions; message defaults to orchestrate for orchestration sub-sessions and build otherwise. Each sub-session gets its own branch, checkout, and runtime and is delivered on its own, at most ${subSessionLimits.depth} levels deep and ${subSessionLimits.open} open per session. start is non-blocking, so multiple independent sub-sessions can run concurrently; awaited sub-sessions finish quietly and report back to you (alerting the owner only on questions or pauses), while unawaited ones talk to the owner directly. context.subSessions shows where each stands, and read returns its latest reply whole (and the latest failed/paused execution error when blocked or paused). When you have more to do once some have stopped (finished, asked, failed, paused, or their delivery merged or stopped), await them and end your turn: you continue in one turn, marked reportBack, once all of them have stopped. To merge several finished sub-sessions, request merge_main on all of them in one turn, then await them; don't serialize them. They are reviewed in parallel and approved ones land one at a time by themselves: a delivery with waitsToLand is waiting its turn, not stuck.${mergeFreedom}${archiveSelf}${nested}`
       : ` In this Plan turn, discuss, inspect /repo, and plan without building or delivering. With operation sessions {action,input} you can use list {archived?}, read {sessionId,offset?}, start {prompt,mode?:plan,model?,reviewModel?} and message {sessionId,content,mode?:plan} in plan mode (the default here), stop, archive, and await {sessionIds}. Building, orchestrating, or delivering sub-sessions requires switching to Orchestrate mode.${nested}`;
   const sentence = authoritySentence(job.execution.origin);
   const authority = sentence ? ` ${sentence}` : "";

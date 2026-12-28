@@ -358,7 +358,7 @@ async function prepareTurnContext(o: {
     prompt =
       promptFor(resumable) +
       (native && e.attempt > 1
-        ? " Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes. An earlier needs_owner no longer counts."
+        ? ` Continue the interrupted work from where it stopped. Inspect the current checkout and checkpoints before repeating changes. ${job.session.orchestrate ? "An earlier needs_owner or archive_self no longer counts." : "An earlier needs_owner no longer counts."}`
         : "");
     freshStart = !native ? resumable.freshStart?.reason : undefined;
     context = {
@@ -885,6 +885,7 @@ async function runTurn(
         // needs_owner answers for the run that called it: neither a resumed
         // attempt nor a fix round inherits an earlier run's.
         if (turn.state.needsOwner) await turn.save({ needsOwner: null });
+        if (turn.state.archiveSelf) await turn.save({ archiveSelf: false });
         run.authorize();
       },
       interrupted: () => stopped() || deps.stopping(),

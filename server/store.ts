@@ -691,7 +691,12 @@ export class Store {
       throw e;
     }
   }
-  private settle() {
+  /**
+   * Flushes pending observers inside the open transaction so subsequent writes
+   * in the same transaction see the settled state without breaking atomicity.
+   */
+  settle() {
+    if (!this.depth) return;
     for (let pass = 1; this.touched.size; pass++) {
       if (pass > observePasses) {
         const kinds = [

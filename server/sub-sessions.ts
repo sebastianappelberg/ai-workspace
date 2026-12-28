@@ -67,6 +67,7 @@ const schemas = {
       sessionIds: z.array(idSchema).min(1).max(subSessionLimits.open),
     })
     .strict(),
+  archive_self: z.object({}).strict(),
 };
 /** What a Plan turn may change: nothing that builds or delivers. */
 const planActions = new Set<string>([
@@ -300,6 +301,7 @@ export function createSubSessions(store: Store, domain: Domain) {
         parentId: a.s.id,
         fromSession: { sessionId: a.s.id },
       });
+      domain.setArchiveSelf(a.e.id, false);
       return {
         result: { sessionId: s.id, status: s.status },
         title: `Started sub-session “${s.title}”`,
@@ -329,6 +331,7 @@ export function createSubSessions(store: Store, domain: Domain) {
         origin: authorityOf(a.origin),
         fromSession: { sessionId: a.s.id },
       });
+      domain.setArchiveSelf(a.e.id, false);
       return {
         result: { sessionId: s.id, messageId: m.id },
         title: `Sent ${targetMode === "orchestrate" ? "an Orchestrate request" : build ? "a Build request" : "a message"} to sub-session “${s.title}”`,
@@ -347,6 +350,7 @@ export function createSubSessions(store: Store, domain: Domain) {
       const s = subSession(a, b.sessionId);
       if (domain.resumesDelivery(s.id)) allow(a, "resume_delivery");
       const value = domain.resume(s.id, a.s.ownerId);
+      domain.setArchiveSelf(a.e.id, false);
       return {
         result: { sessionId: s.id, status: value.status },
         title: `Resumed sub-session “${s.title}”`,
@@ -360,6 +364,25 @@ export function createSubSessions(store: Store, domain: Domain) {
         title: `Archived sub-session “${s.title}”`,
       };
     }),
+    archive_self: writeAction("archive_self", (a) => {
+      ensure(
+        a.s.orchestrate && a.e.kind === "turn" && a.e.mode === "orchestrate",
+        "Only an active Orchestrate turn can archive its own session",
+        409,
+      );
+      allow(a, "start_session");
+      const blocker = domain.archiveSelfBlocker(a.s);
+      ensure(!blocker, blocker!, 409);
+      domain.setArchiveSelf(a.e.id, true);
+      return {
+        result: {
+          sessionId: a.s.id,
+          archivedWhenDone: true,
+          note: "This session will archive once this turn finishes cleanly without needing the owner or new queued work.",
+        },
+        title: "Scheduled this session to archive when done",
+      };
+    }),
     await: writeAction("await", (a, b) => {
       for (const id of b.sessionIds) subSession(a, id);
       const waiting = domain.awaitSubSessions(
@@ -368,6 +391,7 @@ export function createSubSessions(store: Store, domain: Domain) {
         authorityOf(a.origin),
         b.sessionIds,
       );
+      if (waiting) domain.setArchiveSelf(a.e.id, false);
       return waiting
         ? {
             result: {
@@ -420,6 +444,7 @@ export function createSubSessions(store: Store, domain: Domain) {
       authorityOf(a.origin),
       { sessionId: a.s.id },
     );
+    domain.setArchiveSelf(a.e.id, false);
     return {
       result: {
         sessionId: s.id,

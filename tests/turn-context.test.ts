@@ -687,6 +687,15 @@ test("orchestrate sessions get their own focused prompt without edit, preview, o
   assert.match(activePrompt, /dedicated orchestration session/);
   assert.match(activePrompt, /mode\?:plan\|build\|orchestrate/);
   assert.match(activePrompt, /cancel_delivery/);
+  assert.match(activePrompt, /archive_self \{\}/);
+  assert.match(
+    activePrompt,
+    /free to merge finished sub-sessions with merge_main on your own/,
+  );
+  assert.match(
+    activePrompt,
+    /call archive_self \{\} so this session archives itself/,
+  );
   assert.match(activePrompt, /non-blocking/);
   assert.match(activePrompt, /concurrently/);
   assert.match(activePrompt, /finish quietly/);
@@ -703,17 +712,38 @@ test("orchestrate sessions get their own focused prompt without edit, preview, o
   ])
     assert.doesNotMatch(activePrompt, noise);
 
+  // Automation orchestrate turn with grant below merge_main omits freedom-to-merge guidance.
+  j.execution.origin = {
+    kind: "automation",
+    automationId: "auto-1",
+    runId: "run-1",
+    grant: "draft_pr",
+    depth: 1,
+  };
+  const draftAutoPrompt = promptFor(j);
+  assert.match(draftAutoPrompt, /archive_self \{\}/);
+  assert.match(
+    draftAutoPrompt,
+    /call archive_self \{\} so this session archives itself/,
+  );
+  assert.doesNotMatch(draftAutoPrompt, /free to merge finished sub-sessions/);
+  delete j.execution.origin;
+
   j.execution.mode = "plan";
   const planPrompt = promptFor(j);
   assert.match(planPrompt, /In this Plan turn/);
   assert.match(planPrompt, /Orchestrate mode/);
   assert.doesNotMatch(planPrompt, /merge_main/);
+  assert.doesNotMatch(planPrompt, /archive_self/);
+  assert.doesNotMatch(planPrompt, /free to merge finished sub-sessions/);
 
   j.execution.mode = "orchestrate";
   j.session.readOnly = true;
   const lockedPrompt = promptFor(j);
   assert.match(lockedPrompt, /read-only lock is enabled/);
   assert.doesNotMatch(lockedPrompt, /start \{prompt/);
+  assert.doesNotMatch(lockedPrompt, /archive_self/);
+  assert.doesNotMatch(lockedPrompt, /free to merge finished sub-sessions/);
 
   // Defense in depth: orchestration sessions never start a runtime, even for reviews.
   j.execution.kind = "review";
