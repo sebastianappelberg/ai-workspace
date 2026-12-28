@@ -464,10 +464,14 @@ time.sleep(60)
     );
     await new Promise<void>((done, fail) => {
       const timer = setTimeout(() => fail(new Error(output)), 15_000);
+      // The prompt stays in the output, so later chunks match it again.
+      let sent = false;
       child.stdout.on("data", (chunk) => {
         output += chunk;
+        if (sent) return;
         const prompt = loginPrompt("antigravity", output);
         if (prompt) {
+          sent = true;
           clearTimeout(timer);
           assert.equal(prompt.url, page);
           assert.equal(prompt.needsCode, true);
@@ -532,10 +536,14 @@ time.sleep(60)
     );
     await new Promise<void>((done, fail) => {
       const timer = setTimeout(() => fail(new Error(output)), 15_000);
+      // The prompt stays in the output, so later chunks match it again.
+      let sent = false;
       child.stdout.on("data", (chunk) => {
         output += chunk;
+        if (sent) return;
         const prompt = loginPrompt("antigravity", output);
         if (prompt) {
+          sent = true;
           clearTimeout(timer);
           assert.equal(prompt.url, page);
           assert.equal(prompt.needsCode, true);
