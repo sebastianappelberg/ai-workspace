@@ -23,6 +23,7 @@ import {
 } from "../resources.ts";
 import { builtinCaches, dataVolumes, toolchainBin } from "../validation.ts";
 import {
+  checkoutVolume,
   dependencyDirectories,
   engineImageLabel,
   projectVolume,
@@ -181,6 +182,46 @@ export async function pathArgs(
 }
 
 /**
+ * The dependency directories in a session's checkout, as `path/`: those Git
+ * ignores as a whole, or why Git couldn't list them. The checkout belongs to
+ * project code, which can replace any of them with something else at any
+ * time, so callers check what they find there.
+ */
+export async function installedDependencies(
+  host: RuntimeHost,
+  id: string,
+): Promise<{ paths: string[] } | { failed: string }> {
+  const listed = await host.gitResult(id, [
+    "ls-files",
+    "-z",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--directory",
+  ]);
+  if (listed.code)
+    return { failed: `Git could not list dependencies: ${listed.stderr}` };
+  const repo = host.repo(id);
+  const paths = listed.stdout.split("\0");
+  // A cut listing starts inside a path, whose rest could name another,
+  // tracked directory; the entries after it are whole.
+  if (listed.truncated) paths.shift();
+  const installed = paths.filter((path) => {
+    // A replacement character stands for bytes that were not decoded, so the
+    // path could name another, tracked directory.
+    if (!path.endsWith("/") || path.includes("\ufffd")) return false;
+    const target = resolve(repo, path);
+    const inside = relative(repo, target);
+    return (
+      dependencyDirectories.includes(basename(target)) &&
+      !!inside &&
+      !inside.startsWith("..")
+    );
+  });
+  return { paths: installed };
+}
+
+/**
  * Removes the dependency directories setup installed in a sleeping
  * session's checkout, so an archived or long-idle session keeps only its
  * source; setup runs again when it wakes. Only whole directories Git ignores
@@ -195,33 +236,14 @@ export async function releaseDependencies(
   return host.lock(id, async () => {
     const done = resolve(host.directory(id), "setup.done");
     if (host.state(id)?.status !== "sleeping" || !existsSync(done)) return [];
-    const listed = await host.gitResult(id, [
-      "ls-files",
-      "-z",
-      "--others",
-      "--ignored",
-      "--exclude-standard",
-      "--directory",
-    ]);
-    if (listed.code) return [];
+    const listed = await installedDependencies(host, id);
+    // Setup stays recorded as done, so the next pass tries again; likewise
+    // when a directory can't be inspected, which throws.
+    if ("failed" in listed) return [];
     const repo = host.repo(id);
-    const paths = listed.stdout.split("\0");
-    // A cut listing starts inside a path, whose rest could name another,
-    // tracked directory; the entries after it are whole.
-    if (listed.truncated) paths.shift();
-    const removable = paths.filter((path) => {
-      // A replacement character stands for bytes that were not decoded, so the
-      // path could name another, tracked directory.
-      if (!path.endsWith("/") || path.includes("\ufffd")) return false;
-      const target = resolve(repo, path);
-      const inside = relative(repo, target);
-      return (
-        dependencyDirectories.includes(basename(target)) &&
-        !!inside &&
-        !inside.startsWith("..") &&
-        lstatSync(target, { throwIfNoEntry: false })?.isDirectory()
-      );
-    });
+    const removable = listed.paths.filter((path) =>
+      lstatSync(resolve(repo, path), { throwIfNoEntry: false })?.isDirectory(),
+    );
     if (permit && !(await permit())) return [];
     // Setup is due again even if removal is interrupted.
     rmSync(done, { force: true });
@@ -264,6 +286,7 @@ export async function releaseArchive(host: RuntimeHost, id: string) {
     for (const vol of [
       ...dataVolumes(s.definition).map((name) => `data-${name}`),
       "engine-shared",
+      checkoutVolume,
     ]) {
       const removed = await host.run("docker", [
         "volume",

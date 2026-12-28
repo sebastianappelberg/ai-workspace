@@ -77,7 +77,7 @@ Workspace Build coordination, including `make_operable`, which starts a session 
 
 The owner reviews current/proposed values in the artifact card. Apply is one owner-authenticated transaction that checks latest version, before-values and one-time consumption, then executes or queues the shared action and records its audit/inverse. Changed targets require a new proposal; updating an already applied identity cannot approve another action. Agents cannot call owner Apply or Undo. See [Workspace architecture](architecture.md#workspace).
 
-Independent review is a fresh invocation with a read-only checkout. Review the current Git HEAD against `environment.baseRevision` and return only:
+Independent review is a fresh invocation with a read-only checkout of the reviewed commit. The session's installed `node_modules` directories are mounted read-only in it when there are any, so project checks and tests can run directly; tools that write into the checkout or `node_modules` need their output pointed at `/tmp` ([isolation](architecture.md#isolation)). Review the current Git HEAD against `environment.baseRevision` and return only:
 
 ```json
 {

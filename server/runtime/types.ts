@@ -129,6 +129,12 @@ export const engineHost = "tcp://127.0.0.1:2375";
 /** Directories setup installs; Git ignores them in every session checkout. */
 export const dependencyDirectories = ["node_modules", ".venv", ".cache"];
 
+/**
+ * Suffix of the volume that names a session's checkout for an independent
+ * review (review-dependencies.ts). It holds no files of its own.
+ */
+export const checkoutVolume = "checkout";
+
 /** A shared engine template, recorded once its engine stopped cleanly. */
 export interface EngineTemplate {
   key: string;

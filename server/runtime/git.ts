@@ -20,6 +20,7 @@ import {
   remoteGitError,
 } from "../git-credentials.ts";
 import { savedUpdate } from "./follow.ts";
+import { reviewDependencies } from "./review-dependencies.ts";
 import {
   dependencyDirectories,
   hash,
@@ -340,7 +341,10 @@ export async function initialize(
   return await host.git(id, ["rev-parse", "HEAD"]);
 }
 
-/** A fresh clone of the session's Git at `rev`. */
+/**
+ * A fresh clone of the session's Git at `rev`, with the mounts that add the
+ * session's installed `node_modules` to it.
+ */
 export async function reviewSnapshot(
   host: RuntimeHost,
   id: string,
@@ -382,7 +386,11 @@ export async function reviewSnapshot(
     ".",
   ]);
   ensure(checkout.code === 0, redact(checkout.stderr));
-  return { repo, git: gitDir };
+  return {
+    repo,
+    git: gitDir,
+    ...(await reviewDependencies(host, id, { repo, git: gitDir })),
+  };
 }
 
 export async function checkpoint(

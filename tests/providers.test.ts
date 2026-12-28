@@ -83,6 +83,20 @@ test("Claude can continue beyond the old cap and retains native resume arguments
   assert.equal(args[args.indexOf("--disallowedTools") + 1], "Agent,Task");
 });
 
+test("Codex takes its reasoning effort from --effort on new and resumed runs", () => {
+  const args = (run: { effort?: "high"; sessionId?: string }) =>
+    harnessArgs({ harness: "codex", model: "m", ...run }, "Prompt");
+  for (const sessionId of [undefined, "native"]) {
+    const set = args({ effort: "high", sessionId });
+    assert.equal(set.includes("resume"), !!sessionId);
+    assert.equal(set[set.indexOf("--effort") + 1], "high");
+    const unset = args({ sessionId });
+    assert.ok(!unset.includes("--effort"));
+    for (const run of [set, unset])
+      assert.ok(!run.some((a) => a.includes("model_reasoning_effort")));
+  }
+});
+
 test("Codex gets the delegation flag only on models that obey it", () => {
   const off = (model: string) =>
     harnessArgs({ harness: "codex", model, effort: "low" }, "Prompt").includes(

@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { projectTmpfs, type Runtime } from "./runtime.ts";
+import { mountsRefused, projectTmpfs, type Runtime } from "./runtime.ts";
 import { prepareAgentTmp } from "./agent-tmp.ts";
 import {
   command,
@@ -92,7 +92,12 @@ export interface HarnessOptions {
   /** Read-only context directory mounted at /context. */
   context: string;
   /** The checkout the agent sees, and its trusted Git directory. */
-  checkout: { repo: string; git: string };
+  checkout: {
+    repo: string;
+    git: string;
+    /** A review's read-only dependencies, as Docker --mount values. */
+    mounts?: string[];
+  };
   definition: EnvironmentDefinition;
   capability: string;
   toolsUrl: string;
@@ -269,11 +274,16 @@ export async function runHarness(
   const logBeforeSize = native ? harnessLogSize(o.home, e.harness, native) : 0;
   let latestReply = "",
     nativeId: string | undefined;
+  let mounts = o.checkout.mounts ?? [];
   const providerRun = await runWithCredentials(
     o.config,
     e.harness,
     o.home,
-    async (credentialAttempt) => {
+    async function launch(credentialAttempt): Promise<{
+      code: number;
+      stream: ProviderStream;
+      stderr: string;
+    }> {
       if (credentialAttempt) {
         latestReply = "";
         nativeId = undefined;
@@ -335,6 +345,7 @@ export async function runHarness(
         `type=bind,src=${o.checkout.repo},dst=/repo${e.editable ? "" : ",readonly"}`,
         "--mount",
         `type=bind,src=${o.checkout.git},dst=/repo/.git,readonly`,
+        ...mounts.flatMap((mount) => ["--mount", mount]),
         "--mount",
         `type=bind,src=${o.home},dst=/home/agent`,
         "--mount",
@@ -457,7 +468,23 @@ export async function runHarness(
       // A failure may be the Docker client's own, with the agent still running
       // and its folders mounted. Returning says that it ended.
       if (code) await stopSubscriptionContainer(agentContainer(o.job));
-      return { code, stream, stderr: stderrTail.toString() };
+      const stderr = stderrTail.toString();
+      if (
+        mounts.length &&
+        mountsRefused({ code, stdout: stream.tailText(), stderr })
+      ) {
+        o.record({
+          kind: "event",
+          title:
+            "Docker could not start the review with the session's node_modules; starting it without",
+          detail: stderr,
+        });
+        mounts = [];
+        // It never ran, but may still hold the name.
+        await command("docker", ["rm", "--force", agentContainer(o.job)]);
+        return launch(credentialAttempt);
+      }
+      return { code, stream, stderr };
     },
     {
       container: agentContainer(o.job),

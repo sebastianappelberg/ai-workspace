@@ -11,6 +11,7 @@ import {
   lstatSync,
   mkdtempDisposableSync,
   readdirSync,
+  renameSync,
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -583,8 +584,10 @@ test("archived sessions give back containers, network, built image and data not 
       build: { dockerfile: "Dockerfile", context: "." },
     },
   });
+  docker.volumes.add("workbench-one-checkout");
   docker.calls.length = 0;
   assert.equal(await r.releaseArchive("one"), true);
+  assert.ok(!docker.volumes.has("workbench-one-checkout"));
   for (const container of ["runtime", "engine", "db", "cache"])
     assert.ok(!docker.containers.has(`workbench-one-${container}`));
   const commands = docker.calls.map((a) => a.join(" "));
@@ -634,6 +637,72 @@ test("archived sessions give back containers, network, built image and data not 
   assert.equal(await r.releaseArchive("two"), true);
   assert.ok(!docker.volumes.has("workbench-two-data-home"));
   assert.ok(docker.volumes.has("workbench-project-project-1-abc-data-home"));
+});
+
+test("dependencies that can't be listed or inspected stay due for release", async () => {
+  using rootDir = mkdtempDisposableSync(
+    resolve(tmpdir(), "workbench-release-retry-"),
+  );
+  const root = rootDir.path;
+  const docker = fakeDocker();
+  let listing: "fails" | "replaced" | undefined;
+  const r = new Runtime(
+    { root, repositoryRoot: root, image: "fixture" },
+    async (cmd, args, options) => {
+      if (!args.includes("--ignored")) return docker.run(cmd, args, options);
+      if (listing === "fails")
+        return { code: 128, stdout: "", stderr: "fatal: out of memory" };
+      const result = await docker.run(cmd, args, options);
+      if (listing === "replaced") {
+        renameSync(resolve(repo, "app"), resolve(repo, "moved"));
+        writeFileSync(resolve(repo, "app"), "a file");
+      }
+      return result;
+    },
+  );
+  const base = await r.initialize("s");
+  const repo = r.repo("s");
+  for (const path of ["node_modules/dep", "app/node_modules/dep"]) {
+    mkdirSync(resolve(repo, path), { recursive: true });
+    writeFileSync(resolve(repo, path, "index.js"), "x");
+  }
+  // Git lists a folder that only holds ignored files as a whole.
+  writeFileSync(resolve(repo, "app", "index.ts"), "x");
+  r.save("s", {
+    definition: { ...defaultDefinition(), ports: [], setup: "npm ci" },
+    baseRevision: base,
+    revision: base,
+    branch: "workbench/s",
+    status: "sleeping",
+    services: [],
+    generation: 0,
+  });
+  const done = resolve(r.directory("s"), "setup.done");
+  writeFileSync(done, "done");
+  const kept = () => {
+    assert.ok(existsSync(done));
+    assert.ok(existsSync(resolve(repo, "node_modules/dep/index.js")));
+  };
+  listing = "fails";
+  assert.deepEqual(await r.releaseDependencies("s"), []);
+  kept();
+  // Windows reports a path below a file as missing, which is nothing to keep.
+  if (process.platform !== "win32") {
+    listing = "replaced";
+    await assert.rejects(r.releaseDependencies("s"), /ENOTDIR/);
+    kept();
+    rmSync(resolve(repo, "app"));
+    renameSync(resolve(repo, "moved"), resolve(repo, "app"));
+  }
+  // The next pass finds everything again.
+  listing = undefined;
+  assert.deepEqual((await r.releaseDependencies("s")).sort(), [
+    "app/node_modules/",
+    "node_modules/",
+  ]);
+  assert.ok(!existsSync(done));
+  assert.ok(!existsSync(resolve(repo, "node_modules")));
+  assert.ok(existsSync(resolve(repo, "app/index.ts")));
 });
 
 test("data volumes a changed definition no longer declares are removed", async () => {

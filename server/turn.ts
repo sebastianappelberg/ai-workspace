@@ -833,13 +833,19 @@ async function runTurn(
         : job;
     const ctx = resolve(runDir, "context");
     mkdirSync(ctx, { recursive: true, mode: 0o755 });
-    const checkout =
+    const checkout: HarnessOptions["checkout"] & { unavailable?: string } =
       e.kind === "review"
         ? await runtime.reviewSnapshot(id, runDir, checkpoint.revision)
         : {
             repo: runtime.repo(id),
             git: resolve(runtime.directory(id), "git"),
           };
+    if (checkout.unavailable)
+      record({
+        kind: "event",
+        title: "The review runs without the session's node_modules",
+        detail: checkout.unavailable,
+      });
     const preparedContext = await prepareTurnContext({
       deps,
       job,

@@ -105,8 +105,8 @@ function titleRuns(
       "--json",
       "--model",
       model.id,
-      "-c",
-      `model_reasoning_effort=${JSON.stringify(model.efforts.includes("low") ? "low" : model.efforts[0])}`,
+      "--effort",
+      model.efforts.includes("low") ? "low" : model.efforts[0],
       ...codexDelegationArgs(model.id),
     ],
   });

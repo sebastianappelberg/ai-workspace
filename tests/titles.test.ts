@@ -139,7 +139,8 @@ test("without Claude, a small Codex model names sessions, and without either non
     );
     const [args] = calls;
     assert.equal(args[args.indexOf("--model") + 1], "gpt-luna");
-    assert.ok(args.includes('model_reasoning_effort="low"'));
+    assert.equal(args[args.indexOf("--effort") + 1], "low");
+    assert.ok(!args.some((a) => a.includes("model_reasoning_effort")));
     // Only models that ignore the delegation flag go without it.
     assert.ok(args.includes("features.multi_agent=false"));
     await generateTitle(

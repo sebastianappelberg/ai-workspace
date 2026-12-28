@@ -118,6 +118,7 @@ import {
   type PreviewCheckMap,
 } from "./runtime/preview.ts";
 import { prunePulledImages } from "./runtime/pulled-images.ts";
+import { mountsRefused } from "./runtime/review-dependencies.ts";
 import {
   maintainSetupCaches,
   restoreSetupCache,
@@ -178,6 +179,7 @@ export {
   hash,
   idleRetentionMs,
   mainRef,
+  mountsRefused,
   nestedHead,
   projectTmpfs,
   projectVolume,

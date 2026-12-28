@@ -402,9 +402,7 @@ export const codex: HarnessAdapter = {
     "--json",
     "--model",
     run.model,
-    ...(run.effort
-      ? ["-c", `model_reasoning_effort=${JSON.stringify(run.effort)}`]
-      : []),
+    ...(run.effort ? ["--effort", run.effort] : []),
     ...codexDelegationArgs(run.model),
     ...(run.outputSchema ? ["--output-schema", run.outputSchema.file] : []),
     prompt,

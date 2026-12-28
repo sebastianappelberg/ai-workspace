@@ -99,6 +99,7 @@ test(
 const args=process.argv.slice(2), log=${JSON.stringify(resolve(root, "runs.json"))};
 const has=name=>fs.existsSync(${JSON.stringify(root)}+'/'+name);
 if(args[0]==='stop') { fs.appendFileSync(${JSON.stringify(resolve(root, "stops"))},args.at(-1)+'\\n'); process.exit(has('unstoppable')?1:0); }
+if(has('refuses-mounts')&&args.includes('dependencies')) { fs.appendFileSync(${JSON.stringify(resolve(root, "refused"))},'x'); console.error('docker: Error response from daemon: cannot access path'); process.exit(127); }
 if(has('client-dies')) process.kill(process.pid,'SIGKILL');
 const all=fs.existsSync(log)?JSON.parse(fs.readFileSync(log,'utf8')):[];
 const tmp=args.find(a=>a.endsWith(',dst=/tmp'))?.match(/src=([^,]+)/)[1];
@@ -159,7 +160,11 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
           },
           home: folder(`agent-homes/${kind === "review" ? id : "codex"}`),
           context: folder(`executions/${id}/context`),
-          checkout: { repo: folder("repo"), git: folder("git") },
+          checkout: {
+            repo: folder("repo"),
+            git: folder("git"),
+            ...(kind === "review" && { mounts: ["dependencies"] }),
+          },
           definition: defaultDefinition(),
           capability: "c",
           toolsUrl: "http://tools",
@@ -200,6 +205,25 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     const review = await run("one", "review", false);
     assert.equal(review.found, undefined);
     assert.deepEqual(mounts(review.args), [projectTmpfs]);
+    // It gets its snapshot's dependencies; other runs have the checkout's own.
+    assert.equal(
+      review.args[review.args.indexOf("dependencies") - 1],
+      "--mount",
+    );
+    assert.ok(!plan.args.includes("dependencies"));
+    // Dependencies that go away as it starts don't stop a review: it starts
+    // once more, authorized again, without them.
+    writeFileSync(resolve(root, "refuses-mounts"), "");
+    let authorized = 0;
+    const without = await run("one", "review", false, {
+      authorize: () => authorized++,
+    });
+    assert.ok(!without.args.includes("dependencies"));
+    assert.ok(without.args.some((a) => a.endsWith("dst=/repo,readonly")));
+    assert.equal(readFileSync(resolve(root, "refused"), "utf8"), "x");
+    assert.equal(authorized, 2);
+    rmSync(resolve(root, "refuses-mounts"));
+    rmSync(resolve(root, "stops"));
     // Another session, as any sub-session is, starts empty.
     assert.deepEqual((await run("two", "turn")).found, []);
     assert.deepEqual((await run("one", "turn")).found, ["run-1", "run-2"]);
