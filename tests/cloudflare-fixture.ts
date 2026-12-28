@@ -266,7 +266,7 @@ export function cloudflareState() {
     scriptSubdomain: { api: true, docs: false } as Record<string, boolean>,
   };
 }
-export type CloudflareState = ReturnType<typeof cloudflareState>;
+type CloudflareState = ReturnType<typeof cloudflareState>;
 
 export function cloudflareApi(state: CloudflareState) {
   const server = createServer((req, res) => {

@@ -101,7 +101,7 @@ export function githubState() {
   };
   return state;
 }
-export type GitHubState = ReturnType<typeof githubState>;
+type GitHubState = ReturnType<typeof githubState>;
 
 const json = (status: number, body: unknown) => ({ status, body });
 export function githubApi(state: GitHubState): Server {

@@ -1,5 +1,5 @@
 import { assertPrivateMode } from "./private-mode.ts";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import {
   createDecipheriv,
@@ -8,7 +8,7 @@ import {
   hkdfSync,
   verify,
 } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempDisposableSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../server/store.ts";
@@ -27,7 +27,7 @@ import {
   deliveryNotification,
   turnNotification,
 } from "../shared/notifications.ts";
-import { configured, rated } from "./fixtures.ts";
+import { closeAfterTest, configured, rated } from "./fixtures.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
 const unb64 = (text: string) => Buffer.from(text, "base64url");
@@ -111,10 +111,10 @@ test("each push message has a fresh key and salt and decrypts for its browser", 
 });
 
 test("the VAPID key is created once, privately, and signs for the push service's origin", () => {
-  const dir = mkdtempSync(join(tmpdir(), "push-keys-"));
-  const keys = vapidKeys(dir);
-  assert.equal(vapidKeys(dir).publicKey, keys.publicKey);
-  assertPrivateMode(join(dir, "push.json"));
+  using dir = mkdtempDisposableSync(join(tmpdir(), "push-keys-"));
+  const keys = vapidKeys(dir.path);
+  assert.equal(vapidKeys(dir.path).publicKey, keys.publicKey);
+  assertPrivateMode(join(dir.path, "push.json"));
   assert.equal(unb64(keys.publicKey).length, 65);
   const header = vapidAuthorization(
     "https://web.push.apple.com/QGuQyavXutnMH/abc",
@@ -321,9 +321,11 @@ const config: Config = {
   dataDir: "",
 };
 const endpoint = "https://fcm.googleapis.com/fcm/send/device-1";
-function setup(answer: (url: string) => number = () => 201) {
-  const domain = new Domain(new Store()),
+function setup(t: TestContext, answer: (url: string) => number = () => 201) {
+  const domain = new Domain(closeAfterTest(t, new Store())),
     store = domain.store;
+  const dataDir = mkdtempSync(join(tmpdir(), "push-app-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   configured(store);
   const project = domain.createProject("local-owner", "Test"),
     session = domain.createSession("local-owner", {
@@ -350,7 +352,7 @@ function setup(answer: (url: string) => number = () => 201) {
   const gateway: Gateway = { call: async () => ({ ok: true }) };
   const app = createApp(
     store,
-    { ...config, dataDir: mkdtempSync(join(tmpdir(), "push-app-")) },
+    { ...config, dataDir },
     gateway,
     undefined,
     undefined,
@@ -382,8 +384,8 @@ function setup(answer: (url: string) => number = () => 201) {
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-test("a turn that stops pushes to the owner's devices, and nothing else does", async () => {
-  const { domain, store, session, request, sent, subscription } = setup();
+test("a turn that stops pushes to the owner's devices, and nothing else does", async (t) => {
+  const { domain, store, session, request, sent, subscription } = setup(t);
   // Without a device, nothing is queued.
   const first = domain.claim()!;
   domain.complete(first.execution.id, first.execution.leaseToken!, {
@@ -451,8 +453,8 @@ test("a turn that stops pushes to the owner's devices, and nothing else does", a
   assert.equal(sent.length, 1);
 });
 
-test("a report-back turn pushes nothing, while the owner's turns around it still do", async () => {
-  const { domain, store, session, request, sent, subscription } = setup();
+test("a report-back turn pushes nothing, while the owner's turns around it still do", async (t) => {
+  const { domain, store, session, request, sent, subscription } = setup(t);
   const opening = domain.claim()!;
   domain.complete(opening.execution.id, opening.execution.leaseToken!, {
     status: "succeeded",
@@ -512,7 +514,7 @@ test("a report-back turn pushes nothing, while the owner's turns around it still
 
 test("a device showing the session in a focused window gets no push about it", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  const { store, session, request, sent, subscription } = setup();
+  const { store, session, request, sent, subscription } = setup(t);
   const phone = (
     await (
       await request("/api/push/subscriptions", "POST", subscription)
@@ -603,9 +605,12 @@ test("a device showing the session in a focused window gets no push about it", a
   );
 });
 
-test("push subscriptions only reach known push services and unsubscribe when gone", async () => {
+test("push subscriptions only reach known push services and unsubscribe when gone", async (t) => {
   let status = 201;
-  const { store, session, request, sent, subscription } = setup(() => status);
+  const { store, session, request, sent, subscription } = setup(
+    t,
+    () => status,
+  );
   for (const bad of [
     "http://fcm.googleapis.com/fcm/send/x",
     "https://127.0.0.1/rpc",
@@ -660,8 +665,8 @@ test("push subscriptions only reach known push services and unsubscribe when gon
   );
 });
 
-test("devices are removed only by their owner, from the workspace's own origin", async () => {
-  const { store, request, subscription } = setup();
+test("devices are removed only by their owner, from the workspace's own origin", async (t) => {
+  const { store, request, subscription } = setup(t);
   const { id } = await (
     await request("/api/push/subscriptions", "POST", subscription)
   ).json();
@@ -709,8 +714,8 @@ test("device labels name the phone or computer and its browser", () => {
   assert.equal(deviceLabel(undefined), "Browser");
 });
 
-test("a merge sends one alert per outcome, and none while it retries", async () => {
-  const { domain, store, session, request, sent, subscription } = setup();
+test("a merge sends one alert per outcome, and none while it retries", async (t) => {
+  const { domain, store, session, request, sent, subscription } = setup(t);
   await request("/api/push/subscriptions", "POST", subscription);
   const first = domain.claim()!;
   domain.complete(first.execution.id, first.execution.leaseToken!, {
@@ -804,8 +809,8 @@ test("a merge sends one alert per outcome, and none while it retries", async () 
   );
 });
 
-test("a follow-up turn on an open draft PR reports its own end, not a failed delivery", async () => {
-  const { domain, store, session, request, sent, subscription } = setup();
+test("a follow-up turn on an open draft PR reports its own end, not a failed delivery", async (t) => {
+  const { domain, store, session, request, sent, subscription } = setup(t);
   await request("/api/push/subscriptions", "POST", subscription);
   const finish = (result: object = {}) => {
     const job = domain.claim()!;
@@ -868,8 +873,8 @@ test("a follow-up turn on an open draft PR reports its own end, not a failed del
   );
 });
 
-test("a merge pushes a link to the session, once, even when it archives the session", async () => {
-  const { domain, store, session, request, sent, subscription } = setup();
+test("a merge pushes a link to the session, once, even when it archives the session", async (t) => {
+  const { domain, store, session, request, sent, subscription } = setup(t);
   await request("/api/push/subscriptions", "POST", subscription);
   const first = domain.claim()!;
   domain.complete(first.execution.id, first.execution.leaseToken!, {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Store } from "../server/store.ts";
@@ -728,10 +728,8 @@ test("an owner's proof holds the session: turns wait, environment changes are re
 
     // A proof whose worker stopped is not left running: once its lease
     // expires, a new process over the same database reports it interrupted.
-    const database = resolve(
-      mkdtempSync(resolve(tmpdir(), "proof-restart-")),
-      "db.sqlite",
-    );
+    using dir = mkdtempDisposableSync(resolve(tmpdir(), "proof-restart-"));
+    const database = resolve(dir.path, "db.sqlite");
     const before = new Store(database);
     const restarted = new Domain(before);
     const restartedSession = restarted.createSession("local-owner", {

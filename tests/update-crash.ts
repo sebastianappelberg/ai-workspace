@@ -18,7 +18,7 @@ const after: Record<CrashPoint, (args: string[]) => boolean> = {
   // session's own changes aren't reapplied and its base isn't saved.
   replay: (args) => args[0] === "reset" && args[1] === "--hard",
 };
-export interface Crash {
+interface Crash {
   config: ConstructorParameters<typeof Runtime>[0];
   target: FollowTarget;
   at: CrashPoint;

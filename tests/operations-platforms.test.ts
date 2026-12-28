@@ -8,7 +8,7 @@ import {
 } from "../server/connections/links.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempDisposableSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -99,7 +99,8 @@ const address = (
 });
 
 test("a sealed token opens only in the runner, for its own request and platform", async () => {
-  const vault = createVault(mkdtempSync(resolve(tmpdir(), "ops-seal-")));
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "ops-seal-"));
+  const vault = createVault(dir.path);
   const intake = await vault.intake();
   assert.deepEqual(
     (await vault.intake()).publicKey,
@@ -143,9 +144,8 @@ test("a sealed token opens only in the runner, for its own request and platform"
     openSecret(intake.privateJwk, moved, "req-2", "cloudflare"),
     /doesn't open/,
   );
-  const other = await createVault(
-    mkdtempSync(resolve(tmpdir(), "ops-seal-")),
-  ).intake();
+  using otherDir = mkdtempDisposableSync(resolve(tmpdir(), "ops-seal-"));
+  const other = await createVault(otherDir.path).intake();
   await assert.rejects(
     openSecret(other.privateJwk, sealed, "req-1", "cloudflare"),
   );

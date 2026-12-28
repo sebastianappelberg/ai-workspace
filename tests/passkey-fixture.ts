@@ -15,7 +15,7 @@ import {
 const b64 = (value: Buffer) => value.toString("base64url");
 const sha256 = (value: string | Buffer) =>
   createHash("sha256").update(value).digest();
-export const challengeOf = (statement: string) => b64(sha256(statement));
+const challengeOf = (statement: string) => b64(sha256(statement));
 type Faults = {
   origin?: string;
   rpId?: string;

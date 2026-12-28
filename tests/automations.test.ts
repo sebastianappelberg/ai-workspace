@@ -1,6 +1,6 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { Store } from "../server/store.ts";
@@ -835,7 +835,8 @@ test("limits, the pause and filters decide which signals start runs", (t) => {
 });
 
 test("a restart during a run continues it normally", (t) => {
-  const path = resolve(mkdtempSync(resolve(tmpdir(), "automation-")), "db");
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "automation-"));
+  const path = resolve(dir.path, "db");
   const first = fixture(t, new Store(path));
   const a = first.create({ grant: "draft_pr" });
   const run = first.automations.runNow(owner, a.id, "now");

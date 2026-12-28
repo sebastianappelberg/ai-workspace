@@ -911,7 +911,8 @@ test("a probe reports a challenge, a missing marker and a failure in words", asy
   });
   const port = await listen(server);
   const base = `http://127.0.0.1:${port}`;
-  const vault = createVault(mkdtempSync(resolve(tmpdir(), "ops-vault-")));
+  using dir = mkdtempDisposableSync(resolve(tmpdir(), "ops-vault-"));
+  const vault = createVault(dir.path);
   const probe = (path: string, expectText?: string) =>
     runWork(
       {
