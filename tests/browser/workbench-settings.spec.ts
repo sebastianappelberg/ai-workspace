@@ -1,5 +1,6 @@
 import { test, expect } from "./fixtures.ts";
-import { LAUNCHER, loaded } from "./workbench-helpers.ts";
+import { LAUNCHER, loaded, quiet } from "./workbench-helpers.ts";
+import { delivered, watchStream } from "./workbench-live-sync-helpers.ts";
 
 test("model dropdowns persist choices and keep provider and effort selections valid", async ({
   baseURL,
@@ -1071,6 +1072,7 @@ test("turn notifications fire only for sessions the owner is not looking at", as
 }) => {
   const headers = { origin: baseURL! };
   // Every tab of the browser gets the same stand-in, which keeps a grant.
+  await watchStream(page.context());
   await page.context().addInitScript(() => {
     const w = window as any;
     w.shown = [];
@@ -1196,7 +1198,14 @@ test("turn notifications fire only for sessions the owner is not looking at", as
       )),
     ].filter(({ body }) => body === "Turn finished");
   await expect.poll(async () => (await finished()).length).toBe(2);
-  await page.waitForTimeout(500);
+  // Both tabs have read the state in which the turn ended.
+  for (const tab of [page, other]) {
+    await delivered(tab, request);
+    await expect(tab.locator(".status-pill .status-dot")).not.toHaveClass(
+      /queued|running/,
+    );
+    await quiet(tab);
+  }
   expect(await finished()).toHaveLength(2);
   await other.close();
 

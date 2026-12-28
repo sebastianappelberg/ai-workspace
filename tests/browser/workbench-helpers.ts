@@ -34,3 +34,16 @@ export async function scrollTo(scroller: Locator, top?: number) {
     top,
   );
 }
+
+/**
+ * Waits for what the page has under way, before asserting that it asks for
+ * nothing more. The page's own timer runs after any it set earlier for a
+ * shorter time, such as the 70 ms in which the app gathers events, however
+ * slow the machine is; and a request made after those the timers started is
+ * answered after they were reported.
+ */
+export const quiet = (page: Page, ms = 100) =>
+  page.evaluate(async (ms) => {
+    await new Promise((done) => setTimeout(done, ms));
+    await (await fetch("/api/health")).text();
+  }, ms);

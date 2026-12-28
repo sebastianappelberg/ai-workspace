@@ -1,7 +1,12 @@
 import { test, expect } from "./fixtures.ts";
 import type { APIRequestContext, Page, Route } from "@playwright/test";
-import { loaded } from "./workbench-helpers.ts";
-import { runningTurn } from "./workbench-live-sync-helpers.ts";
+import { loaded, quiet } from "./workbench-helpers.ts";
+import {
+  answered,
+  delivered,
+  runningTurn,
+  watchStream,
+} from "./workbench-live-sync-helpers.ts";
 
 test("background progress preserves ordering, focus and the default panel", async ({
   page,
@@ -121,6 +126,7 @@ test("a running turn streams into its open session without reloading views, and 
   const open = await start("Live streaming journey"),
     other = await start("Live streaming elsewhere");
   await open.reply("First words");
+  await watchStream(page);
   await page.goto("/");
   await page
     .getByRole("button", { name: "Live streaming journey", exact: true })
@@ -152,7 +158,8 @@ test("a running turn streams into its open session without reloading views, and 
   ).toBeVisible();
   await expect(conversation.getByText(/Checking files/)).toHaveCount(0);
   await other.reply("Progress the open session does not show");
-  await page.waitForTimeout(300);
+  await delivered(page, request);
+  await quiet(page);
   expect(loads.length).toBeGreaterThan(0);
   expect(loads).toEqual(
     loads.map(() => `/api/sessions/${open.session.id}/live`),
@@ -228,11 +235,10 @@ test("a full view taken before streamed progress never replaces the newer reply"
   await expect(
     conversation.getByText("Early text, and the newer part"),
   ).toBeVisible();
+  const read = answered(page, `/api/sessions/${turn.session.id}`);
   release();
-  await page.waitForResponse(
-    (r) => new URL(r.url()).pathname === `/api/sessions/${turn.session.id}`,
-  );
-  await page.waitForTimeout(300);
+  await read;
+  await quiet(page);
   await expect(
     conversation.getByText("Early text, and the newer part"),
   ).toBeVisible();
@@ -273,6 +279,7 @@ async function viewReads(
   ).toBeVisible();
   let renames = 0;
   return {
+    path: `/api/sessions/${turn.session.id}`,
     reads,
     answer: (next: typeof answer) => (answer = next),
     // A change announced for the session, which its open view reads again.
@@ -298,6 +305,8 @@ test("changes announced while a failed view waits for its retry read nothing unt
   page,
   request,
 }) => {
+  await watchStream(page);
+  await page.clock.install();
   const view = await viewReads(page, request, baseURL!, "Retry deadline");
   expect(view.reads.length).toBe(1);
   view.answer(busy);
@@ -307,16 +316,18 @@ test("changes announced while a failed view waits for its retry read nothing unt
   // Changes during the one-second backoff wait for the retry.
   for (let i = 0; i < 3; i++) {
     await view.change();
-    await page.waitForTimeout(150);
+    await delivered(page, request);
+    await quiet(page);
   }
   expect(view.reads.length).toBe(2);
   view.answer((route) => route.continue());
   await expect.poll(() => view.reads.length).toBe(3);
   expect(view.reads[2] - failed).toBeGreaterThanOrEqual(900);
-  // The retry covers every change announced while it waited.
-  await page.waitForTimeout(1_500);
-  expect(view.reads.length).toBe(3);
   await expect(page.getByText("View briefly unavailable")).toHaveCount(0);
+  // The retry covers every change announced while it waited.
+  await page.clock.fastForward(1_500);
+  await quiet(page);
+  expect(view.reads.length).toBe(3);
 });
 
 test("a view whose catch-up read fails after missed events expired is read again", async ({
@@ -465,22 +476,23 @@ test("replayed progress of a finished turn never brings back a reply outside the
     turn.session.id,
   );
   // The stream replays from before the turn's progress, as a reconnect
-  // whose catch-up snapshot already moved past it can; its live read is slow.
+  // whose catch-up snapshot already moved past it can.
   await page.route("**/api/events**", (route) => {
     const url = new URL(route.request().url());
     url.searchParams.set("after", String(before));
     return route.continue({ url: url.toString() });
   });
   const lives: string[] = [];
-  await page.route("**/api/sessions/*/live**", async (route) => {
+  await page.route("**/api/sessions/*/live**", (route) => {
     lives.push(route.request().url());
-    await new Promise((done) => setTimeout(done, 300));
-    await route.continue();
+    return route.continue();
   });
+  await watchStream(page);
   await page.goto("/");
   const conversation = page.locator(".conversation-scroll");
   await expect(conversation.getByText("Note 101")).toBeVisible();
-  await page.waitForTimeout(1_500);
+  await delivered(page, request);
+  await quiet(page);
   await expect(conversation.getByText("Old reply text")).toHaveCount(0);
   expect(lives).toEqual([]);
 });
@@ -538,6 +550,7 @@ test("a live answer for replayed progress never overlays a later snapshot that c
     (id) => localStorage.setItem("selected-session", id),
     turn.session.id,
   );
+  await watchStream(page);
   await page.goto("/");
   await loaded(page);
   const visible = (hidden: boolean) =>
@@ -577,7 +590,8 @@ test("a live answer for replayed progress never overlays a later snapshot that c
     const response = await route.fetch();
     // After the replayed events' own refresh was asked for, so the event
     // reaches the app on its own and asks for the state alone.
-    await new Promise((done) => setTimeout(done, 300));
+    await delivered(page, request);
+    await quiet(page);
     await request.post("/api/sessions", {
       headers,
       data: {
@@ -586,12 +600,13 @@ test("a live answer for replayed progress never overlays a later snapshot that c
         requestId: "unrelated-meanwhile",
       },
     });
+    await delivered(page, request);
     liveGo();
     await Promise.race([
       answered,
       new Promise((done) => setTimeout(done, 3_000)),
     ]);
-    await new Promise((done) => setTimeout(done, 200));
+    await quiet(page);
     await route.fulfill({ response });
   });
   let lives = 0;
@@ -605,7 +620,7 @@ test("a live answer for replayed progress never overlays a later snapshot that c
   await visible(false);
   const conversation = page.locator(".conversation-scroll");
   await expect(conversation.getByText("Note 101")).toBeVisible();
-  await page.waitForTimeout(1_000);
+  await quiet(page);
   expect(lives).toBe(1);
   await expect(conversation.getByText("Old reply text")).toHaveCount(0);
 });
@@ -616,6 +631,7 @@ for (const order of ["newer fails first", "newer loads first"] as const)
     page,
     request,
   }) => {
+    await page.clock.install();
     const view = await viewReads(page, request, baseURL!, `Overlap ${order}`);
     // A failed read, so the retry's read runs beside the stream's.
     view.answer(busy);
@@ -636,10 +652,14 @@ for (const order of ["newer fails first", "newer loads first"] as const)
     });
     await expect.poll(() => view.reads.length).toBe(3);
     // A change the held snapshot cannot show reads the view again.
+    const newer = answered(page, view.path);
     await view.change();
     await expect.poll(() => view.reads.length).toBe(4);
-    await page.waitForTimeout(300);
+    await newer;
+    await quiet(page);
+    const older = answered(page, view.path);
     release();
+    await older;
     if (order === "newer fails first") {
       // The older success doesn't cover the newer failure: its retry reads.
       await expect.poll(() => view.reads.length, { timeout: 5_000 }).toBe(5);
@@ -647,7 +667,9 @@ for (const order of ["newer fails first", "newer loads first"] as const)
     } else {
       // The older failure, answered by the newer read, shows nothing and
       // retries nothing.
-      await page.waitForTimeout(2_500);
+      await quiet(page);
+      await page.clock.fastForward(2_500);
+      await quiet(page);
       expect(view.reads.length).toBe(4);
       await expect(page.getByText("View briefly unavailable")).toHaveCount(0);
     }
@@ -676,7 +698,7 @@ test("a reply merge that no longer fits reads the view only once the app is show
   let releaseLive!: () => void;
   const liveHeld = new Promise<void>((done) => (releaseLive = done));
   let liveAnswered!: () => void;
-  const answered = new Promise<void>((done) => (liveAnswered = done));
+  const liveRead = new Promise<void>((done) => (liveAnswered = done));
   let holdLive = true;
   await page.route(
     `**/api/sessions/${turn.session.id}/live**`,
@@ -719,8 +741,8 @@ test("a reply merge that no longer fits reads the view only once the app is show
   await turn.reply("Early text, and more, and the hidden part");
   await visible(true);
   releaseLive();
-  await answered;
-  await page.waitForTimeout(800);
+  await liveRead;
+  await quiet(page);
   expect(views.length).toBe(1);
   await visible(false);
   await expect(
@@ -754,9 +776,11 @@ test("a session read again for a change announced during its read waits while hi
     })
   ).json();
   const worker = { Authorization: "Bearer browser-worker" };
+  await watchStream(page);
   await page.goto("/");
   await loaded(page);
   const reads: number[] = [];
+  let completed = false;
   let release!: () => void;
   const released = new Promise<void>((done) => (release = done));
   await page.route(`**/api/sessions/${session.id}`, async (route) => {
@@ -772,6 +796,7 @@ test("a session read again for a change announced during its read waits while hi
         output: "Read in the foreground",
       },
     });
+    completed = true;
     await released;
     await route.fulfill({ response });
   });
@@ -780,8 +805,10 @@ test("a session read again for a change announced during its read waits while hi
     exact: true,
   });
   await link.hover();
-  await expect.poll(() => reads.length).toBe(1);
-  await page.waitForTimeout(500);
+  await expect.poll(() => completed).toBe(true);
+  expect(reads.length).toBe(1);
+  await delivered(page, request);
+  await quiet(page);
   await link.click();
   const visible = (hidden: boolean) =>
     page.evaluate((hidden) => {
@@ -792,8 +819,10 @@ test("a session read again for a change announced during its read waits while hi
       document.dispatchEvent(new Event("visibilitychange"));
     }, hidden);
   await visible(true);
+  const read = answered(page, `/api/sessions/${session.id}`);
   release();
-  await page.waitForTimeout(800);
+  await read;
+  await quiet(page);
   expect(reads.length).toBe(1);
   await visible(false);
   await expect(
@@ -814,6 +843,7 @@ test("a refresh of the session left behind never answers one due for the session
     (id) => localStorage.setItem("selected-session", id),
     a.session.id,
   );
+  await watchStream(page);
   await page.goto("/");
   const conversation = page.locator(".conversation-scroll");
   await expect(conversation.getByText("A text")).toBeVisible();
@@ -841,7 +871,8 @@ test("a refresh of the session left behind never answers one due for the session
       output: "B after",
     },
   });
-  await page.waitForTimeout(400);
+  await delivered(page, request);
+  await quiet(page);
   release();
   await expect(
     conversation.getByText("B after", { exact: true }),
@@ -874,7 +905,8 @@ test("a hover just before the app is hidden prefetches nothing", async ({
     });
     document.dispatchEvent(new Event("visibilitychange"));
   });
-  await page.waitForTimeout(500);
+  // Past the 120 ms a hover waits before it reads.
+  await quiet(page, 200);
   expect(reads).toEqual([]);
 });
 
@@ -889,6 +921,7 @@ test("progress announced while hidden mid-read waits for the foreground", async 
     (id) => localStorage.setItem("selected-session", id),
     turn.session.id,
   );
+  await watchStream(page);
   await page.goto("/");
   const conversation = page.locator(".conversation-scroll");
   await expect(conversation.getByText("First", { exact: true })).toBeVisible();
@@ -907,7 +940,7 @@ test("progress announced while hidden mid-read waits for the foreground", async 
   await turn.reply("First, second");
   await expect.poll(() => lives.length).toBe(1);
   await turn.reply("First, second, third");
-  await page.waitForTimeout(300);
+  await delivered(page, request);
   const visible = (hidden: boolean) =>
     page.evaluate((hidden) => {
       Object.defineProperty(document, "hidden", {
@@ -917,8 +950,10 @@ test("progress announced while hidden mid-read waits for the foreground", async 
       document.dispatchEvent(new Event("visibilitychange"));
     }, hidden);
   await visible(true);
+  const read = answered(page, `/api/sessions/${turn.session.id}/live`);
   release();
-  await page.waitForTimeout(500);
+  await read;
+  await quiet(page);
   // The queued read waits while the app is hidden.
   expect(lives.length).toBe(1);
   await visible(false);
@@ -938,6 +973,7 @@ test("showing the app after one missed session update reads each snapshot once",
     (id) => localStorage.setItem("selected-session", id),
     turn.session.id,
   );
+  await watchStream(page);
   await page.goto("/");
   await expect(
     page.locator(".conversation-scroll").getByText("Before hiding"),
@@ -952,7 +988,7 @@ test("showing the app after one missed session update reads each snapshot once",
       document.dispatchEvent(new Event("visibilitychange"));
     }, hidden);
   await visible(true);
-  await page.waitForTimeout(200);
+  await quiet(page);
   const reads: string[] = [];
   page.on("request", (r) => {
     const path = new URL(r.url()).pathname;
@@ -962,13 +998,17 @@ test("showing the app after one missed session update reads each snapshot once",
     )
       reads.push(path);
   });
+  const state = answered(page, "/api/state"),
+    view = answered(page, `/api/sessions/${turn.session.id}`);
   await request.post("/api/test/session-event", {
     headers: { origin: baseURL! },
     data: { sessionId: turn.session.id, type: "session.updated" },
   });
   await visible(false);
-  await expect.poll(() => reads.length).toBeGreaterThanOrEqual(2);
-  await page.waitForTimeout(1_000);
+  await Promise.all([state, view]);
+  // The missed update, replayed, is one those snapshots cover.
+  await delivered(page, request);
+  await quiet(page);
   expect(reads.sort()).toEqual(
     ["/api/state", `/api/sessions/${turn.session.id}`].sort(),
   );
@@ -1116,8 +1156,9 @@ test("a refresh that failed just before the app was hidden waits for the foregro
   await visible(true);
   const before = reads.length;
   await page.clock.fastForward("02:00");
-  await page.waitForTimeout(200);
-  expect(reads.slice(before)).toEqual([]);
+  await quiet(page);
+  // Only the wait's own request.
+  expect(reads.slice(before)).toEqual(["/api/health"]);
   failing = false;
   await visible(false);
   await expect
@@ -1196,8 +1237,10 @@ test("a late live answer never undoes the completed turn the view already shows"
   });
   await expect(conversation.locator(".streaming-dot")).toHaveCount(0);
   await expect(page.locator(".agent-progress")).toHaveCount(0);
+  const late = answered(page, `/api/sessions/${session.id}/live`);
   release();
-  await page.waitForTimeout(500);
+  await late;
+  await quiet(page);
   await expect(
     conversation.getByText("Still streaming", { exact: true }),
   ).toBeVisible();

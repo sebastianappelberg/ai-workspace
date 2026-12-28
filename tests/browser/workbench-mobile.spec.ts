@@ -219,6 +219,7 @@ test.describe("phone composer", () => {
         [height, report] as const,
       );
     await page.setViewportSize({ width: 390, height: 700 });
+    await page.clock.install();
     await page.goto("/");
     await openLauncher(page);
     await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
@@ -255,7 +256,8 @@ test.describe("phone composer", () => {
       el.blur();
       el.focus();
     });
-    await page.waitForTimeout(700);
+    // Past the last look a closing keyboard is given.
+    await page.clock.fastForward(700);
     expect(await page.evaluate(() => window.scrollY)).toBe(200);
 
     // The page is left slid up after the keyboard went, and returns by itself.
@@ -395,12 +397,8 @@ test.describe("phone composer", () => {
     );
     await message.tap();
     await message.fill("Not sent");
-    const refused = page.waitForResponse(
-      (r) => r.url().endsWith("/messages") && r.request().method() === "POST",
-    );
     await send.tap();
-    await refused;
-    await page.waitForTimeout(200);
+    await expect(page.getByText("Try again", { exact: true })).toBeVisible();
     await expect(message).toBeFocused();
     await expect(message).toHaveValue("Not sent");
     await expect(composer).not.toHaveClass(/collapsed/);
@@ -867,7 +865,8 @@ test.describe("phone new session", () => {
     );
     expect(dim).toBeGreaterThan(0);
     expect(dim).toBeLessThan(1);
-    await page.waitForTimeout(500);
+    // The finger's speed counts from its landing: 100px in over 200 ms is slow.
+    await page.waitForTimeout(250);
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchEnd",
       touchPoints: [],
@@ -982,8 +981,18 @@ test.describe("phone new session", () => {
         type: "touchEnd",
         touchPoints: [],
       });
-      await page.waitForTimeout(400);
-      return page.evaluate(() => "held" in document.body.dataset);
+      // Settled once nothing has scrolled for 100 ms.
+      return page.evaluate(async () => {
+        let scrolled = true;
+        const note = () => (scrolled = true);
+        addEventListener("scroll", note, true);
+        while (scrolled) {
+          scrolled = false;
+          await new Promise((done) => setTimeout(done, 100));
+        }
+        removeEventListener("scroll", note, true);
+        return "held" in document.body.dataset;
+      });
     };
     // Measure once the drawer has slid fully in.
     await expect

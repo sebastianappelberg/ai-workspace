@@ -1,6 +1,12 @@
 import { test, expect } from "./fixtures.ts";
-import { loaded } from "./workbench-helpers.ts";
-import { runningTurn } from "./workbench-live-sync-helpers.ts";
+import { loaded, quiet } from "./workbench-helpers.ts";
+import {
+  answered,
+  delivered,
+  runningTurn,
+  streaming,
+  watchStream,
+} from "./workbench-live-sync-helpers.ts";
 
 test("returning to a session shows it while its view reloads", async ({
   page,
@@ -247,7 +253,7 @@ test("an open session reloads nothing while its event stream stays quiet", async
   });
   // The old fallback reloaded the state and the open view every 20 seconds.
   await page.clock.fastForward("00:40");
-  await page.waitForTimeout(500);
+  await quiet(page);
   expect(reloads).toEqual([]);
 });
 
@@ -322,6 +328,7 @@ test("opening a session whose first read fails retries it, and shows progress sa
   await failing.reply("Shown after a retry");
   const later = await runningTurn(request, baseURL!, "Progress while opening");
   await later.reply("Opening text");
+  await watchStream(page);
   await page.goto("/");
   await loaded(page);
   const conversation = page.locator(".conversation-scroll");
@@ -343,7 +350,7 @@ test("opening a session whose first read fails retries it, and shows progress sa
     early = false;
     const response = await route.fetch();
     await later.reply("Opening text, and progress meanwhile");
-    await page.waitForTimeout(300);
+    await delivered(page, request);
     await route.fulfill({ response });
   });
   await page
@@ -452,11 +459,13 @@ test("a turn completing while a hover prefetch loads still shows its final reply
       reply: "Still writing",
     },
   });
+  await watchStream(page);
   await page.goto("/");
   await loaded(page);
   // The prefetch's snapshot is taken, then the turn completes before it
   // arrives and before the owner opens the session.
-  let held = true;
+  let held = true,
+    completed = false;
   let release!: () => void;
   const released = new Promise<void>((done) => (release = done));
   await page.route(`**/api/sessions/${session.id}`, async (route) => {
@@ -471,6 +480,7 @@ test("a turn completing while a hover prefetch loads still shows its final reply
         output: "The final reply",
       },
     });
+    completed = true;
     await released;
     await route.fulfill({ response });
   });
@@ -479,9 +489,10 @@ test("a turn completing while a hover prefetch loads still shows its final reply
     exact: true,
   });
   await link.hover();
-  await expect.poll(() => held).toBe(false);
+  await expect.poll(() => completed).toBe(true);
   // The completion's event reaches the page while the prefetch still waits.
-  await page.waitForTimeout(500);
+  await delivered(page, request);
+  await quiet(page);
   await link.click();
   release();
   await expect(
@@ -712,12 +723,14 @@ test("a session opened again while the first stream waits for another's read sho
   // Back on the middle session, whose read the stream's start waits for.
   await page.goForward();
   state.done();
-  await page.waitForResponse((r) => new URL(r.url()).pathname === "/api/state");
-  await page.waitForTimeout(200);
+  await loaded(page);
+  await quiet(page);
   // Then on the last again, sharing its older read still in flight.
   await page.goBack();
+  const middleRead = answered(page, `/api/sessions/${middle.session.id}`);
   middleHeld.done();
-  await page.waitForTimeout(300);
+  await middleRead;
+  await quiet(page);
   lastHeld.done();
   await expect(
     page
@@ -761,6 +774,7 @@ test("a first stream from a restarted application reads the state again, and onl
       },
     });
   });
+  await watchStream(page);
   await page.goto("/");
   await expect(
     page.getByRole("button", { name: "Current title", exact: true }),
@@ -772,7 +786,8 @@ test("a first stream from a restarted application reads the state again, and onl
   await expect(
     page.getByRole("button", { name: "Current title", exact: true }),
   ).toBeVisible();
-  await page.waitForTimeout(500);
+  await streaming(page);
+  await quiet(page);
   expect(reads).toBe(2);
 });
 
@@ -893,8 +908,8 @@ test("a session opened from a prefetch after the first stream recovered shows pr
   streamFails.done();
   // The next connection opens and catches up while the overview shows.
   await reopened.promise;
-  await page.waitForResponse((r) => new URL(r.url()).pathname === "/api/state");
-  await page.waitForTimeout(300);
+  await answered(page, "/api/state");
+  await quiet(page);
   // Opening the session reuses the prefetch still under way.
   await link.click();
   prefetchHeld.done();
@@ -926,9 +941,13 @@ test("a remembered session reads its view once at startup, and once per retry af
   });
   const conversation = page.locator(".conversation-scroll");
   // Healthy: startup and opening the session share one read.
+  await watchStream(page);
+  await page.clock.install();
   await page.goto("/");
   await expect(conversation.getByText("Shown once loaded")).toBeVisible();
-  await page.waitForTimeout(1_500);
+  await streaming(page);
+  await page.clock.fastForward(1_500);
+  await quiet(page);
   expect(views.length).toBe(1);
   // A short outage: the first state and view reads both fail.
   views.length = 0;
@@ -946,7 +965,9 @@ test("a remembered session reads its view once at startup, and once per retry af
   await expect.poll(() => views.length).toBe(1);
   outage = false;
   await expect(conversation.getByText("Shown once loaded")).toBeVisible();
-  await page.waitForTimeout(2_500);
+  await streaming(page);
+  await page.clock.fastForward(2_500);
+  await quiet(page);
   // One read that failed, and one retry: not one per loop.
   expect(views.length).toBe(2);
 });

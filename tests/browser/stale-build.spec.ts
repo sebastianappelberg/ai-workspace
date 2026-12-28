@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./fixtures.ts";
+import { quiet } from "./workbench-helpers.ts";
 
 // An iPhone home-screen app relaunched after a rebuild asks for the previous
 // build's stylesheet; a flaky launch can lose the current one the same way.
@@ -26,9 +27,12 @@ const failStylesheet = async (page: Page, times: number) => {
   );
   return outage;
 };
-const settled = async (page: Page) => {
-  await page.waitForLoadState("load");
-  await page.waitForTimeout(500);
+// The app renders only once the startup check has decided against reloading.
+const rendered = (page: Page) => expect(page.locator("#root")).not.toBeEmpty();
+// A resumed page decides when its in-place retry of the stylesheet ends.
+const retried = async (page: Page) => {
+  await expect(page.locator("link[data-retrying]")).toHaveCount(0);
+  await quiet(page);
 };
 const resume = (page: Page) =>
   page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -57,10 +61,8 @@ test("a stylesheet that fails at startup reloads the page once, which ends style
   await failStylesheet(page, 1);
   await page.goto("/");
   await margin(page, "0px");
-  await settled(page);
+  await rendered(page);
   expect(count()).toBe(2);
-  // The app rendered on the reloaded page.
-  await expect(page.locator("#root")).not.toBeEmpty();
 });
 
 test("a stylesheet that keeps failing at startup reloads only once", async ({
@@ -70,8 +72,7 @@ test("a stylesheet that keeps failing at startup reloads only once", async ({
   await failStylesheet(page, Infinity);
   await page.goto("/");
   await expect.poll(count).toBe(2);
-  await settled(page);
-  await page.waitForTimeout(1000);
+  await rendered(page);
   expect(count()).toBe(2);
   await margin(page, "8px");
 });
@@ -82,13 +83,18 @@ test("a slow stylesheet at startup is waited for, not reloaded", async ({
   page,
 }) => {
   const count = loads(page);
+  const script = page.waitForEvent("requestfinished", (r) =>
+    /\/assets\/index-[^/?]+\.js$/.test(r.url()),
+  );
   await page.route(mainStylesheet, async (route) => {
-    await new Promise((done) => setTimeout(done, 1500));
+    await script;
+    // Long enough for the script, now loaded, to run if it didn't wait.
+    await new Promise((done) => setTimeout(done, 300));
     return route.continue();
   });
   await page.goto("/");
   await margin(page, "0px");
-  await settled(page);
+  await rendered(page);
   expect(count()).toBe(1);
 });
 
@@ -108,7 +114,7 @@ test("a resumed page whose stylesheet is gone offers Reload and never navigates 
   await resume(page);
   await expect(updateBar(page)).toContainText("unsent attachments");
   await resume(page);
-  await settled(page);
+  await retried(page);
   expect(count()).toBe(0);
   // Reload is the owner's: it loads the current build, styled.
   await updateBar(page).getByRole("button", { name: "Reload" }).click();
@@ -169,7 +175,7 @@ test("a resumed page whose stylesheet failed in an outage restyles in place", as
   await margin(page, "8px");
   await resume(page);
   await margin(page, "0px");
-  await settled(page);
+  await retried(page);
   expect(count()).toBe(0);
   await expect(updateBar(page)).toHaveCount(0);
 });

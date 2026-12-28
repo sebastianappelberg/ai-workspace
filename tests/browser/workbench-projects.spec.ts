@@ -922,24 +922,23 @@ test("a project's page lists active and archived sessions, saves settings and is
   await active.getByRole("button", { name: "Archive Put this away" }).click();
   await expect(active.getByRole("listitem")).toHaveCount(1);
   // Both lists are at hand: switching, or coming back to the page, shows
-  // them at once while the server is slow to answer.
+  // them at once, before the server answers.
   const slow = "**/api/projects/*/sessions?*";
+  let answer!: () => void;
+  const answering = new Promise<void>((done) => (answer = done));
   await page.route(slow, async (route) => {
-    await new Promise((done) => setTimeout(done, 3000));
+    await answering;
     await route.continue().catch(() => {});
   });
   await page.getByRole("button", { name: "Archived", exact: true }).click();
   const archived = page.getByRole("list", { name: "Archived sessions" });
-  await expect(archived.getByRole("listitem")).toHaveCount(1, {
-    timeout: 1000,
-  });
+  await expect(archived.getByRole("listitem")).toHaveCount(1);
   await tab("Settings").click();
   await tab("Sessions").click();
   await page.getByRole("button", { name: "Active", exact: true }).click();
-  await expect(active.getByRole("listitem")).toHaveCount(1, {
-    timeout: 1000,
-  });
+  await expect(active.getByRole("listitem")).toHaveCount(1);
   await page.getByRole("button", { name: "Archived", exact: true }).click();
+  answer();
   await page.unroute(slow);
   await expect(archived).toContainText("Put this away");
   await archived.getByRole("button", { name: "Restore Put this away" }).click();

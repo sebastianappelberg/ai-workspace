@@ -1,5 +1,7 @@
 import { test, expect } from "./fixtures.ts";
 import type { APIRequestContext, Page } from "@playwright/test";
+import { quiet } from "./workbench-helpers.ts";
+import { answered } from "./workbench-live-sync-helpers.ts";
 
 test("terminal keeps the bottom prompt visible and accepts pasted input after resizing", async ({
   page,
@@ -195,7 +197,7 @@ test("terminal shows why a shell is unavailable and retries only failures that c
   // Retries back off to at most 15 seconds; a scheduled one would fire now and
   // reach the route within moments.
   await page.clock.fastForward(30_000);
-  await page.waitForTimeout(500);
+  await quiet(page);
   expect(connections).toBe(2);
 });
 
@@ -1528,9 +1530,10 @@ test("a phone loads a ready preview only while its Preview tab shows", async ({
   await tabs.getByRole("tab", { name: "Preview", exact: true }).click();
   await expect.poll(() => addresses).toBe(3);
   await tabs.getByRole("tab", { name: "Conversation" }).click();
+  const address = page.waitForResponse(`**/api/sessions/${session.id}/preview`);
   release();
-  await page.waitForResponse(`**/api/sessions/${session.id}/preview`);
-  await page.waitForTimeout(200);
+  await (await address).finished();
+  await quiet(page);
   await expect(frame).toHaveCount(0);
 });
 
@@ -1668,8 +1671,10 @@ test("opening the panel starts a stopped preview and shows it once it answers", 
   ).toBeVisible();
   await page.getByRole("tab", { name: "Context", exact: true }).click();
   // Another panel needs no preview.
+  const stopped = answered(page, `/api/sessions/${session.id}`);
   await stop();
-  await page.waitForTimeout(300);
+  await stopped;
+  await quiet(page);
   expect(await starts()).toBe(0);
   await page.getByRole("tab", { name: "Preview", exact: true }).click();
   await expect(

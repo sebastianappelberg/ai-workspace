@@ -1,4 +1,5 @@
 import { test, expect } from "./fixtures.ts";
+import type { Page } from "@playwright/test";
 import {
   LAUNCHER,
   loaded,
@@ -264,6 +265,16 @@ test("the launcher shortcut focuses its box, keeps drafts, goes back to the prev
   await expect(dialog).not.toBeVisible();
 });
 
+// Scrolling that follows new content happens as it renders or when its size is
+// observed, by the end of the next frame.
+const frames = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(done)),
+      ),
+  );
+
 test("conversation updates keep the reader's scroll position and follow only at the bottom", async ({
   baseURL,
   page,
@@ -317,7 +328,7 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await expect(
     conversation.getByText("Paragraph 70", { exact: true }),
   ).toBeAttached();
-  await page.waitForTimeout(300);
+  await frames(page);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(reading);
   // At the bottom, new content keeps the latest reply in view.
   await conversation.evaluate((el) => (el.scrollTop = el.scrollHeight));
@@ -365,7 +376,7 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await expect(conversation).toBeVisible();
   await reply(90, "Back in view");
   await expect(page.getByText("Back in view", { exact: true })).toBeVisible();
-  await page.waitForTimeout(300);
+  await frames(page);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(mobileReading);
 });
 
@@ -763,6 +774,7 @@ test.describe("keyboard", () => {
   test("Back and Forward step through panels and sessions without changing the address", async ({
     page,
   }) => {
+    await page.clock.install();
     await page.goto("/");
     const address = page.url();
     const heading = page.locator(".session-header h1");
@@ -780,7 +792,7 @@ test.describe("keyboard", () => {
       .innerText();
     // Moves a moment apart are separate steps.
     await tab("Artifacts").click();
-    await page.waitForTimeout(1100);
+    await page.clock.fastForward(1100);
     await tab("Context").click();
     await page
       .getByRole("button", { name: "Think through a writing tool" })
@@ -801,7 +813,7 @@ test.describe("keyboard", () => {
     await expect(heading).toHaveText("Think through a writing tool");
     // Arrowing across the tabs is one step back.
     await tab("Activity").click();
-    await page.waitForTimeout(1100);
+    await page.clock.fastForward(1100);
     await tab("Activity").focus();
     for (const _ of [1, 2, 3]) await page.keyboard.press("ArrowLeft");
     await expect(tab("Files")).toHaveAttribute("aria-selected", "false");
@@ -833,6 +845,7 @@ test.describe("keyboard", () => {
       await request.post(`/api/sessions/${garden.id}/environment/prepare`, {
         headers: { origin: baseURL! },
       });
+    await page.clock.install();
     await page.goto("/");
     await page
       .getByRole("button", { name: "Explore a better garden planner" })
@@ -842,7 +855,7 @@ test.describe("keyboard", () => {
     const empty = page.getByText("Find a file above to inspect it.");
     await expect(empty).toBeVisible();
     // A moment later, opening a file is its own step.
-    await page.waitForTimeout(1100);
+    await page.clock.fastForward(1100);
     await page.getByLabel("Find a file", { exact: true }).focus();
     await page.getByRole("option", { name: "README.md", exact: true }).click();
     await expect(page.locator(".cm-content")).toBeVisible();
