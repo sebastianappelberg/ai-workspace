@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { Runtime } from "../../server/runtime.ts";
+import { projectTmpfs, Runtime } from "../../server/runtime.ts";
 import { prepareAgentTmp } from "../../server/agent-tmp.ts";
 import { command } from "../../server/execution.ts";
 import { harnesses } from "../../server/harness/index.ts";
@@ -234,30 +234,34 @@ test("installed Claude reports model versions through initialization without inf
   assert.ok(models.some((model) => /\d+\.\d+/.test(model.name)));
   assert.ok(models.some((model) => model.id === "opus"));
 });
+// As a turn runs it (server/turn-harness.ts), with a shell for the harness.
+const asAgent = (script: string, tmp: string[]) =>
+  command(
+    "docker",
+    [
+      "run",
+      "--rm",
+      "--init",
+      "--read-only",
+      "--user",
+      `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      ...tmp,
+      image,
+      "sh",
+      "-c",
+      script,
+    ],
+    { timeout: 45_000 },
+  );
 test("the agent's /tmp folder keeps files across containers, executable but without device or setuid powers", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "workbench-agent-tmp-"));
-  // As a turn runs it (server/turn-harness.ts), with a shell for the harness.
   const run = async (script: string) =>
-    command(
-      "docker",
-      [
-        "run",
-        "--rm",
-        "--init",
-        "--read-only",
-        "--user",
-        `${process.getuid?.() || 1000}:${process.getgid?.() || 1000}`,
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--mount",
-        `type=bind,src=${await prepareAgentTmp(root)},dst=/tmp`,
-        image,
-        "sh",
-        "-c",
-        script,
-      ],
-      { timeout: 45_000 },
-    );
+    asAgent(script, [
+      "--mount",
+      `type=bind,src=${await prepareAgentTmp(root)},dst=/tmp`,
+    ]);
   try {
     const listen = `node -e 'require("net").createServer().listen("/tmp/s", () => process.kill(process.pid, "SIGKILL"))'`;
     const first = await run(
@@ -269,6 +273,35 @@ test("the agent's /tmp folder keeps files across containers, executable but with
     );
     assert.equal(second.code, 0, second.stderr);
     assert.match(second.stdout, /^kept\nNoNewPrivs:\s+1/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test("everyday tools work in an agent container, in a session's /tmp folder and a review's", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "workbench-agent-tools-"));
+  const script = `set -eu
+test "$(printf 'one\\ntwo\\n' | rg -n tw)" = 2:two
+test "$(echo '{"a":[1,2]}' | jq -c .a)" = '[1,2]'
+sleep 300 & pid=$!
+until ps -p "$pid" -o args= | grep -qx 'sleep 300'; do sleep 0.1; done
+test "$(pgrep -xf 'sleep 300')" = "$pid"
+pkill -xf 'sleep 300'
+! wait "$pid"
+free -m | grep -q '^Mem:'
+test "$(readlink "$(command -v python)")" = python3
+test "$(python --version)" = "$(python3 --version)"
+command -v xauth
+xvfb-run sh -c 'xauth list "$DISPLAY" | grep -q MIT-MAGIC-COOKIE-1 && echo "display $DISPLAY"'
+`;
+  try {
+    for (const tmp of [
+      ["--mount", `type=bind,src=${await prepareAgentTmp(root)},dst=/tmp`],
+      ["--tmpfs", projectTmpfs],
+    ]) {
+      const result = await asAgent(script, tmp);
+      assert.equal(result.code, 0, result.stdout + result.stderr);
+      assert.match(result.stdout, /^display :\d+$/m);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

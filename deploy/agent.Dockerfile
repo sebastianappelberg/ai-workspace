@@ -11,14 +11,17 @@ ARG AGY_SHA512=
 # A digest of this file, so the worker rebuilds when the image definition changes.
 ARG AGENT_REVISION=unknown
 LABEL workspace.codex-version=${CODEX_VERSION} workspace.claude-version=${CLAUDE_VERSION} workspace.antigravity-version=${AGY_VERSION} workspace.agent-revision=${AGENT_REVISION}
-# Agents run unprivileged and cannot add system packages. Browser tests need
+# Agents run unprivileged and cannot add system packages, so everyday tools are
+# here: rg, ps, pgrep, pkill, free, jq and `python`. xvfb-run, from Playwright's
+# dependencies, needs xauth, which it only recommends. Browser tests need
 # headless Chromium's libraries; agents download the browser build matching
 # each repository's Playwright version into their home directory. Language
 # toolchains are not part of the image: a project's setup installs them into
 # its shared toolchains cache, whose bin directory the worker puts on PATH.
 # Every session engine holds a copy of this image, so caches are removed in
 # the layer that creates them.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssh-client python3 curl \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates openssh-client python3 curl ripgrep procps jq xauth \
+    && ln -sf python3 /usr/bin/python \
     && npx -y playwright@latest install-deps chromium \
     && npm install -g "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
     && if [ -n "$AGY_URL" ]; then \
