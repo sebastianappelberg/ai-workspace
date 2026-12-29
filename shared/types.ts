@@ -999,7 +999,13 @@ export interface QuotaWindow {
 }
 export interface ProviderQuota extends Entity {
   provider: Provider;
-  buckets: { id: string; name?: string; windows: QuotaWindow[] }[];
+  buckets: {
+    id: string;
+    name?: string;
+    /** Words of the model ids it covers, when it is for a group of models. */
+    models?: string[];
+    windows: QuotaWindow[];
+  }[];
   checkedAt?: string;
   error?: string;
 }

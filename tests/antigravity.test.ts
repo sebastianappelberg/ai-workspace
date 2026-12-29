@@ -31,7 +31,8 @@ import { harnessArgs } from "../server/execution.ts";
 import { harnessCatalogs } from "../server/harnesses.ts";
 import { loginPrompt } from "../server/logins.ts";
 import { parseAgyQuota } from "../server/quotas.ts";
-import { Store } from "../server/store.ts";
+import { limitResetAt } from "../shared/quotas.ts";
+import { Store, entity } from "../server/store.ts";
 import { Domain } from "../server/domain.ts";
 import { baseline, migrate, migrations } from "../server/migrations.ts";
 
@@ -571,6 +572,7 @@ test("quota comes from agy usage: one bucket per model group with its 5-hour and
     {
       id: "gemini-models",
       name: "Gemini Models",
+      models: ["gemini"],
       windows: [
         {
           usedPercent: 84.4,
@@ -587,6 +589,7 @@ test("quota comes from agy usage: one bucket per model group with its 5-hour and
     {
       id: "claude-and-gpt-models",
       name: "Claude and GPT models",
+      models: ["claude", "gpt"],
       // An unused group reports no reset time.
       windows: [
         { usedPercent: 0, windowMinutes: 300 },
@@ -621,6 +624,30 @@ test("quota comes from agy usage: one bucket per model group with its 5-hour and
     ["gemini-models", "group-2"],
   );
   assert.deepEqual(parseAgyQuota({}), []);
+});
+
+test("a limited model waits for its own group's exhausted window", () => {
+  const usage = JSON.parse(fixture("usage.raw.json"));
+  const [gemini, others] = usage.command.data.groups;
+  gemini.buckets[1].remaining_fraction = 0;
+  others.buckets[1].remaining_fraction = 0;
+  others.buckets[1].reset_time = "2026-12-10T03:00:00Z";
+  const buckets = parseAgyQuota(usage);
+  const reset = (model: string, reported = buckets) =>
+    limitResetAt(
+      { ...entity("antigravity"), provider: "antigravity", buckets: reported },
+      { harness: "antigravity", model },
+      Date.parse("2026-12-10T00:20:00Z"),
+    );
+  assert.equal(reset("gemini-4-hydrogen"), "2026-12-10T00:33:30.000Z");
+  assert.equal(
+    reset("gemini-pro-orchestrator-neon"),
+    "2026-12-10T00:33:30.000Z",
+  );
+  assert.equal(reset("claude-opus-5-5"), "2026-12-10T03:00:00.000Z");
+  assert.equal(reset("gpt-oss-120b"), "2026-12-10T03:00:00.000Z");
+  // A group missing from the report leaves its models to no other's limit.
+  assert.equal(reset("gemini-4-hydrogen", [buckets[1]]), undefined);
 });
 
 test("one harness's failing catalog keeps the others' models", async () => {

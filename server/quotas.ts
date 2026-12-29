@@ -261,6 +261,10 @@ export function parseAgyQuota(
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 100);
+    // "Claude and GPT models" covers the ids with the word claude or gpt.
+    const models = (name?.toLowerCase().match(/[a-z0-9]+/g) ?? [])
+      .filter((word) => !/^(and|models?)$/.test(word))
+      .slice(0, 20);
     // Two groups that share a name stay two buckets.
     const id = slug && !ids.has(slug) ? slug : `group-${index + 1}`;
     ids.add(id);
@@ -268,6 +272,7 @@ export function parseAgyQuota(
       {
         id,
         ...(name && { name }),
+        ...(models.length && { models }),
         windows,
       },
     ];

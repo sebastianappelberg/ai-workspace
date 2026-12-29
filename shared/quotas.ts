@@ -14,6 +14,7 @@ export const quotaReportSchema = z.object({
       z.object({
         id: z.string().min(1).max(100),
         name: z.string().max(100).optional(),
+        models: z.array(z.string().min(1).max(100)).max(20).optional(),
         windows: z.array(quotaWindowSchema).max(10),
       }),
     )
@@ -130,8 +131,9 @@ export function quotaResetIn(
 /**
  * When a limited model can run again: the latest reset of the exhausted
  * windows that apply to it. A bucket applies to every model of its provider
- * (id equal to the provider) or to the models its name mentions, such as
- * Claude's weekly Opus window. Undefined when no exhausted window reports one.
+ * (id equal to the provider), to the models its name mentions, such as
+ * Claude's weekly Opus window, or to its group of models. Undefined when no
+ * exhausted window reports one.
  */
 export function limitResetAt(
   quota: ProviderQuota | undefined,
@@ -139,12 +141,14 @@ export function limitResetAt(
   now = Date.now(),
 ): string | undefined {
   if (quota?.provider !== model.harness) return undefined;
-  const id = model.model.toLowerCase();
+  const id = model.model.toLowerCase(),
+    words = id.split(/[^a-z0-9]+/);
   let latest = now;
   for (const bucket of quota.buckets) {
     if (
       bucket.id !== model.harness &&
-      !(bucket.name && id.includes(bucket.name.toLowerCase()))
+      !(bucket.name && id.includes(bucket.name.toLowerCase())) &&
+      !bucket.models?.some((m) => words.includes(m))
     )
       continue;
     for (const window of bucket.windows) {
