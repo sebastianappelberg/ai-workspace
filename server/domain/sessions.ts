@@ -361,11 +361,9 @@ export function createSessions(
         title: withSnippets(store, owner, input.prompt).slice(0, 90),
         titlePending: true,
         status: "idle",
-        model: models.supported(input.model ?? models.defaultModel()),
+        model: models.supported(input.model ?? models.defaultModel(owner)),
         ...(!p.scope && {
-          reviewModel: models.supported(
-            input.reviewModel ?? models.defaultReviewModel(),
-          ),
+          reviewModel: models.sessionReviewModel(input.reviewModel),
         }),
         readOnly: input.readOnly ?? false,
         writer: null,

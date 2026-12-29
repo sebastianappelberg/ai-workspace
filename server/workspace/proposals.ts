@@ -215,7 +215,7 @@ export function createWorkspaceProposals(
           .filter((k) => k !== "sessionId")
           .map((k) => [
             k,
-            k === "reviewModel" ? domain.reviewModel(s) : sRec[k],
+            k === "reviewModel" ? (s.reviewModel ?? null) : sRec[k],
           ]),
       );
     }

@@ -48,12 +48,11 @@ function useNewSessionDraft(state: State, projectId?: string) {
     [chosenRepository, setRepository] = useState(draft.sourceId),
     [text, setText] = useState(draft.prompt || ""),
     [chosenMode, setMode] = useState(draft.mode),
-    [model, setModel] = useState(
-      draft.model || state.settings.providers[state.settings.defaultProvider],
-    ),
-    [reviewModel, setReviewModel] = useState(
-      draft.reviewModel || state.settings.review,
-    );
+    [chosenModel, setModel] = useState(draft.model),
+    [chosenReviewModel, setReviewModel] = useState(draft.reviewModel);
+  // Until the owner picks them, they follow the defaults, which may move.
+  const model = chosenModel || state.defaultModel;
+  const reviewModel = chosenReviewModel || state.defaultReviewModel;
   const target = known(pid);
   const modes: readonly TurnMode[] = target?.scope
     ? ["plan", "build"]
@@ -78,14 +77,14 @@ function useNewSessionDraft(state: State, projectId?: string) {
         JSON.stringify({
           prompt: text,
           mode: chosenMode,
-          model,
-          reviewModel,
+          model: chosenModel,
+          reviewModel: chosenReviewModel,
           projectId: pid,
           sourceId: chosenRepository,
         }),
       );
     } else localStorage.removeItem(draftKey);
-  }, [text, chosenMode, model, reviewModel, pid, chosenRepository]);
+  }, [text, chosenMode, chosenModel, chosenReviewModel, pid, chosenRepository]);
   // Choosing a project makes it the one new work starts in next time too.
   function pick(id: string) {
     setPid(id);
@@ -109,6 +108,7 @@ function useNewSessionDraft(state: State, projectId?: string) {
     model,
     setModel,
     reviewModel,
+    chosenReviewModel,
     setReviewModel,
   };
 }
@@ -152,6 +152,7 @@ export function Launcher({
     model,
     setModel,
     reviewModel,
+    chosenReviewModel,
     setReviewModel,
   } = useNewSessionDraft(state, projectId);
   const [modelOpen, setModelOpen] = useState(false),
@@ -233,7 +234,7 @@ export function Launcher({
         prompt: query,
         mode: projectMode,
         model,
-        reviewModel: project.scope ? undefined : reviewModel,
+        reviewModel: project.scope ? undefined : chosenReviewModel,
         sourceId: project.id === pid ? sourceId : undefined,
       });
     } finally {
@@ -497,6 +498,7 @@ export function NewSession({
     model,
     setModel,
     reviewModel,
+    chosenReviewModel,
     setReviewModel,
   } = useNewSessionDraft(state, projectId);
   const [modelOpen, setModelOpen] = useState(false),
@@ -534,7 +536,7 @@ export function NewSession({
         prompt,
         mode,
         model,
-        reviewModel: target.scope ? undefined : reviewModel,
+        reviewModel: target.scope ? undefined : chosenReviewModel,
         sourceId,
       });
     } finally {

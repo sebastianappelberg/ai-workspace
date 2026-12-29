@@ -1000,3 +1000,54 @@ test("Workspace create_session and update_session support reviewModel with undo"
   assert.equal(undone.status, 200);
   assert.deepEqual(store.require("sessions", sid).reviewModel, initialReview);
 });
+
+test("undoing a cleared review model restores it, but never over a newer choice", async (t) => {
+  const { turn, project, store, request } = setup(t);
+  const { job, act } = turn("Clear review models");
+  const original = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "medium" as const,
+  };
+  const newer = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "high" as const,
+  };
+  const cleared = async () => {
+    const created = await act("create_session", {
+      projectId: project.id,
+      prompt: "Audit with custom reviewer",
+      reviewModel: original,
+    });
+    const id = created.body.sessionId as string;
+    const change = await act("update_session", {
+      sessionId: id,
+      reviewModel: null,
+    });
+    assert.equal(change.status, 200);
+    assert.equal(store.require("sessions", id).reviewModel, undefined);
+    const action = store
+      .list("actions", { executionId: job.execution.id })
+      .find(
+        (a) => a.title.includes("review model") && a.target.sessionId === id,
+      );
+    assert.ok(action);
+    const undo = () => request(`/api/actions/${action.id}/undo`, "POST");
+    return { id, undo };
+  };
+  const untouched = await cleared();
+  assert.equal((await untouched.undo()).status, 200);
+  assert.deepEqual(
+    store.require("sessions", untouched.id).reviewModel,
+    original,
+  );
+
+  const changed = await cleared();
+  const patched = await request(`/api/sessions/${changed.id}`, "PATCH", {
+    reviewModel: newer,
+  });
+  assert.equal(patched.status, 200);
+  assert.equal((await changed.undo()).status, 409);
+  assert.deepEqual(store.require("sessions", changed.id).reviewModel, newer);
+});

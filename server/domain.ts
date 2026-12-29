@@ -133,7 +133,7 @@ export class Domain {
   constructor(store: Store) {
     this.store = store;
     this.worker = createWorkerStatus(store, { recover: () => this.recover() });
-    this.models = createModels(store);
+    this.models = createModels(store, this.worker);
     this.artifacts = createArtifacts(store, {
       registerProposal: (a, raw) => this.registerProposal?.(a, raw),
     });
@@ -229,14 +229,14 @@ export class Domain {
   applyCatalogDefaults() {
     this.models.applyCatalogDefaults();
   }
-  defaultModel(): Model {
-    return this.models.defaultModel();
+  failingLogins(owner: string): string[] {
+    return this.models.failingLogins(owner);
   }
-  defaultReviewModel(): Model {
-    return this.models.defaultReviewModel();
+  defaultModel(owner: string): Model {
+    return this.models.defaultModel(owner);
   }
-  reviewModel(s: Session): Model {
-    return this.models.reviewModel(s);
+  defaultReviewModel(owner: string): Model {
+    return this.models.defaultReviewModel(owner);
   }
   defaultAutomationModel(): Model {
     return this.models.defaultAutomationModel();

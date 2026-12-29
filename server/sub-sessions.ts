@@ -287,12 +287,18 @@ export function createSubSessions(store: Store, domain: Domain) {
       const s = domain.createSession(a.s.ownerId, {
         projectId: a.s.projectId,
         prompt: b.prompt,
-        // The acting turn's model unless the agent picks another.
-        model: b.model ?? {
-          harness: a.e.harness,
-          model: a.e.model,
-          ...(a.e.effort && { effort: a.e.effort }),
-        },
+        // Orchestration sessions default sub-sessions to the Settings default
+        // coding model so they don't pass down their orchestrator model; other
+        // sessions inherit the acting turn's model unless the agent picks another.
+        model:
+          b.model ??
+          (a.s.orchestrate
+            ? undefined
+            : {
+                harness: a.e.harness,
+                model: a.e.model,
+                ...(a.e.effort && { effort: a.e.effort }),
+              }),
         reviewModel: b.reviewModel ?? a.s.reviewModel,
         mode: childMode,
         intent: childMode === "build" ? "edit" : "discuss",

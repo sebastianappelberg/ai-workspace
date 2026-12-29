@@ -501,7 +501,7 @@ export default function App() {
   // The provider in use stands out in the quota summary: the open session's, else the default for new sessions.
   const quotaProvider =
     (view?.session.id === selected && view?.session.model.harness) ||
-    state?.settings.defaultProvider ||
+    state?.defaultModel.harness ||
     "codex";
   const quotaNow = useQuotaClock(state?.quotas);
   const snippetNames = state?.snippets ?? noSnippets;

@@ -9,9 +9,9 @@ export const proposalActions = {
   update_project:
     "{projectId,name?,instructions?,documents?,sources?,definition? (partial fields preserve omitted values),removeDefinitionFields?:[field]}",
   update_settings:
-    "{defaultProvider?,providers?,review?,automation?:{harness,model,effort},capacity?,automationsPaused?}",
+    "{defaultProvider?,balanceProviders? (new sessions and their reviewers use the provider with the most quota to spare; turn it off to always use defaultProvider),providers?,review?,automation?:{harness,model,effort},capacity?,automationsPaused?}",
   update_session:
-    "{sessionId,readOnly:false,title?,model?,reviewModel?,contextDocumentIds?}",
+    "{sessionId,readOnly:false,title?,model?,reviewModel? (null lets its next review pick one),contextDocumentIds?}",
   allow_container_engine: "{projectId,allow:boolean}",
   promote_data_on_merge: "{projectId,promote:boolean}",
   save_project_data: "{sessionId}",

@@ -68,7 +68,7 @@ test("automation models inherit independently, override and clear for future run
   });
   assert.deepEqual(run("cleared").model, next);
   assert.deepEqual(f.store.require("sessions", original.id).model, inherited);
-  assert.deepEqual(f.domain.defaultModel(), model());
+  assert.deepEqual(f.domain.defaultModel("owner"), model());
 });
 
 test("an automation created before catalogs waits and resolves on its selected provider", (t) => {

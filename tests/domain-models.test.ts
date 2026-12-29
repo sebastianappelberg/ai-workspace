@@ -1118,3 +1118,151 @@ test("queued empty-model reviews resolve from current session reviewModel withou
     review: { passed: true, findings: [], items: [] },
   });
 });
+
+/** Settings that balance, and a way to report how much a provider has used. */
+function balancing(t: Parameters<typeof setup>[0]) {
+  const f = setup(t);
+  finish(f.domain, f.domain.claim()!);
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    balanceProviders: true,
+  });
+  const report = (
+    provider: "codex" | "claude" | "antigravity",
+    usedPercent: number,
+    error?: string,
+  ) =>
+    f.store.put("quotas", {
+      ...entity(provider),
+      provider,
+      buckets: [
+        { id: provider, windows: [{ usedPercent, windowMinutes: 10080 }] },
+      ],
+      checkedAt: new Date().toISOString(),
+      error,
+    });
+  let n = 0;
+  const start = (chosen?: ReturnType<typeof model>) =>
+    f.domain.createSession("local-owner", {
+      projectId: f.project.id,
+      prompt: "Explore",
+      requestId: `balanced-${n++}`,
+      model: chosen,
+    }).model.harness;
+  const picked = () => f.domain.defaultModel("local-owner").harness;
+  return { ...f, report, start, picked };
+}
+
+test("a balanced default follows the most quota left and falls back to the chosen provider", (t) => {
+  const f = balancing(t);
+  assert.equal(f.picked(), "codex", "no quota reported");
+  f.report("codex", 60);
+  f.report("claude", 20);
+  assert.equal(f.picked(), "claude");
+  assert.equal(f.start(model("codex")), "codex", "an explicit model is kept");
+  f.report("claude", 100);
+  assert.equal(f.picked(), "codex");
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    balanceProviders: false,
+    defaultProvider: "claude",
+  });
+  assert.equal(f.picked(), "claude", "a fixed default ignores quotas");
+});
+
+test("sessions started together spread out by the quota left", (t) => {
+  const f = balancing(t);
+  f.report("codex", 40);
+  f.report("claude", 10);
+  f.report("antigravity", 70);
+  const started = Array.from({ length: 6 }, () => f.start());
+  const count = (id: string) => started.filter((h) => h === id).length;
+  assert.deepEqual(
+    [count("claude"), count("codex"), count("antigravity")],
+    [3, 2, 1],
+  );
+});
+
+test("a balanced default skips providers that are signed out or whose login fails", (t) => {
+  const f = balancing(t);
+  f.report("codex", 60);
+  f.report("claude", 0);
+  const signedIn = (claude: boolean) =>
+    f.domain.reportWorker({
+      status: "ready",
+      subscriptions: { codex: true, claude, antigravity: false },
+    });
+  signedIn(false);
+  assert.equal(f.picked(), "codex");
+  signedIn(true);
+  assert.equal(f.picked(), "claude");
+  // A run can renew an expired login, so the quota error alone is no reason.
+  f.report("claude", 0, "Claude access token has expired");
+  assert.equal(f.picked(), "claude");
+  f.start(model("claude"));
+  finish(f.domain, f.domain.claim()!, {
+    status: "failed",
+    error: "Authentication failed",
+  });
+  assert.equal(f.picked(), "codex");
+  // Signing in again lets the quota be read before any run succeeds.
+  f.report("claude", 0);
+  assert.equal(f.picked(), "claude");
+});
+
+test("while balancing, a session keeps the reviewer its first review picks, or its own", (t) => {
+  const f = balancing(t);
+  const review = { ...model("codex"), model: "codex-reviewer" };
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    review,
+  });
+  const start = (requestId: string, reviewModel?: typeof review) =>
+    f.domain.createSession("local-owner", {
+      projectId: f.project.id,
+      prompt: "Explore",
+      requestId,
+      model: model("antigravity"),
+      reviewModel,
+    });
+  const own = start("own-review", review);
+  finish(f.domain, f.domain.claim()!);
+  const session = start("balanced-review");
+  finish(f.domain, f.domain.claim()!);
+  assert.equal(session.reviewModel, undefined);
+  let n = 0;
+  const reviewed = (id: string) => {
+    f.domain.message(id, "local-owner", {
+      content: "Review this change independently.",
+      attachments: [],
+      intent: "review",
+      requestId: `balanced-review-${n++}`,
+    });
+    const job = f.domain.claim()!;
+    assert.equal(job.execution.kind, "review");
+    finish(f.domain, job, {
+      review: { passed: true, findings: [], items: [] },
+    });
+    return job.execution.model;
+  };
+  f.report("codex", 90);
+  f.report("claude", 10);
+  assert.equal(reviewed(session.id), model("claude").model);
+  assert.equal(reviewed(own.id), review.model, "its own model is kept");
+  // Later rounds keep that reviewer whatever the quotas say; another session
+  // picks by them, with the review model on the provider chosen for reviews.
+  f.report("claude", 95);
+  assert.equal(reviewed(session.id), model("claude").model);
+  assert.deepEqual(
+    f.store.require("sessions", session.id).reviewModel,
+    model("claude"),
+  );
+  const next = start("next-review");
+  finish(f.domain, f.domain.claim()!);
+  assert.equal(reviewed(next.id), review.model);
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    balanceProviders: false,
+  });
+  assert.equal(reviewed(session.id), model("claude").model);
+});

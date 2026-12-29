@@ -148,7 +148,7 @@ test("Workspace automation delegation inherits the running model with explicit c
   });
   assert.deepEqual(
     domain.session(ordinary.body.sessionId, owner).model,
-    domain.defaultModel(),
+    domain.defaultModel("local-owner"),
   );
 });
 

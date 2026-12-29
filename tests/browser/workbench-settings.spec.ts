@@ -1320,3 +1320,64 @@ test("the workspace starts on plain HTTP where notifications are unavailable", a
     page.getByText("They need HTTPS or localhost", { exact: false }),
   ).toBeVisible();
 });
+
+test("an automatic default offers new sessions the provider with the most quota left", async ({
+  page,
+  request,
+}) => {
+  const used = async (provider: string, usedPercent: number) => {
+    const response = await request.post("/api/worker/quotas", {
+      headers: { Authorization: "Bearer browser-worker" },
+      data: {
+        provider,
+        checkedAt: new Date().toISOString(),
+        buckets: [
+          { id: provider, windows: [{ usedPercent, windowMinutes: 10080 }] },
+        ],
+      },
+    });
+    expect(response.ok()).toBe(true);
+  };
+  // Far enough apart that the fixture's own running turns don't matter.
+  await used("codex", 100);
+  await used("claude", 0);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: "Agents" }).click();
+  const startWith = dialog.getByRole("combobox", {
+    name: "New sessions start with",
+  });
+  await expect(startWith).toHaveValue("codex");
+  await startWith.selectOption({ label: "Automatic (balance usage)" });
+  await dialog
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+
+  await page
+    .locator(".overview-header")
+    .getByRole("button", { name: "Start a session" })
+    .click();
+  const summary = (name: RegExp) => dialog.getByRole("button", { name });
+  await expect(summary(/^Model settings: Claude /)).toBeVisible();
+  // The offer follows the quota until the owner chooses a model.
+  await used("claude", 100);
+  await used("codex", 0);
+  await expect(summary(/^Model settings: Codex /)).toBeVisible();
+  await summary(/^Model settings: /).click();
+  await dialog
+    .getByRole("region", { name: "Coding model" })
+    .getByRole("combobox", { name: "Provider", exact: true })
+    .selectOption("claude");
+  await used("codex", 1);
+  await expect(summary(/^Model settings: Claude /)).toBeVisible();
+  // The review model is offered the same way, on its own.
+  const review = dialog
+    .getByRole("region", { name: "Review model" })
+    .getByRole("combobox", { name: "Provider", exact: true });
+  await expect(review).toHaveValue("codex");
+  await used("codex", 100);
+  await used("claude", 0);
+  await expect(review).toHaveValue("claude");
+});

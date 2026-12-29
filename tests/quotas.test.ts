@@ -20,6 +20,8 @@ import {
   quotaStale,
   quotaUpdateDelay,
   quotaWindowLabel,
+  balancedModel,
+  modelQuotaRemaining,
 } from "../shared/quotas.ts";
 
 test("quota normalization preserves actual window lengths, multiple buckets, and only public fields", () => {
@@ -458,4 +460,80 @@ test("a provider's main quota is its own, else the one its harness names, else i
   assert.equal(main("antigravity", mixed), "claude-and-gpt-models");
   assert.equal(main("codex"), undefined);
   assert.equal(mainQuotaBucket(undefined), undefined);
+});
+
+test("a model's remaining quota is its tightest applicable limit", () => {
+  const now = Date.now();
+  const quota = (
+    provider: "codex" | "claude" | "antigravity",
+    buckets: [id: string, name: string | undefined, ...used: number[]][],
+  ) => ({
+    id: provider,
+    createdAt: "",
+    updatedAt: "",
+    provider,
+    buckets: buckets.map(([id, name, ...used]) => ({
+      id,
+      name,
+      windows: used.map((usedPercent) => ({
+        usedPercent,
+        windowMinutes: 300,
+      })),
+    })),
+  });
+  const left = (q: ReturnType<typeof quota>, model: string) =>
+    modelQuotaRemaining(q, { harness: q.provider, model }, now);
+  const claude = quota("claude", [
+    ["claude", undefined, 10, 30],
+    ["claude_opus", "Opus", 80],
+  ]);
+  assert.equal(left(claude, "opus"), 20);
+  assert.equal(left(claude, "sonnet"), 70);
+  const agy = quota("antigravity", [
+    ["claude-and-gpt-models", "Claude and GPT models", 5],
+    ["gemini-models", "Gemini Models", 60],
+  ]);
+  Object.assign(agy.buckets[0], { models: ["claude", "gpt"] });
+  Object.assign(agy.buckets[1], { models: ["gemini"] });
+  assert.equal(left(agy, "gemini-4-hydrogen"), 40);
+  assert.equal(left(agy, "claude-sonnet"), 95);
+  assert.equal(left(agy, "unlisted"), 40);
+  const codex = quota("codex", [
+    ["codex", undefined, 25],
+    ["codex_spark", "GPT-Codex-Spark", 100],
+  ]);
+  assert.equal(left(codex, "gpt-codex"), 75);
+  assert.equal(left(quota("codex", []), "gpt"), undefined);
+  // A window that reset since the report counts as unused.
+  codex.buckets[0].windows = [
+    {
+      usedPercent: 100,
+      windowMinutes: 300,
+      resetsAt: new Date(now - 1000).toISOString(),
+    } as (typeof codex.buckets)[0]["windows"][0],
+  ];
+  assert.equal(left(codex, "gpt-codex"), 100);
+});
+
+test("a review weighs half a coding turn, and tests nothing", () => {
+  const quota = (provider: "codex" | "claude", usedPercent: number) => ({
+    id: provider,
+    createdAt: "",
+    updatedAt: "",
+    provider,
+    buckets: [{ id: provider, windows: [{ usedPercent, windowMinutes: 300 }] }],
+  });
+  const pick = (kind: "turn" | "review" | "test") =>
+    balancedModel(
+      [
+        { harness: "codex", model: "a" },
+        { harness: "claude", model: "b" },
+      ],
+      [quota("codex", 0), quota("claude", 47)],
+      [{ harness: "codex", kind }],
+    )?.harness;
+  // 100% over one turn is 50, over one review 67, against 53.
+  assert.equal(pick("turn"), "claude");
+  assert.equal(pick("review"), "codex");
+  assert.equal(pick("test"), "codex");
 });

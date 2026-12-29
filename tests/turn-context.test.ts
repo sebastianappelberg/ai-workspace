@@ -739,14 +739,30 @@ test("orchestrate sessions get their own focused prompt without edit, preview, o
   j.session.orchestrate = true;
   j.execution.editable = false;
   j.execution.mode = "orchestrate";
+  j.execution.harness = "claude";
+  j.execution.model = "claude-opus-4-6";
+  j.execution.effort = "medium";
   const ctx = contextFor(j, {}, {});
   assert.equal(ctx.session.orchestrate, true);
   assert.equal(ctx.execution.mode, "orchestrate");
+  assert.deepEqual(ctx.execution.model, {
+    harness: "claude",
+    model: "claude-opus-4-6",
+    effort: "medium",
+  });
+  delete j.execution.effort;
+  assert.deepEqual(contextFor(j, {}, {}).execution.model, {
+    harness: "claude",
+    model: "claude-opus-4-6",
+  });
   assert.equal(withoutRuntime(j), true);
   assert.equal(tunesEnvironment(j), false);
   const activePrompt = promptFor(j);
   assert.match(activePrompt, /dedicated orchestration session/);
   assert.match(activePrompt, /mode\?:plan\|build\|orchestrate/);
+  assert.match(activePrompt, /model\?:\{harness,model,effort\?\}/);
+  assert.match(activePrompt, /default coding model/);
+  assert.match(activePrompt, /context\.execution\.model/);
   assert.match(activePrompt, /cancel_delivery/);
   assert.match(activePrompt, /archive_self \{\}/);
   assert.match(
@@ -794,6 +810,8 @@ test("orchestrate sessions get their own focused prompt without edit, preview, o
   const planPrompt = promptFor(j);
   assert.match(planPrompt, /In this Plan turn/);
   assert.match(planPrompt, /Orchestrate mode/);
+  assert.match(planPrompt, /default coding model/);
+  assert.match(planPrompt, /context\.execution\.model/);
   assert.doesNotMatch(planPrompt, /merge_main/);
   assert.doesNotMatch(planPrompt, /archive_self/);
   assert.doesNotMatch(planPrompt, /free to merge finished sub-sessions/);

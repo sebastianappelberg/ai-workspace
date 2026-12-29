@@ -20,6 +20,10 @@ export type State = {
   sessions: ListedSession[];
   merges?: RecentMerge[];
   settings: Settings;
+  /** What new sessions start with now: Settings' default, or the balanced one. */
+  defaultModel: Model;
+  /** What a first review now would run on in a session without a review model. */
+  defaultReviewModel: Model;
   cursor: number;
   /** The application process that answered, which streams name too. */
   instance?: string;

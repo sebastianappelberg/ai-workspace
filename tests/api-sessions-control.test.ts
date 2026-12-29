@@ -641,6 +641,13 @@ test("sessions can set and update their independent review model like the coding
   assert.deepEqual((await patched.json()).reviewModel, updatedModel);
   assert.deepEqual(store.require("sessions", s.id).reviewModel, updatedModel);
 
+  // null removes the session's own, so its next review picks one.
+  const cleared = await request(`/api/sessions/${s.id}`, "PATCH", {
+    reviewModel: null,
+  });
+  assert.equal(cleared.status, 200);
+  assert.equal(store.require("sessions", s.id).reviewModel, undefined);
+
   // Changing reviewModel is refused while a turn is running.
   let job = domain.claim()!;
   if (job.session.id !== s.id) job = domain.claim()!;

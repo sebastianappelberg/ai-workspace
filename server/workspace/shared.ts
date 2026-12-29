@@ -159,6 +159,7 @@ export const projectCreate = z
 export const settingsUpdate = z
   .object({
     defaultProvider: z.enum(harnessIds).optional(),
+    balanceProviders: z.boolean().optional(),
     providers: z
       .object(perHarness(() => modelSchema.optional()))
       .strict()
@@ -332,7 +333,9 @@ export function createWorkspaceHelpers(
   function changed(owner: string, applied: Applied) {
     const value = current(owner, applied) as Record<string, unknown>;
     return Object.keys(applied.fields).filter(
-      (k) => JSON.stringify(value[k]) !== JSON.stringify(applied.fields[k]),
+      (k) =>
+        JSON.stringify(value[k] ?? null) !==
+        JSON.stringify(applied.fields[k] ?? null),
     );
   }
 

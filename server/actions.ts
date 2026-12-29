@@ -54,7 +54,8 @@ const openDeliveryStatuses: Delivery["status"][] = [
 export const sessionPatch = z.object({
   title: z.string().trim().min(1).max(100).optional(),
   model: modelSchema.optional(),
-  reviewModel: modelSchema.optional(),
+  /** null removes the session's own, so its next review picks one. */
+  reviewModel: modelSchema.nullable().optional(),
   readOnly: z.boolean().optional(),
   contextDocumentIds: z.array(idSchema).max(100).optional(),
 });
@@ -64,6 +65,7 @@ export const settingsPatch = z.object({
   review: modelSchema,
   automation: modelSchema.optional(),
   defaultProvider: z.enum(harnessIds).optional(),
+  balanceProviders: z.boolean().optional(),
   capacity: z.number().int().min(1).max(16),
   /** Stops new automation runs; runs in progress continue. */
   automationsPaused: z.boolean().optional(),
@@ -298,17 +300,10 @@ export function createActions(
     const worker = domain.workerStatus();
     const listed = automations.list(owner);
     // A later success on the same provider shows its login works again.
-    const authNotices = store
-      .providersFailingSince(owner, [
-        "%authenticat%",
-        "%unauthoriz%",
-        "%expired%token%",
-        "%refresh%token%",
-      ])
-      .map((provider) => ({
-        provider,
-        message: `${provider} authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.`,
-      }));
+    const authNotices = domain.failingLogins(owner).map((provider) => ({
+      provider,
+      message: `${provider} authentication failed in a session. Check its diagnostics and retry; sign in again if the login cannot be renewed.`,
+    }));
     return {
       projects: store.list("projects", {
         ownerId: owner,
@@ -319,6 +314,10 @@ export function createActions(
       merges: recentMerges(owner),
       cursor: store.cursor(),
       settings: store.require("settings", "settings"),
+      /** What a session started now without a model would run on. */
+      defaultModel: domain.defaultModel(owner),
+      /** The same for the first review of a session without a review model. */
+      defaultReviewModel: domain.defaultReviewModel(owner),
       harnesses: store.list("harnesses"),
       quotas: store.list("quotas"),
       github: github?.status() ?? { status: "disconnected" },
@@ -531,9 +530,11 @@ export function createActions(
         ...s,
         ...b,
         ...(b.model && { model: domain.supportedModel(b.model) }),
-        ...(b.reviewModel && {
-          reviewModel: domain.supportedModel(b.reviewModel),
-        }),
+        reviewModel: b.reviewModel
+          ? domain.supportedModel(b.reviewModel)
+          : b.reviewModel === null
+            ? undefined
+            : s.reviewModel,
         // The owner's name is final; a title still being generated is dropped.
         ...(b.title && { titlePending: undefined }),
         lastInteractionAt: now(),

@@ -542,7 +542,7 @@ export function createWorkspaceWrites(
         const previous = Object.fromEntries(
           Object.keys(patch).map((k) => [
             k,
-            k === "reviewModel" ? domain.reviewModel(s) : sRec[k],
+            k === "reviewModel" ? (s.reviewModel ?? null) : sRec[k],
           ]),
         );
         const value = actions.updateSession(owner, s.id, patch);
@@ -566,8 +566,10 @@ export function createWorkspaceWrites(
           applied: {
             kind: "session",
             id: s.id,
+            // A removed field is recorded as null: JSON would drop it, and
+            // undo would no longer see that it changed since.
             fields: Object.fromEntries(
-              Object.keys(patch).map((k) => [k, vRec[k]]),
+              Object.keys(patch).map((k) => [k, vRec[k] ?? null]),
             ),
           },
         };
@@ -616,12 +618,14 @@ export function createWorkspaceWrites(
       const settings = {
         ...stored,
         automationsPaused: !!stored.automationsPaused,
+        balanceProviders: !!stored.balanceProviders,
       };
       const next = settingsPatch.parse({
         providers: { ...settings.providers, ...b.providers },
         review: b.review ?? settings.review,
         automation: b.automation ?? settings.automation,
         defaultProvider: b.defaultProvider ?? settings.defaultProvider,
+        balanceProviders: b.balanceProviders ?? settings.balanceProviders,
         capacity: b.capacity ?? settings.capacity,
         automationsPaused: b.automationsPaused ?? settings.automationsPaused,
       });

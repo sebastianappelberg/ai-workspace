@@ -1,9 +1,14 @@
-import { harnessInfo, perHarness } from "../../shared/harnesses.ts";
+import { harnessIds, harnessInfo, perHarness } from "../../shared/harnesses.ts";
 import { supportedModel } from "../../shared/models.ts";
+import { balancedModel } from "../../shared/quotas.ts";
 import type { Execution, Model, Session } from "../../shared/types.ts";
 import { entity, type Store } from "../store.ts";
+import type { WorkerStatus } from "./worker-status.ts";
 
-export function createModels(store: Store) {
+export function createModels(
+  store: Store,
+  worker: Pick<WorkerStatus, "workerStatus">,
+) {
   function seedSettings() {
     if (!store.get("settings", "settings"))
       store.put("settings", {
@@ -111,28 +116,88 @@ export function createModels(store: Store) {
       store.put("settings", next);
   }
 
-  function defaultModel(): Model {
-    const settings = store.require("settings", "settings");
-    return settings.providers[settings.defaultProvider];
+  /** Providers whose login an agent run found refused, with no success since. */
+  function failingLogins(owner: string): string[] {
+    return store.providersFailingSince(owner, [
+      "%authenticat%",
+      "%unauthoriz%",
+      "%expired%token%",
+      "%refresh%token%",
+    ]);
   }
 
-  function defaultReviewModel(): Model {
-    return store.require("settings", "settings").review;
+  /** The one of these models to start work on now so usage stays balanced;
+   * the first where quotas don't tell. */
+  function balanced(owner: string, models: Model[]): Model {
+    const quotas = store.list("quotas");
+    const signedIn = worker.workerStatus().subscriptions;
+    // Work sent to a broken login fails without using quota, so it would
+    // attract all of it. A quota error alone is no proof: a run may renew an
+    // expired login. Once signed in again, the quota reads without an error.
+    const unread = quotas.filter((q) => q.error).map((q) => q.provider);
+    const failing = unread.length ? failingLogins(owner) : [];
+    const usable = models
+      .filter((m) => m.model.trim() && signedIn?.[m.harness] !== false)
+      .filter(
+        (m) => !(unread.includes(m.harness) && failing.includes(m.harness)),
+      );
+    const runs = (["queued", "running"] as const).flatMap((status) =>
+      store.all("executions", { status }),
+    );
+    return balancedModel(usable, quotas, runs) ?? models[0];
+  }
+
+  /** `chosen`, or while balancing, it or another provider's default model. */
+  function chosenOrBalanced(owner: string, chosen: Model): Model {
+    const { balanceProviders, providers } = store.require(
+      "settings",
+      "settings",
+    );
+    if (!balanceProviders) return chosen;
+    const others = harnessIds.filter((id) => id !== chosen.harness);
+    return balanced(owner, [chosen, ...others.map((id) => providers[id])]);
+  }
+
+  /** The model new sessions start with. */
+  function defaultModel(owner: string): Model {
+    const settings = store.require("settings", "settings");
+    return chosenOrBalanced(
+      owner,
+      settings.providers[settings.defaultProvider],
+    );
+  }
+
+  /** The model a first review runs on in a session without one of its own. */
+  function defaultReviewModel(owner: string): Model {
+    return chosenOrBalanced(
+      owner,
+      store.require("settings", "settings").review,
+    );
+  }
+
+  /** The review model a new session keeps. While balancing, only one chosen
+   * for it: otherwise its first review picks one, by the quotas then. */
+  function sessionReviewModel(chosen?: Model): Model | undefined {
+    const settings = store.require("settings", "settings");
+    const kept =
+      chosen ?? (settings.balanceProviders ? undefined : settings.review);
+    return kept && supported(kept);
   }
 
   function reviewModel(s: Session): Model {
-    return s.reviewModel ?? defaultReviewModel();
+    return s.reviewModel ?? defaultReviewModel(s.ownerId);
   }
 
-  // Once a review provider chosen before its catalog loaded resolves to a real
-  // model, persist that choice on the session so later Settings edits cannot
-  // silently move it.
+  // The first review of a session without a review model of its own settles
+  // it, so its later rounds keep one reviewer. So does the first after a
+  // provider chosen before its catalog loaded resolves to a real model: later
+  // Settings edits cannot silently move it.
   function persistResolvedReviewModel(s: Session, resolved: Model): Session {
     if (
-      !s.reviewModel ||
-      s.reviewModel.model.trim() ||
-      s.reviewModel.harness !== resolved.harness ||
-      !resolved.model.trim()
+      !resolved.model.trim() ||
+      (s.reviewModel &&
+        (s.reviewModel.model.trim() ||
+          s.reviewModel.harness !== resolved.harness))
     )
       return s;
     const updated = store.put("sessions", {
@@ -153,8 +218,10 @@ export function createModels(store: Store) {
     resolveModel,
     runModel,
     applyCatalogDefaults,
+    failingLogins,
     defaultModel,
     defaultReviewModel,
+    sessionReviewModel,
     reviewModel,
     persistResolvedReviewModel,
     defaultAutomationModel,

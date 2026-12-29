@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { harnessIds, harnessInfo } from "./harnesses.ts";
-import type { Model, ProviderQuota, QuotaWindow } from "./types.ts";
+import type { Execution, Model, ProviderQuota, QuotaWindow } from "./types.ts";
 
 export const quotaWindowSchema = z.object({
   usedPercent: z.number().min(0).max(100),
@@ -128,6 +128,71 @@ export function quotaResetIn(
   if (hours) return rest ? `${hours}h ${rest}m` : `${hours}h`;
   return `${rest}m`;
 }
+type Bucket = ProviderQuota["buckets"][number];
+/** Whether a bucket limits a model: its provider's own (id equal to the
+ * provider), one whose name the model's id contains, or its model group's. */
+const limits = (bucket: Bucket, model: Pick<Model, "harness" | "model">) => {
+  const id = model.model.toLowerCase(),
+    words = id.split(/[^a-z0-9]+/);
+  return (
+    bucket.id === model.harness ||
+    (!!bucket.name && id.includes(bucket.name.toLowerCase())) ||
+    !!bucket.models?.some((m) => words.includes(m))
+  );
+};
+
+/**
+ * Percent of its tightest limit a model has left, by the last report however
+ * old; a window that has reset since counts as unused. Undefined when nothing
+ * was reported. The main bucket stands in where none applies to the model.
+ */
+export function modelQuotaRemaining(
+  quota: ProviderQuota | undefined,
+  model: Pick<Model, "harness" | "model">,
+  now = Date.now(),
+): number | undefined {
+  if (quota?.provider !== model.harness) return undefined;
+  const main = mainQuotaBucket(quota);
+  let buckets = quota.buckets.filter((b) => limits(b, model));
+  if (!buckets.length && main) buckets = [main];
+  const left = buckets.flatMap((b) =>
+    b.windows.map((w) => quotaRemaining(w, now) ?? 100),
+  );
+  return left.length ? Math.min(...left) : undefined;
+}
+
+/** Roughly how much quota a run uses, next to a coding turn. Pre-merge tests
+ * run no model. */
+const runWeight = (kind: Execution["kind"]) =>
+  kind === "test" ? 0 : kind === "review" ? 0.5 : 1;
+
+/**
+ * The model to start new work on so usage stays balanced: the one with the
+ * most quota left for the runs already queued or running on its provider.
+ * Quotas are read only every few minutes, so counting those runs is what
+ * spreads work started in one burst. The first model wins a tie; undefined
+ * when no model has a reported quota.
+ */
+export function balancedModel(
+  models: Model[],
+  quotas: ProviderQuota[],
+  runs: Pick<Execution, "harness" | "kind">[],
+  now = Date.now(),
+): Model | undefined {
+  let best: Model | undefined,
+    most = -1;
+  for (const model of models) {
+    const quota = quotas.find((q) => q.provider === model.harness);
+    const left = modelQuotaRemaining(quota, model, now);
+    if (left === undefined) continue;
+    const load = runs
+      .filter((r) => r.harness === model.harness)
+      .reduce((sum, r) => sum + runWeight(r.kind), 0);
+    const share = left / (1 + load);
+    if (share > most) [best, most] = [model, share];
+  }
+  return best;
+}
 /**
  * When a limited model can run again: the latest reset of the exhausted
  * windows that apply to it. A bucket applies to every model of its provider
@@ -141,16 +206,9 @@ export function limitResetAt(
   now = Date.now(),
 ): string | undefined {
   if (quota?.provider !== model.harness) return undefined;
-  const id = model.model.toLowerCase(),
-    words = id.split(/[^a-z0-9]+/);
   let latest = now;
   for (const bucket of quota.buckets) {
-    if (
-      bucket.id !== model.harness &&
-      !(bucket.name && id.includes(bucket.name.toLowerCase())) &&
-      !bucket.models?.some((m) => words.includes(m))
-    )
-      continue;
+    if (!limits(bucket, model)) continue;
     for (const window of bucket.windows) {
       const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN;
       if (window.usedPercent >= 100 && resetsAt > latest) latest = resetsAt;

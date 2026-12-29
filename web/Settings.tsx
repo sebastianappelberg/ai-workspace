@@ -234,6 +234,7 @@ export function SettingsDialog({
               review: settings.review,
               automation: settings.automation,
               defaultProvider: settings.defaultProvider,
+              balanceProviders: !!settings.balanceProviders,
               capacity: settings.capacity,
               automationsPaused: !!settings.automationsPaused,
             });
@@ -411,14 +412,22 @@ export function SettingsDialog({
               <label>
                 New sessions start with
                 <Select
-                  value={settings.defaultProvider}
+                  value={
+                    settings.balanceProviders
+                      ? "balanced"
+                      : settings.defaultProvider
+                  }
                   onChange={(e) =>
                     setSettings({
                       ...settings,
-                      defaultProvider: e.target.value as Model["harness"],
+                      balanceProviders: e.target.value === "balanced",
+                      ...(e.target.value !== "balanced" && {
+                        defaultProvider: e.target.value as Model["harness"],
+                      }),
                     })
                   }
                 >
+                  <option value="balanced">Automatic (balance usage)</option>
                   {harnessIds.map((id) => (
                     <option key={id} value={id}>
                       {harnessInfo[id].name} default
@@ -426,6 +435,14 @@ export function SettingsDialog({
                   ))}
                 </Select>
               </label>
+              {settings.balanceProviders && (
+                <p className="hint">
+                  Each new session starts with the default model of the provider
+                  with the most quota left, spread over the turns already
+                  running or waiting. Independent reviews are balanced the same
+                  way.
+                </p>
+              )}
               {harnessIds.map((provider) => (
                 <section key={provider} className="settings-group">
                   <h4>{harnessInfo[provider].name} default</h4>
@@ -445,8 +462,9 @@ export function SettingsDialog({
               <section className="settings-group">
                 <h4>Independent review</h4>
                 <p className="hint">
-                  New sessions start with this review model. Existing sessions
-                  keep their selection.
+                  {settings.balanceProviders
+                    ? "A session's first review picks the provider, and later reviews keep it, unless you choose a review model for the session. This provider uses this model, any other its default."
+                    : "New sessions start with this review model. Existing sessions keep their selection."}
                 </p>
                 <ModelFields
                   catalogs={state.harnesses}

@@ -162,7 +162,7 @@ export function Workbench({
     : canOrchestrate
       ? ["plan", "build", "orchestrate"]
       : ["plan", "build"];
-  const sessionReview = s.reviewModel ?? state.settings.review;
+  const sessionReview = s.reviewModel ?? state.defaultReviewModel;
   const reviewModel = pendingReviewModel ?? sessionReview;
   const reviewModelSaving = !!pendingReviewModel;
   const [memory, setMemory] = useState<WorkbenchMemory>(() => {

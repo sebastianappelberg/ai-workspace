@@ -858,6 +858,235 @@ test("sub-sessions inherit the parent review model unless overridden", (t) => {
   assert.deepEqual(child2.reviewModel, explicitReview);
 });
 
+test("a sub-session's reviews are balanced like its parent's", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+  f.store.put("settings", {
+    ...f.store.require("settings", "settings"),
+    balanceProviders: true,
+  });
+  const orch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Orchestrate work",
+    requestId: "orch-balanced-review",
+    mode: "orchestrate",
+    typed: true,
+  });
+  const started = f.call(f.claim(orch.id), "start", { prompt: "Build child" });
+  assert.equal(
+    f.store.require("sessions", String(started.result.sessionId)).reviewModel,
+    undefined,
+  );
+});
+
+test("orchestration sessions default sub-sessions to the default coding model while non-orchestrate sessions inherit their turn model", (t) => {
+  const f = setup(t);
+  f.finish(f.claim(f.parent.id));
+  const defaultCoding = f.domain.defaultModel("owner");
+  const orchModel = {
+    harness: "claude" as const,
+    model: "claude-opus-4-6",
+    effort: "medium" as const,
+  };
+  const orchReview = {
+    harness: "claude" as const,
+    model: "claude-sonnet-4-6",
+    effort: "low" as const,
+  };
+  const otherModel = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "xhigh" as const,
+  };
+  const explicitReview = {
+    harness: "codex" as const,
+    model: "gpt-5.4",
+    effort: "high" as const,
+  };
+  assert.notDeepEqual(orchModel, defaultCoding);
+
+  const orch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Orchestrate work",
+    requestId: "orch-default-model",
+    mode: "orchestrate",
+    model: orchModel,
+    reviewModel: orchReview,
+    typed: true,
+  });
+  const orchTurn = f.claim(orch.id);
+  assert.equal(orchTurn.execution.harness, orchModel.harness);
+  assert.equal(orchTurn.execution.model, orchModel.model);
+  assert.equal(orchTurn.execution.effort, orchModel.effort);
+
+  const buildChild = f.store.require(
+    "sessions",
+    String(
+      f.call(orchTurn, "start", { prompt: "Build child" }).result.sessionId,
+    ),
+  );
+  assert.deepEqual(buildChild.model, defaultCoding);
+  assert.deepEqual(buildChild.reviewModel, orchReview);
+
+  const planChild = f.store.require(
+    "sessions",
+    String(
+      f.call(orchTurn, "start", { prompt: "Plan child", mode: "plan" }).result
+        .sessionId,
+    ),
+  );
+  assert.deepEqual(planChild.model, defaultCoding);
+  assert.deepEqual(planChild.reviewModel, orchReview);
+
+  const nestedOrch = f.store.require(
+    "sessions",
+    String(
+      f.call(orchTurn, "start", {
+        prompt: "Nested orchestrator",
+        mode: "orchestrate",
+      }).result.sessionId,
+    ),
+  );
+  assert.equal(nestedOrch.orchestrate, true);
+  assert.deepEqual(nestedOrch.model, defaultCoding);
+  assert.deepEqual(nestedOrch.reviewModel, orchReview);
+
+  const ownModelChild = f.store.require(
+    "sessions",
+    String(
+      f.call(orchTurn, "start", {
+        prompt: "Use orchestrator model",
+        model: orchModel,
+      }).result.sessionId,
+    ),
+  );
+  assert.deepEqual(ownModelChild.model, orchModel);
+  assert.deepEqual(ownModelChild.reviewModel, orchReview);
+
+  const overriddenChild = f.store.require(
+    "sessions",
+    String(
+      f.call(orchTurn, "start", {
+        prompt: "Use explicit models",
+        model: otherModel,
+        reviewModel: explicitReview,
+      }).result.sessionId,
+    ),
+  );
+  assert.deepEqual(overriddenChild.model, otherModel);
+  assert.deepEqual(overriddenChild.reviewModel, explicitReview);
+  f.finish(orchTurn);
+  for (const child of [
+    buildChild,
+    planChild,
+    nestedOrch,
+    ownModelChild,
+    overriddenChild,
+  ])
+    f.finish(f.claim(child.id));
+
+  // Plan turn inside an orchestration session also defaults to the coding model.
+  f.domain.message(orch.id, "owner", {
+    content: "Plan another child",
+    attachments: [],
+    requestId: "orch-plan-model",
+    mode: "plan",
+    typed: true,
+  });
+  const orchPlanTurn = f.claim(orch.id);
+  assert.equal(orchPlanTurn.execution.mode, "plan");
+  const planFromOrchSession = f.store.require(
+    "sessions",
+    String(
+      f.call(orchPlanTurn, "start", { prompt: "Sub-plan" }).result.sessionId,
+    ),
+  );
+  assert.deepEqual(planFromOrchSession.model, defaultCoding);
+  f.finish(orchPlanTurn);
+  f.finish(f.claim(planFromOrchSession.id));
+
+  // Automation running in orchestrate mode follows the same rule.
+  f.store.put("automations", {
+    id: "auto-1",
+    ownerId: "owner",
+    projectId: f.project.id,
+    name: "Auto orchestrate",
+    enabled: true,
+    trigger: { kind: "manual.run" },
+    action: { prompt: "Automated orchestration", mode: "orchestrate" },
+    grant: "build",
+    limits: { concurrent: 1, perDay: 5, maxDepth: 1 },
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  const autoOrch = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Automated orchestration",
+    requestId: "auto-orch-default-model",
+    mode: "orchestrate",
+    intent: "discuss",
+    model: orchModel,
+    origin: {
+      kind: "automation",
+      automationId: "auto-1",
+      runId: "r1",
+      grant: "build",
+      depth: 1,
+    },
+  });
+  const autoTurn = f.claim(autoOrch.id);
+  const autoChild = f.store.require(
+    "sessions",
+    String(
+      f.call(autoTurn, "start", { prompt: "Auto worker" }).result.sessionId,
+    ),
+  );
+  assert.deepEqual(autoChild.model, defaultCoding);
+  const autoExplicitChild = f.store.require(
+    "sessions",
+    String(
+      f.call(autoTurn, "start", {
+        prompt: "Auto explicit worker",
+        model: otherModel,
+      }).result.sessionId,
+    ),
+  );
+  assert.deepEqual(autoExplicitChild.model, otherModel);
+  f.finish(autoTurn);
+  f.finish(f.claim(autoChild.id));
+  f.finish(f.claim(autoExplicitChild.id));
+
+  // Regular non-orchestrate Build sessions still inherit the acting turn's model.
+  const regular = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "Regular build",
+    requestId: "regular-build-model",
+    mode: "build",
+    model: orchModel,
+    typed: true,
+  });
+  const regularTurn = f.claim(regular.id);
+  const regularChild = f.store.require(
+    "sessions",
+    String(
+      f.call(regularTurn, "start", { prompt: "Inherited build child" }).result
+        .sessionId,
+    ),
+  );
+  assert.deepEqual(regularChild.model, orchModel);
+  const regularOverrideChild = f.store.require(
+    "sessions",
+    String(
+      f.call(regularTurn, "start", {
+        prompt: "Overridden build child",
+        model: otherModel,
+      }).result.sessionId,
+    ),
+  );
+  assert.deepEqual(regularOverrideChild.model, otherModel);
+  f.finish(regularTurn);
+});
+
 test("dedicated orchestration sessions run read-only, keep discuss intent, guard conversions and refuse direct delivery or shell", (t) => {
   const f = setup(t);
   const ws = f.domain.workspace("owner");

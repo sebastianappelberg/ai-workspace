@@ -257,6 +257,7 @@ export function createWorkspaceReads(helpers: WorkspaceHelpers) {
           review: state.settings.review,
           automation: state.settings.automation,
           defaultProvider: state.settings.defaultProvider,
+          balanceProviders: !!state.settings.balanceProviders,
           capacity: state.settings.capacity,
         },
         models: state.harnesses.map((h) => ({
