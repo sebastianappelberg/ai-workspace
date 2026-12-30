@@ -216,16 +216,23 @@ export interface Session extends Entity {
    */
   toParent?: boolean;
   /**
-   * The session's latest turn, queued or claimed, is an automation run's work
-   * (`causeOf` its origin): that it simply finished alerts nobody.
-   */
-  automated?: boolean;
-  /**
    * The execution of the session's latest turn, queued or claimed, when it
-   * answers a message the owner typed: they hear when it finishes, even while
-   * an await an earlier turn set (`awaiting.executionId`) still stands.
+   * answers a message the owner typed or continues that job after its await
+   * (`Message.ownerJob`): they hear when it finishes, even while an await an
+   * earlier turn set (`awaiting.executionId`) still stands. Any other turn
+   * that simply finished alerts nobody.
    */
   typedTurn?: string;
+  /** Stop or manual control paused it, on purpose, so that alerts nobody. */
+  stopped?: boolean;
+  /** The run a provider limit ended when it paused the session. */
+  limitedRun?: string;
+  /**
+   * That pause was left to the provider's one notice (`LimitNotice`), as the
+   * session resumes by itself; or it no longer does, such as under a read-only
+   * lock set since, which alerts the owner on its own.
+   */
+  limited?: "resumes" | "held";
   /**
    * The session's latest turn, queued or claimed, reports other sessions'
    * outcomes back to it. Those outcomes already alerted the owner, so its end
@@ -259,8 +266,7 @@ export interface RecentMerge {
   sessionId: string;
   title: string;
   mergedAt: string;
-  /** The parent's continuation tells the owner about it (`Delivery`). */
-  toParent?: boolean;
+  parentId?: string;
 }
 /** How far an automation's runs may go: each level allows the ones before it. */
 export const grants = [
@@ -362,6 +368,8 @@ export interface Message extends Entity {
    * not a feature that writes requests for them (such as Make operable).
    */
   typed?: true;
+  /** Its turn carries on, after an await, a job the owner typed. */
+  ownerJob?: true;
   /** Asked from another session: the session the owner was viewing. */
   focus?: { sessionId: string };
   /** Written by the parent session's agent through its sessions tool, not the owner. */
@@ -534,6 +542,8 @@ export interface Execution extends Entity {
   /** The turn ended asking the owner a question. */
   question?: boolean;
   retryAt?: string;
+  /** `retryAt` is when the provider's limit resets, not the hourly retry. */
+  resetKnown?: boolean;
   /**
    * How long provider limits have made this work wait, in milliseconds: every
    * limit's wait up to its `retryAt`, this one included, since someone last
@@ -1118,6 +1128,28 @@ export interface PushNotice extends Entity {
   delivered: string[];
   attempts: number;
   nextAttemptAt: string;
+  /** Its body with `{when}` where the device writes this time as its own. */
+  timed?: { at: string; body: string };
+}
+/**
+ * What the owner was last told about a provider's limit that paused sessions
+ * which resume by themselves: one record per owner and provider, which push
+ * and browser tabs both follow (server/limit-notices.ts).
+ */
+export interface LimitNotice extends Entity {
+  ownerId: string;
+  provider: Provider;
+  /** Collecting paused sessions until then, to tell the owner once. */
+  dueAt?: string;
+  /** When the owner was last told, and what. */
+  sentAt?: string;
+  sessions?: number;
+  /** When the last with a known reset resumes; absent when none is known. */
+  resetAt?: string;
+  /** Some have no known reset and retry hourly. */
+  unknown?: boolean;
+  /** Others resume well before `resetAt`. */
+  staggered?: boolean;
 }
 /**
  * Work the workbench starts by itself when a signal arrives (shared/signals.ts).
@@ -1229,6 +1261,7 @@ export interface Tables extends ConnectionTables {
   repositoryCreations: RepositoryCreation;
   pushSubscriptions: PushSubscription;
   pushes: PushNotice;
+  limitNotices: LimitNotice;
   automations: Automation;
   runs: AutomationRun;
   snippets: Snippet;

@@ -19,7 +19,6 @@ import {
 } from "../delivery-machine.ts";
 import { releasedLease, renewLease } from "../leases.ts";
 import { turnStateSchema, type TurnState } from "../protocol.ts";
-import { causeOf } from "../signals.ts";
 import { entity, now, type Store } from "../store.ts";
 import type { Artifacts } from "./artifacts.ts";
 import type { Deliveries } from "./deliveries.ts";
@@ -61,7 +60,7 @@ export interface TurnsDeps {
     Sessions,
     "session" | "ensureContinuable" | "touch" | "archive" | "archiveSelfBlocker"
   >;
-  reports: Pick<Reports, "awaitedTurn" | "wakeParent">;
+  reports: Pick<Reports, "awaitedTurn" | "turnMarks" | "wakeParent">;
   landing: Pick<Landing, "land" | "behind" | "catchUp">;
   deliveries: Pick<
     Deliveries,
@@ -135,12 +134,8 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       s.writer !== "handoff"
     ) {
       // The first queued turn runs next; later ones wait behind it.
-      if (s.status !== "queued") {
-        s.reportTurn = m.origin?.kind === "report" || undefined;
-        s.toParent = deps.reports.awaitedTurn(s, execution, m);
-        s.automated = !!causeOf(execution.origin) || undefined;
-        s.typedTurn = m.typed && execution.id;
-      }
+      if (s.status !== "queued")
+        Object.assign(s, deps.reports.turnMarks(s, execution, m));
       s.status = "queued";
       store.put("sessions", s);
     }
@@ -200,6 +195,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       interruptRequested: false,
       error: undefined,
       retryAt: undefined,
+      resetKnown: undefined,
       resumeHeld: undefined,
       limitWaitMs: automatic ? limitWait(store, e) : undefined,
       leaseToken: undefined,
@@ -366,13 +362,15 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         delivery?.mode === "merge_main"
           ? delivery.mainRevision
           : store.require("environments", s.id).baseRevision;
-      const retryAt =
-        result.status === "paused" && result.retryAt
-          ? pauseRetryAt(
-              { retryAt: result.retryAt, resetAt: result.resetAt },
-              limitResetAt(store.get("quotas", e.harness), e),
-            )
-          : undefined;
+      const limited = result.status === "paused" && !!result.retryAt;
+      const quotaReset =
+        limited && limitResetAt(store.get("quotas", e.harness), e);
+      const retryAt = limited
+        ? pauseRetryAt(
+            { retryAt: result.retryAt!, resetAt: result.resetAt },
+            quotaReset || undefined,
+          )
+        : undefined;
       store.put("executions", {
         ...e,
         status: result.status,
@@ -396,6 +394,9 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         question: result.question || undefined,
         ...releasedLease,
         retryAt,
+        resetKnown:
+          (limited && (retryAt === result.resetAt || retryAt === quotaReset)) ||
+          undefined,
         ...(retryAt && {
           limitWaitMs:
             (e.limitWaitMs ?? 0) +
@@ -433,6 +434,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       });
       s.activeExecutionId = undefined;
       s.writer = s.writer === "handoff" ? "handoff" : null;
+      s.limitedRun = limited ? id : undefined;
       // The parent may have started awaiting this turn while it ran.
       s.toParent = deps.reports.awaitedTurn(
         s,
@@ -639,8 +641,9 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         store.put("executions", { ...e, interruptRequested: true });
       }
       s.status = "paused";
+      s.stopped = true;
       // Stopping a session also stops the reports and the await it asked
-      // for: its sub-sessions' turns then end telling the owner instead.
+      // for: its sub-sessions then speak for themselves.
       s.followUpsCancelledAt = now();
       s.awaiting = undefined;
       if (handoff) {

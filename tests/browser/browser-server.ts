@@ -553,6 +553,14 @@ app.get("/api/test/preview-starts/:id", (c) =>
 );
 // Simulate a worker completion for one disposable session without draining
 // unrelated sessions used by other browser journeys.
+/** Sends the provider limit notices still collecting sessions, as their minute ends. */
+app.post("/api/test/limit-notices", (c) => {
+  for (const n of store.all("limitNotices"))
+    if (n.dueAt)
+      store.put("limitNotices", { ...n, dueAt: new Date(0).toISOString() });
+  app.limitNotices.run();
+  return c.json({ ok: true });
+});
 app.post("/api/test/review-step", async (c) => {
   const {
     sessionId,
@@ -571,6 +579,8 @@ app.post("/api/test/review-step", async (c) => {
     artifacts,
     upstream,
     baseRevision,
+    retryAt,
+    resetAt,
   } = await c.req.json();
   const session = domain.session(sessionId, "local-owner");
   const execution = store
@@ -611,6 +621,8 @@ app.post("/api/test/review-step", async (c) => {
     output: output ?? (review ? JSON.stringify(review) : "Fixture completed"),
     error,
     question,
+    retryAt,
+    resetAt,
     conflictPaths,
     reusedReviewId,
     reviewCarried,

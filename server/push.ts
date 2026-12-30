@@ -23,10 +23,15 @@ import type {
   PushNotice,
   PushSubscription,
 } from "../shared/types.ts";
-import { sessionLink, turnTag } from "../shared/notifications.ts";
+import {
+  mergeNotification,
+  sessionLink,
+  turnTag,
+} from "../shared/notifications.ts";
 import { operationsLink, operationsTag } from "../contract/operations.ts";
 import { linkedProjects } from "./connections/index.ts";
 import type { Signal } from "../shared/signals.ts";
+import type { Domain } from "./domain.ts";
 import { deliverySignal, signals } from "./signals.ts";
 
 const b64 = (data: Uint8Array) => Buffer.from(data).toString("base64url");
@@ -207,6 +212,7 @@ export interface PushMessage {
   url: string;
   sessionId?: string;
   projectId?: string;
+  timed?: PushNotice["timed"];
 }
 export type PushResult =
   | { status: "sent" }
@@ -233,9 +239,19 @@ export const presenceSchema = z.object({
 export { deliverySignal };
 type Notice = Pick<
   PushNotice,
-  "ownerId" | "sessionId" | "projectId" | "title" | "body" | "tag" | "url"
+  | "ownerId"
+  | "sessionId"
+  | "projectId"
+  | "title"
+  | "body"
+  | "tag"
+  | "url"
+  | "timed"
 >;
-/** The push a signal sends the owner, or none. */
+/**
+ * The push a signal sends the owner, or none. Automations read the summary
+ * too, so good news that needs nobody keeps one and is left out here.
+ */
 export function pushFor(
   store: Pick<Store, "get" | "all">,
   signal: Signal,
@@ -253,6 +269,8 @@ export function pushFor(
         ? store.get("sessions", signal.sessionId)
         : undefined;
       if (!session) return;
+      if (signal.kind === "delivery.merged" && !mergeNotification(session))
+        return;
       return {
         ownerId: session.ownerId,
         sessionId: session.id,
@@ -263,7 +281,6 @@ export function pushFor(
       };
     }
     case "ops.check_down":
-    case "ops.check_recovered":
     case "ops.connection_blocked":
     case "ops.production_failed": {
       // One signal per linked project, and one push per resource: the first
@@ -308,7 +325,7 @@ export function pushFor(
           url: "/",
         };
       }
-      // Connection approvals wait for a passkey. Its outcome later replaces
+      // Connection approvals wait for a passkey. A failure later replaces
       // this notice, under the same tag.
       const b = store.get("approvals", signal.facts.approvalId);
       if (!b) return;
@@ -322,6 +339,7 @@ export function pushFor(
       };
     }
     case "approval.finished": {
+      if (signal.facts.status === "done") return;
       const b = store.get("approvals", signal.facts.approvalId);
       if (!b) return;
       return {
@@ -344,6 +362,7 @@ export function pushFor(
  */
 export function createPush(
   store: Store,
+  domain: Pick<Domain, "limitPaused">,
   config: { dataDir: string; origin: string },
   fetcher: typeof fetch = fetch,
 ) {
@@ -415,10 +434,19 @@ export function createPush(
   // transaction that raised it, if the owner has a subscription. Wording is
   // the signal's summary (shared/notifications.ts, shared/ci.ts and
   // contract/operations.ts); tags keep one notice per session or check.
+  // It subscribes after the automations: one that gives up its limited run
+  // holds it, and only then does that pause need the owner.
   signals(store).subscribe("notify", (signal) => {
+    if (signal.kind === "turn.needs_owner" && signal.sessionId) {
+      const s = store.get("sessions", signal.sessionId);
+      if (s?.status === "paused" && domain.limitPaused(s)) return;
+    }
     const notice = pushFor(store, signal);
+    if (notice) queue(notice);
+  });
+  /** Queues a notice for the owner's devices, in the caller's transaction. */
+  function queue(notice: Notice) {
     if (
-      !notice ||
       !store.list("pushSubscriptions", { ownerId: notice.ownerId, limit: 1 })
         .length
     )
@@ -431,7 +459,7 @@ export function createPush(
       nextAttemptAt: now(),
     });
     wake();
-  });
+  }
 
   async function deliver(notice: PushNotice) {
     const message: PushMessage = {
@@ -441,6 +469,7 @@ export function createPush(
       url: notice.url,
       sessionId: notice.sessionId,
       projectId: notice.projectId,
+      timed: notice.timed,
     };
     const delivered = [...notice.delivered];
     let retry = false;
@@ -591,6 +620,7 @@ export function createPush(
       record(subscription, result);
       return result;
     },
+    queue,
     drain,
     stop: () => clearTimeout(retry),
   };

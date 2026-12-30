@@ -19,7 +19,6 @@ import {
 } from "../contract/operations.ts";
 import {
   deliveryNotification,
-  mergeNotification,
   turnNotification,
 } from "../shared/notifications.ts";
 import { ciHeadline } from "../shared/ci.ts";
@@ -74,7 +73,7 @@ export function causeOf(origin: Origin | undefined): Signal["cause"] {
 /**
  * A session's turn stopped: its active execution ended, or it stopped being
  * busy. One signal per stop, whether or not anyone is told; `summary` is what
- * the owner is told, when they are.
+ * the owner is told, when they are and no provider's limit notice covers it.
  */
 export const sessionSignals: Derivation<"sessions"> = (before, after, view) => {
   const endedId =
@@ -221,21 +220,19 @@ export const deliverySignals: Derivation<"deliveries"> = (
   if (before?.status === after.status) return [];
   // A merge usually archives its session, which turn notices leave out, and
   // its notice is how the owner finds it again to continue.
-  if (after.status === "merged") {
-    const summary = mergeNotification(after);
+  if (after.status === "merged")
     return [
       {
         kind: "delivery.merged",
         ...common,
         dedupeKey: `merged:${after.id}`,
-        ...(summary && { summary }),
+        ...(!after.toParent && { summary: "Merged" }),
         facts: {
           ...facts,
           ...(after.revision && { revision: after.revision }),
         },
       },
     ];
-  }
   const summary = deliveryNotification(
     before?.status,
     deliverySignal(view, after),

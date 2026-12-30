@@ -158,7 +158,7 @@ test("the VAPID key is created once, privately, and signs for the push service's
 
 test("turn notifications follow busy sessions that stop where the owner is needed", () => {
   assert.equal(
-    turnNotification("working", { status: "idle" }),
+    turnNotification("working", { status: "idle", typedTurn: "e" }),
     "Turn finished",
   );
   assert.equal(
@@ -192,14 +192,14 @@ test("turn notifications follow busy sessions that stop where the owner is neede
     );
 });
 
-test("a session still awaiting, or an automation's work, alerts only when it needs the owner", () => {
+test("only a job the owner typed alerts when it finishes, and a pause that is expected never does", () => {
   const awaiting = {
     sessionIds: ["child"],
     requestedAt: "",
     executionId: "e",
     mode: "build" as const,
   };
-  for (const quiet of [{ awaiting }, { automated: true }]) {
+  for (const quiet of [{ awaiting }, {}]) {
     assert.equal(
       turnNotification("working", { status: "idle", ...quiet }),
       undefined,
@@ -211,15 +211,22 @@ test("a session still awaiting, or an automation's work, alerts only when it nee
       );
   }
   // The owner's own message to a waiting session is answered as usual, but
-  // not by the turn that set the await, nor when an automation did the work.
+  // not by the turn that set the await.
   const finished = (fields: object) =>
     turnNotification("working", { status: "idle", ...fields });
   assert.equal(finished({ awaiting, typedTurn: "later" }), "Turn finished");
   assert.equal(finished({ awaiting, typedTurn: "e" }), undefined);
-  assert.equal(
-    finished({ awaiting, typedTurn: "later", automated: true }),
-    undefined,
-  );
+  // Stopped on purpose, or resuming by itself.
+  for (const expected of [{ stopped: true }, { limited: "resumes" as const }]) {
+    assert.equal(
+      turnNotification("working", { status: "paused", ...expected }),
+      undefined,
+    );
+    assert.equal(
+      turnNotification("working", { status: "question", ...expected }),
+      "Agent has a question",
+    );
+  }
 });
 
 test("an awaited delivery's outcomes are left to the parent's continuation", () => {
@@ -264,7 +271,7 @@ test("an awaited delivery's outcomes are left to the parent's continuation", () 
   assert.equal(skipped("review", { ownsLastTurn: false }), "Review ready");
   assert.equal(skipped("review", { toParent: undefined }), "Review ready");
   assert.equal(mergeNotification({}), "Merged");
-  assert.equal(mergeNotification({ toParent: true }), undefined);
+  assert.equal(mergeNotification({ parentId: "p" }), undefined);
 });
 
 test("a delivery's step leaves the alert to the delivery, unless it needs the owner", () => {
@@ -298,6 +305,7 @@ test("a delivery's step leaves the alert to the delivery, unless it needs the ow
   assert.equal(
     turnNotification("working", {
       status: "idle",
+      typedTurn: "e",
       delivery: { status: "blocked", ownsLastTurn: false },
     }),
     "Turn finished",
@@ -305,6 +313,7 @@ test("a delivery's step leaves the alert to the delivery, unless it needs the ow
   assert.equal(
     turnNotification("working", {
       status: "idle",
+      typedTurn: "e",
       delivery: delivery("owner_review"),
     }),
     "Turn finished",
@@ -412,6 +421,7 @@ function setup(
       projectId: project.id,
       prompt: "Discuss",
       requestId: "initial",
+      typed: true,
     });
   const browser = createECDH("prime256v1");
   browser.generateKeys();
@@ -497,6 +507,7 @@ test("a turn that stops pushes to the owner's devices, and nothing else does", a
     content: "Continue",
     attachments: [],
     requestId: "second",
+    typed: true,
   });
   const second = domain.claim()!;
   await settle();
@@ -575,6 +586,7 @@ test("a report-back turn pushes nothing, while the owner's turns around it still
     content: "Continue",
     attachments: [],
     requestId: "owner-turn",
+    typed: true,
   });
   report();
   assert.equal(
@@ -587,6 +599,7 @@ test("a report-back turn pushes nothing, while the owner's turns around it still
     content: "And again",
     attachments: [],
     requestId: "owner-turn-2",
+    typed: true,
   });
   assert.deepEqual(await run("succeeded"), [], "the report between is quiet");
   assert.deepEqual(await run("succeeded"), ["Turn finished"]);
@@ -948,6 +961,7 @@ test("a merge sends one alert per outcome, and none while it retries", async (t)
     content: "Why did that fail?",
     attachments: [],
     requestId: "ask",
+    typed: true,
   });
   finish();
   await settle();
@@ -1003,6 +1017,7 @@ test("a follow-up turn on an open draft PR reports its own end, not a failed del
     attachments: [],
     requestId: "follow-up",
     mode: "build",
+    typed: true,
   });
   const turn = domain.claim()!;
   assert.equal(turn.execution.editable, true);

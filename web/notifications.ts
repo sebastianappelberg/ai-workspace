@@ -1,8 +1,13 @@
 import { useSyncExternalStore } from "react";
-import type { ListedSession, RecentMerge } from "../shared/types.ts";
+import type { ListedSession } from "../shared/types.ts";
+import type { State } from "./app-types.ts";
 import {
   deliveryNotification,
+  heldNotification,
+  limitNotification,
+  limitTag,
   mergeNotification,
+  resetMoment,
   turnNotification,
   turnTag,
 } from "../shared/notifications.ts";
@@ -76,17 +81,28 @@ const focusedSession = () =>
 export function turnWatcher(open: (id: string) => void) {
   opener = open;
   let previous: Map<string, ListedSession> | undefined,
-    merged: Set<string> | undefined;
+    merged: Set<string> | undefined,
+    limits: Set<string> | undefined;
   const show = (id: string, title: string, body: string, updatedAt: string) => {
-    if (focusedSession() === id) return;
-    void claim(id, body, updatedAt).then((mine) => {
+    if (focusedSession() !== id)
+      notify(id, turnTag(id), title, body, updatedAt, () => open(id));
+  };
+  const notify = (
+    key: string,
+    tag: string,
+    title: string,
+    body: string,
+    updatedAt: string,
+    clicked?: () => void,
+  ) => {
+    void claim(key, body, updatedAt).then((mine) => {
       if (!mine) return;
       try {
-        // One notification per session: later turns replace it.
-        const n = new Notification(title, { body, tag: turnTag(id) });
+        // One notification per tag: later ones replace it.
+        const n = new Notification(title, { body, tag });
         n.onclick = () => {
           window.focus();
-          open(id);
+          clicked?.();
           n.close();
         };
       } catch {
@@ -94,17 +110,24 @@ export function turnWatcher(open: (id: string) => void) {
       }
     });
   };
-  return (sessions: ListedSession[], merges: RecentMerge[] = []) => {
+  return ({
+    sessions,
+    merges = [],
+    limitNotices = [],
+  }: Pick<State, "sessions" | "merges" | "limitNotices">) => {
     const before = previous,
-      mergedBefore = merged;
+      mergedBefore = merged,
+      limitsBefore = limits;
     previous = new Map(sessions.map((s) => [s.id, s]));
     merged = new Set(merges.map((m) => m.mergedAt + m.sessionId));
+    limits = new Set(limitNotices.map((n) => n.id + n.sentAt));
     // Push notifications replace these in a browser that receives them.
     if (!before || current !== "on" || push === "on") return;
     for (const s of sessions) {
       const was = before.get(s.id);
       const body =
         turnNotification(was?.status, s) ??
+        heldNotification(was, s) ??
         (s.delivery &&
           was &&
           was.delivery?.status !== s.delivery.status &&
@@ -115,6 +138,22 @@ export function turnWatcher(open: (id: string) => void) {
       const body = mergeNotification(m);
       if (body && !mergedBefore?.has(m.mergedAt + m.sessionId))
         show(m.sessionId, m.title, body, m.mergedAt);
+    }
+    for (const n of limitNotices) {
+      // A tab that was away longer than claims are kept can't tell whether
+      // another showed it, and it is old news by then.
+      if (
+        !n.sentAt ||
+        limitsBefore?.has(n.id + n.sentAt) ||
+        Date.now() - Date.parse(n.sentAt) >= shownFor
+      )
+        continue;
+      const { title, body } = limitNotification(
+        n,
+        n.resetAt && resetMoment(n.resetAt),
+      );
+      const tag = limitTag(n.provider);
+      notify(tag, tag, title, body, n.sentAt);
     }
   };
 }

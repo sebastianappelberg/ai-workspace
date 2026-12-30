@@ -13,6 +13,7 @@ import {
 import { entity, now, type Store } from "../store.ts";
 import {
   awaitedByParent,
+  answersOwner,
   awaitedLimitMs,
   awaitedRequest,
   clip,
@@ -149,9 +150,17 @@ export function createReports(
       .filter((x): x is Session => !!x);
     if (!subs.every((x) => subSessionStopped(x))) return;
     store.transaction(() => {
+      const awaiter = store.get("executions", w.executionId);
+      const ownerJob =
+        !!awaiter && answersOwner(store.get("messages", awaiter.messageId));
       const current = store.put("sessions", {
         ...parent,
         awaiting: undefined,
+        // The turn that awaits still runs: its continuation, queued already,
+        // completes the job, so its own end is no news.
+        ...(parent.activeExecutionId === w.executionId && {
+          typedTurn: undefined,
+        }),
       });
       if (
         current.archivedAt ||
@@ -167,6 +176,7 @@ export function createReports(
         content: [awaitedRequest, ...reports.map((r) => r.detail)].join("\n\n"),
         reports,
         report: true,
+        ...(ownerJob && { ownerJob }),
         attachments: [],
         state: "queued",
         intent: w.mode === "build" ? "edit" : "discuss",
@@ -294,11 +304,27 @@ export function createReports(
   /**
    * Whether the parent awaits this turn of `s`, so the parent's continuation,
    * not this turn's end, tells the owner: the sub-session's own turns that
-   * the owner didn't type there, not a delivery's steps.
+   * the owner didn't ask for there, not a delivery's steps.
    */
   function awaitedTurn(s: Session, e: Execution, m?: Message) {
-    if (!s.parentId || e.kind !== "turn" || e.deliveryId || m?.typed) return;
+    if (!s.parentId || e.kind !== "turn" || e.deliveryId || answersOwner(m))
+      return;
     return awaitedByParent(store, s) || undefined;
+  }
+
+  /**
+   * What a session's alerts read of its latest turn (shared/notifications.ts),
+   * set whenever another turn becomes the latest.
+   */
+  function turnMarks(s: Session, e: Execution, m?: Message) {
+    return {
+      reportTurn: m?.origin?.kind === "report" || undefined,
+      toParent: awaitedTurn(s, e, m),
+      typedTurn: answersOwner(m) ? e.id : undefined,
+      stopped: undefined,
+      limitedRun: undefined,
+      limited: undefined,
+    } satisfies Partial<Session>;
   }
 
   /**
@@ -322,7 +348,21 @@ export function createReports(
           `Await only this session's own sub-sessions; “${sub.title}” is not one`,
           409,
         );
-      const current = store.require("sessions", parent.id);
+      let current = store.require("sessions", parent.id);
+      // Replacing the await of a job the owner typed takes that job over.
+      const replaced =
+        current.awaiting &&
+        store.get("executions", current.awaiting.executionId);
+      const asked = store.get("messages", e.messageId);
+      if (
+        replaced &&
+        asked &&
+        !answersOwner(asked) &&
+        answersOwner(store.get("messages", replaced.messageId))
+      ) {
+        store.put("messages", { ...asked, ownerJob: true });
+        current = { ...current, typedTurn: e.id };
+      }
       if (subs.every((x) => subSessionStopped(x))) {
         store.put("sessions", { ...current, awaiting: undefined });
         return false;
@@ -348,6 +388,7 @@ export function createReports(
   return {
     reportToOrigin,
     awaitedTurn,
+    turnMarks,
     awaitSubSessions,
     wakeParent,
     reportToWorkspace,

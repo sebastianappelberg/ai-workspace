@@ -8,6 +8,7 @@ import type {
   Model,
   Project,
   ProviderQuota,
+  LimitNotice,
   RecentMerge,
   SessionView,
   Settings,
@@ -19,6 +20,8 @@ export type State = {
   projects: Project[];
   sessions: ListedSession[];
   merges?: RecentMerge[];
+  /** What the owner was last told about each provider's limit. */
+  limitNotices?: LimitNotice[];
   settings: Settings;
   /** What new sessions start with now: Settings' default, or the balanced one. */
   defaultModel: Model;

@@ -92,24 +92,22 @@ test("a run of newer preview builds can't hide a Worker's failed production buil
   );
 });
 
-/** The api Worker's production check, and pushes since a point. */
+/** The api Worker's production check, and its recoveries in the activity feed. */
 const apiProduction = async (w: Workbench, projectId: string) =>
   (await w.owned(`/api/projects/${projectId}/operations`)).body.signals.find(
     (s: any) => s.checkId === "production",
   );
 
-const recoveries = (w: Workbench, from: number) =>
-  w.store
-    .all("pushes")
-    .slice(from)
-    .filter((p) => !/failed/.test(p.body));
+const recoveries = (w: Workbench) =>
+  w.store.all("opsActivity").filter((a) => a.kind === "deployment.recovered")
+    .length;
 
 test("a failure older than the build list is read stays until something newer deploys", async (t) => {
   const w = await workbench(t);
   w.subscribe();
   const { api } = await connectAll(w);
   assert.equal((await apiProduction(w, api.id))?.state, "degraded");
-  const before = w.store.all("pushes").length;
+  const before = recoveries(w);
   // More newer previews than the runner reads: the failure is out of reach.
   const preview = w.cf.workerBuilds["tag-api"].find(
     (b) => b.build_uuid === "b4",
@@ -125,7 +123,7 @@ test("a failure older than the build list is read stays until something newer de
   w.due();
   await w.pump();
   assert.equal((await apiProduction(w, api.id))?.state, "degraded");
-  assert.deepEqual(recoveries(w, before), [], "No false recovery");
+  assert.equal(recoveries(w), before, "No false recovery");
   // A newer production deployment is what recovers it.
   w.cf.workerDeployments.api.unshift({
     id: "wd-3",
@@ -136,7 +134,7 @@ test("a failure older than the build list is read stays until something newer de
   w.due();
   await w.pump();
   assert.equal((await apiProduction(w, api.id))?.state, "ok");
-  assert.equal(recoveries(w, before).length, 1);
+  assert.equal(recoveries(w), before + 1);
 });
 
 test("losing builds access keeps a failed production build failed", async (t) => {
@@ -144,14 +142,14 @@ test("losing builds access keeps a failed production build failed", async (t) =>
   w.subscribe();
   const { api } = await connectAll(w);
   assert.equal((await apiProduction(w, api.id))?.state, "degraded");
-  const before = w.store.all("pushes").length;
+  const before = recoveries(w);
   w.cf.refuse.add("builds");
   w.due();
   await w.pump();
   const [worker] = platformOf(w, api.id);
   assert.deepEqual(worker.platform?.missing, ["builds"]);
   assert.equal((await apiProduction(w, api.id))?.state, "degraded");
-  assert.deepEqual(recoveries(w, before), [], "No false recovery");
+  assert.equal(recoveries(w), before, "No false recovery");
 });
 
 test("a backlog of queued production builds still fits one report", async (t) => {
@@ -443,7 +441,7 @@ test("deployments and domains show per project, with failures pushed once", asyn
       .sessionId,
     session.id,
   );
-  // A later build that goes live recovers it, with one push.
+  // A later build that goes live recovers it, which alerts nobody.
   w.cf.pagesDeployments.site.unshift({
     ...w.cf.pagesDeployments.site[1],
     id: "dep-fixed",
@@ -458,8 +456,11 @@ test("deployments and domains show per project, with failures pushed once", asyn
     "ok",
   );
   assert.ok(
-    pushes().some((p) => /production deployment is live again on site/.test(p)),
+    after.activity.some((a: any) =>
+      /production deployment is live again on site/.test(a.title),
+    ),
   );
+  assert.ok(!pushes().some((p) => /live again/.test(p)));
   assert.equal(
     pushes().filter((p) => p.startsWith("site: Latest production build failed"))
       .length,

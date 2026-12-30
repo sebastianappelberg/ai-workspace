@@ -202,7 +202,7 @@ test("each process's token reaches only its own routes", async () => {
   assert.equal(owned.status, 401);
 });
 
-test("a site goes down after two failures, recovers after one success from down twice, and alerts once each way", async () => {
+test("a site goes down after two failures, recovers after one success from down twice, and alerts only that it is down", async () => {
   const t = setup();
   t.store.put("pushSubscriptions", {
     id: "device",
@@ -231,7 +231,7 @@ test("a site goes down after two failures, recovers after one success from down 
   assert.equal(state(), "down", "One success isn't recovery");
   await reportProbe(t, true);
   assert.equal(state(), "ok");
-  assert.equal(pushes().at(-1), "Reachable recovered on example.com.");
+  assert.equal(pushes().length, 1, "Its recovery needs nobody");
   const notice = t.store.all("pushes").at(-1)!;
   assert.equal(notice.sessionId, undefined);
   assert.equal(notice.url, `/?project=${t.project.id}&panel=operations`);

@@ -454,7 +454,7 @@ export function useWorkbenchSync({
         (next) => {
           setState(next);
           stateInstance.current = next.instance;
-          watchTurns.current(next.sessions, next.merges);
+          watchTurns.current(next);
           covered.state = next.cursor;
           snapshots.current.state = Math.max(
             snapshots.current.state,

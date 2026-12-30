@@ -23,6 +23,7 @@ import {
   type Config,
 } from "./auth.ts";
 import { installSetup } from "./setup.ts";
+import { createLimitNotices } from "./limit-notices.ts";
 import { createPush } from "./push.ts";
 import { WorkerGateway, type Gateway } from "./gateway.ts";
 import type { GitHubConnection } from "./github.ts";
@@ -212,7 +213,8 @@ export function createApp(
   const workspace = createWorkspace(store, domain, actions);
   const subSessions = createSubSessions(store, domain);
   const approvals = createApprovals([workspace.approvals, actions.approvals]);
-  const push = createPush(store, config, fetcher);
+  const push = createPush(store, domain, config, fetcher);
+  const limitNotices = createLimitNotices(store, domain, push.queue);
   registerRoutes(app, {
     store,
     config,
@@ -235,5 +237,5 @@ export function createApp(
   );
   // The server's recovery runs on this Domain: automations installed the
   // schedule tick on it (server/recovery.ts).
-  return Object.assign(app, { hostNotice, domain });
+  return Object.assign(app, { hostNotice, domain, limitNotices });
 }

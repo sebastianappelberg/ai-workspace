@@ -913,8 +913,8 @@ function NotificationSettings() {
     <section className="settings-section notification-settings">
       <h3>Notifications</h3>
       <p className="hint">
-        Notifies you in this browser when an agent turn ends while you are not
-        looking at its session.
+        Notifies you in this browser when work you asked for finishes or
+        something needs you, while you are not looking at its session.
       </p>
       <label className="checkbox">
         <input
@@ -923,7 +923,7 @@ function NotificationSettings() {
           disabled={status === "unsupported" || status === "blocked"}
           onChange={(e) => void setTurnNotifications(e.target.checked)}
         />
-        Notify when a turn finishes, asks a question or stops
+        Notify when work finishes or needs you
       </label>
       {status === "blocked" && (
         <p className="hint warning">
@@ -942,7 +942,7 @@ function NotificationSettings() {
   );
 }
 
-/** Push notifications for the same turns, even with no workspace tab open. */
+/** Push notifications for the same news, even with no workspace tab open. */
 function PushSettings() {
   const status = usePush(),
     [push, setPushState] = useState<{

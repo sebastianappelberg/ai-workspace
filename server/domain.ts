@@ -450,6 +450,14 @@ export class Domain {
   awaitingLimit(s: Session) {
     return this.scheduler.awaitingLimit(s);
   }
+  /** Whether its latest pause is a provider limit it resumes from by itself. */
+  limitPaused(s: Session) {
+    return this.scheduler.limitPaused(s);
+  }
+  /** Whether that pause is a provider limit, but it waits for Resume. */
+  limitHeld(s: Session) {
+    return this.scheduler.limitHeld(s);
+  }
   resumeLimited() {
     this.scheduler.resumeLimited();
   }

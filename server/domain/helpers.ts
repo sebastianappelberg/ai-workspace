@@ -342,6 +342,10 @@ export function lastStep(store: Store, d: Delivery) {
   })[0];
 }
 
+/** Whether a turn on this message answers the owner, or carries on such a job. */
+export const answersOwner = (m?: Pick<Message, "typed" | "ownerJob">) =>
+  !!(m?.typed || m?.ownerJob);
+
 /** Whether a session's parent awaits it now. */
 export function awaitedByParent(
   store: Store,

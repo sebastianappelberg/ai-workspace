@@ -88,13 +88,13 @@ test("a Build turn starts a sub-session that acts for the parent and talks to th
     title: f.parent.title,
   });
   f.finish(turn);
-  // Not awaited, its turn tells the owner and wakes nobody.
+  // Not awaited, its turn wakes nobody; an agent asked, so it ends quietly.
   const work = f.claim(child.id);
   assert.equal(work.session.toParent, undefined);
   f.finish(work, "Step 1 is built");
   assert.equal(
     turnNotification("working", f.store.require("sessions", child.id)),
-    "Turn finished",
+    undefined,
   );
   assert.equal(f.queued(f.parent.id).length, 0);
 });
@@ -252,7 +252,7 @@ test("an await ends on a delivery's outcome or an archive, and Stop cancels it",
     ["archived"],
   );
   f.finish(f.claim(f.parent.id));
-  // Stop cancels an await: the sub-session then tells the owner itself.
+  // Stop cancels an await: nothing continues it.
   const stopping = (() => {
     f.domain.message(f.parent.id, "owner", {
       content: "Step 1 again",
@@ -275,7 +275,7 @@ test("an await ends on a delivery's outcome or an archive, and Stop cancels it",
   assert.equal(f.queued(f.parent.id).length, 0);
   assert.equal(
     turnNotification("working", f.store.require("sessions", third)),
-    "Turn finished",
+    undefined,
   );
 });
 
@@ -431,9 +431,123 @@ test("a waiting parent's reply to the owner's own message alerts, unless it awai
   assert.deepEqual(heard(f.parent.id), [["turn.finished", "Turn finished"]]);
 });
 
+test("only the continuation that completes a job the owner typed alerts, however often it awaits", (t) => {
+  const f = setup(t);
+  const heard = told(f);
+  const finished = (sessionId: string) =>
+    heard(sessionId).filter(([kind]) => kind === "turn.finished");
+  const start = (job: Job) => {
+    const { sessionId } = f.call(job, "start", { prompt: "A step" }).result;
+    f.call(job, "await", { sessionIds: [sessionId] });
+    return String(sessionId);
+  };
+  const quiet = [["turn.finished", undefined]],
+    loud = [["turn.finished", "Turn finished"]];
+  // The owner typed the parent's first message.
+  let turn = f.claim(f.parent.id);
+  let child = start(turn);
+  f.finish(turn);
+  assert.deepEqual(finished(f.parent.id), quiet);
+  for (let i = 0; i < 2; i++) {
+    f.finish(f.claim(child));
+    turn = f.claim(f.parent.id);
+    child = start(turn);
+    heard(f.parent.id);
+    f.finish(turn);
+    assert.deepEqual(finished(f.parent.id), quiet, "it awaits again");
+  }
+  // An agent's message in between ends quietly, and the job still alerts.
+  f.domain.message(f.parent.id, "owner", {
+    content: "Also this",
+    attachments: [],
+    requestId: "agent",
+    mode: "build",
+    intent: "edit",
+    fromSession: { sessionId: "above" },
+  });
+  f.finish(f.claim(child));
+  const [mine, continuation] = [f.claim(f.parent.id), f.queued(f.parent.id)];
+  assert.equal(continuation.length, 1);
+  f.finish(mine);
+  assert.deepEqual(finished(f.parent.id), quiet, "the job goes on");
+  f.finish(f.claim(f.parent.id));
+  assert.deepEqual(finished(f.parent.id), loud);
+
+  // One an agent started ends quietly, with or without an await.
+  const agents = f.domain.createSession("owner", {
+    projectId: f.project.id,
+    prompt: "From an agent",
+    requestId: "agents",
+    mode: "build",
+    intent: "edit",
+    fromSession: { sessionId: "above" },
+  }).id;
+  turn = f.claim(agents);
+  child = start(turn);
+  f.finish(turn);
+  f.finish(f.claim(child));
+  heard(agents);
+  f.finish(f.claim(agents));
+  assert.deepEqual(finished(agents), quiet);
+});
+
+test("an agent's turn that replaces the await of the owner's job completes it", (t) => {
+  for (const stopped of [false, true]) {
+    const f = setup(t);
+    const heard = told(f);
+    const turn = f.claim(f.parent.id);
+    const start = () =>
+      String(f.call(turn, "start", { prompt: "A step" }).result.sessionId);
+    const [a, b] = [start(), start()];
+    f.call(turn, "await", { sessionIds: [a, b] });
+    f.finish(turn);
+    f.finish(f.claim(a));
+    const work = f.claim(b);
+    f.domain.message(f.parent.id, "owner", {
+      content: "Only wait for one",
+      attachments: [],
+      requestId: "agent",
+      mode: "build",
+      intent: "edit",
+      fromSession: { sessionId: "above" },
+    });
+    const agents = f.claim(f.parent.id);
+    f.call(agents, "await", { sessionIds: [stopped ? a : b] });
+    heard(f.parent.id);
+    f.finish(agents);
+    const ended = heard(f.parent.id);
+    if (!stopped) {
+      assert.deepEqual(ended, [["turn.finished", undefined]]);
+      f.finish(work);
+      heard(f.parent.id);
+      f.finish(f.claim(f.parent.id));
+      assert.deepEqual(heard(f.parent.id), [
+        ["turn.finished", "Turn finished"],
+      ]);
+    } else assert.deepEqual(ended, [["turn.finished", "Turn finished"]]);
+  }
+});
+
+test("a turn whose awaited work stops before it ends leaves the news to its continuation", (t) => {
+  const f = setup(t);
+  const heard = told(f);
+  const turn = f.claim(f.parent.id);
+  const child = String(
+    f.call(turn, "start", { prompt: "Step 1" }).result.sessionId,
+  );
+  f.call(turn, "await", { sessionIds: [child] });
+  f.finish(f.claim(child));
+  heard(f.parent.id);
+  f.finish(turn);
+  assert.deepEqual(heard(f.parent.id), [["turn.finished", undefined]]);
+  f.finish(f.claim(f.parent.id));
+  assert.deepEqual(heard(f.parent.id), [["turn.finished", "Turn finished"]]);
+});
+
 test("an awaited sub-session's delivery leaves its outcome to the parent, also the last to stop", (t) => {
   const outcomes = {
-    merged: "Merged",
+    // A sub-session's merge alerts nobody, whoever asked for it.
+    merged: undefined,
     draft: "Draft PR ready",
     blocked: "Draft PR failed",
     // A failed review stops it from inside its own step's transaction.
@@ -442,7 +556,7 @@ test("an awaited sub-session's delivery leaves its outcome to the parent, also t
   // What a tab says that last saw the review running. Unless a stopped
   // delivery speaks for it, that is the review's end, as ever.
   const skippedTo = {
-    merged: "Review ready",
+    merged: undefined,
     draft: "Review ready",
     blocked: "Draft PR failed",
     review: "Draft PR failed",
@@ -514,11 +628,15 @@ test("an awaited sub-session's delivery leaves its outcome to the parent, also t
     assert.equal(f.queued(f.parent.id).length, how.await && !how.stop ? 1 : 0);
     const tab =
       outcome === "merged"
-        ? mergeNotification(after)
+        ? mergeNotification(s)
         : deliveryNotification("ready", deliverySignal(f.store, after), s);
+    const quiet = how.await && !how.stop && !how.owner;
     const push = heard(child).filter(([kind]) => kind!.startsWith("delivery."));
     assert.equal(push.length, 1, "the signal is raised either way");
-    assert.equal(push[0][1], tab, "push and tabs agree");
+    // Automations still read what happened to a merge no push tells.
+    if (outcome !== "merged")
+      assert.equal(push[0][1], tab, "push and tabs agree");
+    else assert.equal(push[0][1], quiet ? undefined : "Merged");
     const actions = createActions(f.store, f.domain, {} as Gateway);
     const skipped = () => {
       const listed = actions
@@ -530,7 +648,6 @@ test("an awaited sub-session's delivery leaves its outcome to the parent, also t
           deliveryNotification("reviewing", listed.delivery, listed))
       );
     };
-    const quiet = how.await && !how.stop && !how.owner;
     const late = quiet ? undefined : skippedTo[outcome];
     assert.equal(skipped(), late, `${outcome}, a tab that skipped to it`);
     if (outcome === "draft") {
@@ -542,7 +659,7 @@ test("an awaited sub-session's delivery leaves its outcome to the parent, also t
   };
   for (const [outcome, notice] of Object.entries(outcomes) as [
     keyof typeof outcomes,
-    string,
+    string | undefined,
   ][]) {
     assert.equal(deliver(outcome, { await: true }), undefined, outcome);
     assert.equal(deliver(outcome, {}), notice, `${outcome}, never awaited`);

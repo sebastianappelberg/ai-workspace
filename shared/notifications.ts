@@ -1,6 +1,8 @@
+import { harnessInfo } from "./harnesses.ts";
 import type {
   Delivery,
   DeliverySignal,
+  LimitNotice,
   Session,
   SessionStatus,
 } from "./types.ts";
@@ -39,8 +41,8 @@ const published = new Set<Delivery["status"]>([
  * What to tell the owner when a session moved from `was` to its current
  * status, or nothing: only a busy session that stopped where it needs them,
  * unless its delivery's own notification, the reported sessions' own
- * notifications or a coming continuation cover this turn, or an automation's
- * work simply finished.
+ * notifications or a coming continuation cover this turn, work the owner
+ * didn't type simply finished, or the pause was asked for or ends by itself.
  */
 export function turnNotification(
   was: SessionStatus | undefined,
@@ -51,8 +53,9 @@ export function turnNotification(
     | "reportTurn"
     | "toParent"
     | "awaiting"
-    | "automated"
     | "typedTurn"
+    | "stopped"
+    | "limited"
   > & {
     delivery?: Pick<DeliverySignal, "status" | "ownsLastTurn"> &
       Partial<Pick<DeliverySignal, "toParent">>;
@@ -65,14 +68,16 @@ export function turnNotification(
   // An awaited sub-session's turn is told by its parent's continuation, but a
   // question or a pause waits on the owner, so it alerts them itself.
   if (s.toParent && !waitsOnOwner.has(s.status)) return;
-  // A session still awaiting its sub-sessions continues by itself, and that
-  // turn's end is the news, unless this turn answered the owner's own message
-  // while an earlier turn's await stood; an automation's work reports only
-  // what needs the owner. A question, a review, a failure or a pause still
-  // alerts.
-  const answersOwner = !!s.typedTurn && s.typedTurn !== s.awaiting?.executionId;
-  if (s.status === "idle" && ((s.awaiting && !answersOwner) || s.automated))
+  // Finishing is news only when it completes a job the owner typed: not what
+  // an agent or an automation started, and not a turn that awaits, whose
+  // continuation completes it. A question, a review, a failure or a pause
+  // still alerts.
+  if (
+    s.status === "idle" &&
+    (!s.typedTurn || s.typedTurn === s.awaiting?.executionId)
+  )
     return;
+  if (s.status === "paused" && (s.stopped || s.limited === "resumes")) return;
   // The parent's continuation tells an awaited delivery's outcome, whatever
   // its status is by the time a tab looks.
   if (
@@ -83,6 +88,17 @@ export function turnNotification(
     return;
   return turnEnded[s.status];
 }
+/**
+ * What to tell the owner when a session whose pause was left to its provider's
+ * limit notice stops resuming by itself, such as under a read-only lock.
+ */
+export const heldNotification = (
+  was: Pick<Session, "limited"> | undefined,
+  s: Pick<Session, "limited">,
+): string | undefined =>
+  was?.limited === "resumes" && s.limited === "held"
+    ? turnEnded.paused
+    : undefined;
 /**
  * What to tell the owner when a delivery moved from `was` to its current
  * status, or nothing. An automatic retry never reaches `blocked` first, so it
@@ -112,11 +128,52 @@ export function deliveryNotification(
 }
 /**
  * What to tell the owner when a session's delivery merged, whether or not that
- * archived the session, or nothing when its parent's continuation tells them.
+ * archived the session. A sub-session's merge is a step of its parent's work.
  */
 export const mergeNotification = (
-  d: Pick<DeliverySignal, "toParent">,
-): string | undefined => (d.toParent ? undefined : "Merged");
+  s: Pick<Session, "parentId">,
+): string | undefined => (s.parentId ? undefined : "Merged");
+/**
+ * What to tell the owner about a provider's limit. `when` is its reset as the
+ * reader's device writes it (`resetMoment`): the server doesn't know their
+ * time zone, so a push carries a gap the service worker fills in.
+ */
+export function limitNotification(
+  n: Pick<
+    LimitNotice,
+    "provider" | "sessions" | "resetAt" | "unknown" | "staggered"
+  >,
+  when = "when it resets",
+) {
+  const one = n.sessions === 1;
+  return {
+    title: `${harnessInfo[n.provider].name} limit reached`,
+    body: `${n.sessions} ${one ? "session" : "sessions"} paused. ${one ? "It resumes by itself" : "They resume by themselves"}${
+      !n.resetAt
+        ? ": the reset time is unknown, so the workbench retries every hour."
+        : n.unknown
+          ? `, some ${when}. The other resets are unknown, so the workbench retries every hour.`
+          : n.staggered
+            ? `, the last ${when}.`
+            : ` ${when}.`
+    }`,
+  };
+}
+/** A time on this device, with its day unless that is today (as in public/sw.js). */
+export function resetMoment(at: string, now = new Date()) {
+  const date = new Date(at),
+    time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (date.toDateString() === now.toDateString()) return `at ${time}`;
+  const day = date.toLocaleDateString([], {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+  return `on ${day} at ${time}`;
+}
+/** One notification per provider: a later one replaces it. */
+export const limitTag = (provider: LimitNotice["provider"]) =>
+  `limit:${provider}`;
 /** One notification per session: later turns replace it. */
 export const turnTag = (sessionId: string) => `turn:${sessionId}`;
 /** Opens the session in the workspace (web/notifications.ts reads it). */

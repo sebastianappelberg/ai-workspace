@@ -1127,7 +1127,7 @@ test("turn notifications fire only for sessions the owner is not looking at", as
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("tab", { name: "Notifications" }).click();
   const toggle = page.getByRole("checkbox", {
-    name: "Notify when a turn finishes, asks a question or stops",
+    name: "Notify when work finishes or needs you",
   });
   await expect(toggle).not.toBeChecked();
   await toggle.check();
@@ -1207,6 +1207,44 @@ test("turn notifications fire only for sessions the owner is not looking at", as
     await quiet(tab);
   }
   expect(await finished()).toHaveLength(2);
+
+  // A provider limit pausing several sessions is told once, in one tab, and
+  // not for each session.
+  const resetAt = new Date(Date.now() + 3 * 3600_000).toISOString();
+  for (const session of [watched, background]) {
+    await request.post(`/api/sessions/${session.id}/messages`, {
+      headers,
+      data: { content: "Go on", mode: "build", requestId: "limited" },
+    });
+    await step(session.id, { status: "paused", retryAt: resetAt, resetAt });
+  }
+  const paused = async () =>
+    [
+      ...(await shown()),
+      ...(await other.evaluate(() =>
+        (window as any).shown.map(({ title, body, tag }: any) => ({
+          title,
+          body,
+          tag,
+        })),
+      )),
+    ].filter(({ body }) => /paused/i.test(body));
+  expect(await paused()).toEqual([]);
+  expect(
+    (await request.post("/api/test/limit-notices", { headers })).ok(),
+  ).toBe(true);
+  await expect.poll(async () => (await paused()).length).toBe(1);
+  for (const tab of [page, other]) {
+    await delivered(tab, request);
+    await quiet(tab);
+  }
+  const [limit, ...repeated] = await paused();
+  expect(repeated).toEqual([]);
+  expect(limit.title).toMatch(/ limit reached$/);
+  expect(limit.tag).toMatch(/^limit:/);
+  expect(limit.body).toMatch(
+    /^2 sessions paused\. They resume by themselves (at|on) .*\d/,
+  );
   await other.close();
 
   // Clicking a notification opens its session.
@@ -1313,7 +1351,7 @@ test("the workspace starts on plain HTTP where notifications are unavailable", a
   await page.getByRole("tab", { name: "Notifications" }).click();
   await expect(
     page.getByRole("checkbox", {
-      name: "Notify when a turn finishes, asks a question or stops",
+      name: "Notify when work finishes or needs you",
     }),
   ).toBeDisabled();
   await expect(

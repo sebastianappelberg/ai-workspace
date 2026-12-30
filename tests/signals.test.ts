@@ -48,10 +48,18 @@ test("sessions: one signal per stopped turn, told to the owner only when they're
     [
       "finished",
       session({ activeExecutionId: "e" }),
-      session({ status: "idle" }),
+      session({ status: "idle", typedTurn: "e" }),
       ended("succeeded"),
       "turn.finished",
       "Turn finished",
+    ],
+    [
+      "finished what the owner didn't type",
+      session({ activeExecutionId: "e" }),
+      session({ status: "idle" }),
+      ended("succeeded"),
+      "turn.finished",
+      undefined,
     ],
     [
       "question",
@@ -475,6 +483,19 @@ test("resources, connections and batches", () => {
     tag: "ops:c:batch:b",
     url: "/?project=p&panel=operations",
   });
+  // How it ended is a push only when some of it failed; the signal is
+  // raised, and says what happened, either way.
+  for (const [status, pushed] of [
+    ["done", false],
+    ["partial", true],
+    ["failed", true],
+  ] as const) {
+    const b = { ...proposed(agent), status } as any;
+    const [ended] = batchSignals({ ...b, status: "running" }, b, view());
+    assert.equal(ended.kind, "approval.finished");
+    assert.ok(ended.summary);
+    assert.equal(!!pushFor(view({ approvals: [b] }), ended), pushed, status);
+  }
 });
 
 test("emit needs a transaction, and a failing subscriber leaves the others and the change alone", () => {
@@ -553,6 +574,19 @@ test("a resource two projects link to raises a signal in each and pushes once", 
   assert.equal(notices[0].projectId, "p");
   assert.equal(notices[0].title, "shop.example", "Named for the resource");
   assert.equal(notices[0].body, "Reachable is down on shop.example.");
+  // Its recovery is raised for automations, but nobody has to hear it.
+  const recovered = resourceSignals(down, resource, store);
+  assert.deepEqual(
+    recovered.map((s) => [s.kind, s.summary]),
+    [
+      ["ops.check_recovered", "Reachable recovered on shop.example."],
+      ["ops.check_recovered", "Reachable recovered on shop.example."],
+    ],
+  );
+  assert.deepEqual(
+    recovered.flatMap((s) => pushFor(store, s) ?? []),
+    [],
+  );
   store.close();
 });
 

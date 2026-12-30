@@ -238,9 +238,9 @@ export function createActions(
   }
   /**
    * The owner's active sessions, each with its open delivery if it has one. A
-   * delivery that ended is not listed, so when its last step was the session's
-   * latest turn and the parent's continuation tells its outcome, the session
-   * says so itself.
+   * delivery that ended is not listed, so when its last step was a
+   * sub-session's latest turn and its outcome, such as a merge, isn't told
+   * there, the session says so itself.
    */
   function listedSessions(owner: string): ListedSession[] {
     const open = new Map(
@@ -265,7 +265,8 @@ export function createActions(
               limit: 1,
             })
           : [];
-        return ended?.toParent && deliverySignal(store, ended).ownsLastTurn
+        return (ended?.toParent || ended?.status === "merged") &&
+          deliverySignal(store, ended).ownsLastTurn
           ? { ...s, toParent: true }
           : s;
       });
@@ -282,7 +283,7 @@ export function createActions(
                 sessionId: s.id,
                 title: s.title,
                 mergedAt: d.mergedAt,
-                ...(d.toParent && { toParent: true }),
+                ...(s.parentId && { parentId: s.parentId }),
               },
             ]
           : [];
@@ -312,6 +313,9 @@ export function createActions(
       }),
       sessions: listedSessions(owner),
       merges: recentMerges(owner),
+      limitNotices: store
+        .all("limitNotices", { ownerId: owner })
+        .filter((n) => n.sentAt),
       cursor: store.cursor(),
       settings: store.require("settings", "settings"),
       /** What a session started now without a model would run on. */

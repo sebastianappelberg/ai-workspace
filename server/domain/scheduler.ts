@@ -43,7 +43,7 @@ export interface SchedulerDeps {
     "resolveModel" | "runModel" | "reviewModel" | "persistResolvedReviewModel"
   >;
   environment: Pick<EnvironmentDomain, "followFor">;
-  reports: Pick<Reports, "awaitedTurn" | "wakeParent">;
+  reports: Pick<Reports, "turnMarks" | "wakeParent">;
   conversation: Pick<Conversation, "conversation">;
   deliveries: Pick<
     Deliveries,
@@ -208,9 +208,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         const paused = store.put("sessions", {
           ...s,
           status: "paused",
-          reportTurn: askedMessage?.origin?.kind === "report" || undefined,
-          automated: !!causeOf(e.origin) || undefined,
-          typedTurn: askedMessage?.typed && e.id,
+          ...deps.reports.turnMarks(s, e, askedMessage),
         });
         store.event("execution.paused", { id: e.id }, s.projectId, s.id);
         // A delivery step that never ran ends its cycle here.
@@ -266,10 +264,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
         status: "working",
         writer: "agent",
         activeExecutionId: e.id,
-        reportTurn: asked?.origin?.kind === "report" || undefined,
-        toParent: deps.reports.awaitedTurn(s, e, asked),
-        automated: !!causeOf(e.origin) || undefined,
-        typedTurn: asked?.typed && e.id,
+        ...deps.reports.turnMarks(s, e, asked),
       });
       store.event("execution.started", publicExecution(e), s.projectId, s.id);
       const p = store.require("projects", s.projectId);
@@ -320,12 +315,8 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     return null;
   }
 
-  /**
-   * The runs a provider limit paused in this session that resume by themselves
-   * once their retryAt passes. Automations keep a run's place for as long as
-   * this names one, so nothing else may decide it.
-   */
-  function awaitingLimit(s: Session): Execution[] {
+  /** The runs a provider limit paused in this session that are still its work. */
+  function limitedRuns(s: Session): Execution[] {
     if (
       s.status !== "paused" ||
       ownerControls(s) ||
@@ -338,13 +329,31 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     const step = deps.deliveries.interruptedDelivery(s.id);
     const last = lastFinished(store, s.id);
     return [step, last?.deliveryId ? undefined : last].filter(
-      (e): e is Execution =>
-        e?.status === "paused" &&
-        !!e.retryAt &&
+      (e): e is Execution => e?.status === "paused" && !!e.retryAt,
+    );
+  }
+
+  /**
+   * Those that resume by themselves once their retryAt passes. Automations
+   * keep a run's place for as long as this names one, so nothing else may
+   * decide it.
+   */
+  const awaitingLimit = (s: Session) =>
+    limitedRuns(s).filter(
+      (e) =>
         !e.resumeHeld &&
         !(s.readOnly && (e.editable || e.mode === "orchestrate")),
     );
-  }
+
+  /**
+   * Whether what last paused this session is a provider limit it resumes from
+   * by itself, so the provider's one notice tells the owner, not the pause.
+   */
+  const limitPaused = (s: Session) =>
+    !!s.limitedRun && awaitingLimit(s).some((e) => e.id === s.limitedRun);
+  /** Whether that pause is a provider limit too, but it waits for Resume. */
+  const limitHeld = (s: Session) =>
+    !limitPaused(s) && limitedRuns(s).some((e) => e.id === s.limitedRun);
 
   /**
    * Resumes runs a provider limit paused once their retryAt passes, as the
@@ -511,6 +520,8 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     claimTurn,
     awaitingTurn,
     awaitingLimit,
+    limitPaused,
+    limitHeld,
     resumeLimited,
     recover,
     autoResumable,
