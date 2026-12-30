@@ -10,7 +10,8 @@ import {
 import { owner, type App, type AppDeps } from "./context.ts";
 
 export function registerEventRoutes(app: App, deps: AppDeps) {
-  const { store, config, domain, actions, approvals, logins } = deps;
+  const { store, config, domain, actions, approvals, logins, quotaResets } =
+    deps;
   // This application process: what clients were told of the worker and the
   // host lives in its memory, so a stream from another process than the one
   // a client's state came from says so, and the client reads the state again.
@@ -121,6 +122,7 @@ export function registerEventRoutes(app: App, deps: AppDeps) {
       instance,
       ...state,
       approvalsWaiting: approvals.waiting(owner(c)),
+      quotas: state.quotas.map(quotaResets.view),
       logins: logins.list(),
       host: observeHost(),
     });

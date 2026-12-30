@@ -143,6 +143,7 @@ function reportPreview(sessionId: string, preview: PreviewState) {
     sessionId,
   );
 }
+const resetRequests = new Set<string>();
 const gateway: Gateway = {
   async call(op, session, e, input: any) {
     if (op === "repository-inspect") {
@@ -353,6 +354,13 @@ const gateway: Gateway = {
     }
     report({ status: "cancelled" });
     return { ok: true };
+  },
+  // Plays the provider: the first answer to a request is lost, its repeat is
+  // confirmed. No real reset is ever used.
+  async useReset({ requestId }) {
+    if (resetRequests.has(requestId)) return { outcome: "used" };
+    resetRequests.add(requestId);
+    return { outcome: "unclear" };
   },
 };
 const config = {

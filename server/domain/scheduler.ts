@@ -1,5 +1,5 @@
 import { turnNotification } from "../../shared/notifications.ts";
-import type { Execution, Job, Session } from "../../shared/types.ts";
+import type { Execution, Job, Provider, Session } from "../../shared/types.ts";
 import { effectiveOrigin, may } from "../authority.ts";
 import {
   awaitsStep,
@@ -20,6 +20,7 @@ import type { EnvironmentDomain } from "./environment.ts";
 import {
   lastFinished,
   lastMerge,
+  limitWait,
   nextRun,
   putDelivery,
   summaryMerged,
@@ -356,6 +357,31 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     !limitPaused(s) && limitedRuns(s).some((e) => e.id === s.limitedRun);
 
   /**
+   * The owner refilled a provider's limits: runs waiting on them are due, the
+   * time they no longer wait doesn't count, and what the owner was told of the
+   * limit is over, so the next one is news.
+   */
+  function limitReset(provider: Provider) {
+    const at = now();
+    for (const e of store.all("executions", {
+      status: "paused",
+      where: { harness: provider },
+    }))
+      if (e.retryAt && e.retryAt > at)
+        store.put("executions", {
+          ...e,
+          retryAt: at,
+          resetKnown: true,
+          limitWaitMs: Math.max(
+            0,
+            limitWait(store, e) - (Date.parse(e.retryAt) - Date.parse(at)),
+          ),
+        });
+    for (const n of store.all("limitNotices"))
+      if (n.provider === provider) store.remove("limitNotices", n.id);
+  }
+
+  /**
    * Resumes runs a provider limit paused once their retryAt passes, as the
    * owner's Resume would, while their session is still paused on them.
    */
@@ -520,6 +546,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     claimTurn,
     awaitingTurn,
     awaitingLimit,
+    limitReset,
     limitPaused,
     limitHeld,
     resumeLimited,

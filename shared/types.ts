@@ -1030,8 +1030,64 @@ export interface ProviderQuota extends Entity {
     models?: string[];
     windows: QuotaWindow[];
   }[];
+  /** Banked resets the owner can redeem early; absent when unknown. This and
+   * the owner's latest use of one are added when the owner reads the state. */
+  resets?: QuotaResets;
+  resetAttempt?: Omit<QuotaResetAttempt, "ref" | "login">;
   checkedAt?: string;
   error?: string;
+}
+export interface QuotaResets {
+  available: number;
+  /** When the next one expires, when known. */
+  expiresAt?: string;
+  /** The provider would accept one now. */
+  usable: boolean;
+  /** When the one it would use expires, when known. */
+  useBy?: string;
+  /** When the reading that says so began. */
+  checkedAt: string;
+  /** Stands for the subscription and reset shown, without naming either; the
+   * owner's confirmation returns it, so nothing else is used. */
+  offer: string;
+}
+/**
+ * How using a reset ended. `not_sent`: the provider was never asked.
+ * `unclear`: it was, or may have been, without a readable answer.
+ */
+export type QuotaResetOutcome =
+  | "used"
+  | "already_used"
+  | "not_needed"
+  | "unavailable"
+  | "not_sent"
+  | "unclear";
+export interface QuotaResetAttempt {
+  /** Sent with every try of this attempt, so it uses one reset at most. */
+  id: string;
+  /** The provider's name for the reset, the same in every try. */
+  ref?: string;
+  /** The subscription it was confirmed for, by an opaque name. */
+  login: string;
+  /** When that reset expires, when known: nothing is sent from then on. */
+  useBy?: string;
+  at: string;
+  status: QuotaResetOutcome | "pending";
+  doneAt?: string;
+}
+/** What using a provider's resets needs, kept from the browser and agents. */
+export interface QuotaResetRecord extends Entity {
+  provider: Provider;
+  /** The latest reading; without resets, they are unknown. */
+  reading?: {
+    checkedAt: string;
+    resets?: Omit<QuotaResets, "checkedAt" | "offer"> & {
+      ref?: string;
+      login: string;
+    };
+  };
+  /** Every use, oldest first, so none is ever taken for a new one. */
+  attempts?: QuotaResetAttempt[];
 }
 /** A subscription sign-in the worker runs for the owner (server/logins.ts). */
 export interface HarnessLoginState {
@@ -1255,6 +1311,7 @@ export interface Tables extends ConnectionTables {
   settings: Settings;
   harnesses: HarnessCatalog;
   quotas: ProviderQuota;
+  quotaResets: QuotaResetRecord;
   activity: Activity;
   actions: WorkspaceAction;
   operations: Operation;

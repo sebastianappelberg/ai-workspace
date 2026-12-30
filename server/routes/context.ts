@@ -11,6 +11,7 @@ import type { SubSessions } from "../sub-sessions.ts";
 import type { Approvals } from "../approvals.ts";
 import type { createPush } from "../push.ts";
 import type { Previews } from "../preview-use.ts";
+import type { QuotaResetUse } from "./quota-resets.ts";
 import type { HarnessLoginState, Provider } from "../../shared/types.ts";
 
 export type { AppEnv };
@@ -43,9 +44,10 @@ export interface AppDeps {
   push: ReturnType<typeof createPush>;
   previews: Previews;
   logins: LoginState;
+  quotaResets: QuotaResetUse;
 }
 
-export type RouteServices = Omit<AppDeps, "logins">;
+export type RouteServices = Omit<AppDeps, "logins" | "quotaResets">;
 
 // An attachment's limit as itself, the composer's; the JSON form keeps its
 // own, on base64 text.

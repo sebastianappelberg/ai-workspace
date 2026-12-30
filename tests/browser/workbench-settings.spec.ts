@@ -352,6 +352,148 @@ test("account quota displays remaining windows and resets, labels stale data, an
   await expect(dialog).not.toBeVisible();
 });
 
+test("banked resets show in the quota dialog and sidebar, and one is used only once confirmed", async ({
+  page,
+  request,
+}) => {
+  const login = "a".repeat(64);
+  const publish = async (
+    available: number,
+    usable: boolean,
+    ref = "private-credit",
+    checkedAt = new Date(),
+    quotaAt = new Date(),
+    useBy?: string,
+  ) => {
+    const report = { provider: "codex", checkedAt: quotaAt.toISOString() };
+    for (const [path, more] of [
+      [
+        "quotas",
+        {
+          buckets: [
+            {
+              id: "codex",
+              windows: [{ usedPercent: 100, windowMinutes: 300 }],
+            },
+          ],
+        },
+      ],
+      [
+        "quota-resets",
+        {
+          checkedAt: checkedAt.toISOString(),
+          resets: {
+            available,
+            usable,
+            login,
+            useBy,
+            ...(available && {
+              expiresAt: "2099-01-12T12:00:00.000Z",
+              ref,
+            }),
+          },
+        },
+      ],
+    ] as const) {
+      const response = await request.post(`/api/worker/${path}`, {
+        headers: { Authorization: "Bearer browser-worker" },
+        data: { ...report, ...more },
+      });
+      expect(response.ok()).toBe(true);
+    }
+  };
+  // A current quota doesn't vouch for a reset reading that is out of date.
+  await publish(3, true, undefined, new Date(Date.now() - 600_000));
+  await page.goto("/");
+  await loaded(page);
+  await expect(page.locator('[data-provider="codex"]')).toContainText("0%");
+  await expect(page.locator(".quota-banked")).toHaveCount(0);
+  // Between refreshes, a quota already out of date doesn't hide its resets.
+  const before = new Date(Date.now() - 330_000);
+  await publish(2, true, undefined, before, before);
+  await expect(page.locator('[data-provider="codex"]')).toContainText("–");
+  await expect(
+    page.getByRole("img", { name: "2 resets available" }),
+  ).toBeVisible();
+  await publish(1, true);
+  await expect(
+    page.getByRole("img", { name: "1 reset available" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "View subscription quota" }).click();
+  const codex = page
+    .getByRole("dialog")
+    .getByRole("region", { name: "Codex quota" });
+  await expect(
+    codex.getByText("1 reset available · expires Jan 12", { exact: true }),
+  ).toBeVisible();
+  const sent: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/quota-reset")) sent.push(r.postDataJSON().requestId);
+  });
+  const use = codex.getByRole("button", { name: "Use a reset" });
+  page.once("dialog", (d) => void d.dismiss());
+  await use.click();
+  expect(sent).toEqual([]);
+  // Another reset takes its place while the owner reads the question.
+  page.once("dialog", async (d) => {
+    await publish(1, true, "other-credit");
+    await d.accept();
+  });
+  await use.click();
+  await expect(codex.getByRole("alert")).toContainText(
+    "The reset information changed since it was shown. Nothing was used.",
+  );
+  await expect(codex.getByText(/unclear whether/)).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+  sent.length = 0;
+  page.once("dialog", (d) => {
+    expect(d.message()).toContain("can't be undone");
+    void d.accept();
+  });
+  await use.click();
+  await expect(
+    codex.getByText(/unclear whether the reset was used/),
+  ).toBeVisible();
+  // Even a reading that still counts it offers only the same request again.
+  await publish(1, true);
+  await expect(use).toHaveCount(0);
+  await codex.getByRole("button", { name: "Check again" }).click();
+  await expect(codex.getByText(/^Reset used\./)).toBeVisible();
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toBe(sent[0]);
+  await publish(0, false);
+  await expect(
+    codex.getByText("No resets available", { exact: true }),
+  ).toBeVisible();
+  await expect(codex.getByRole("button")).toHaveCount(0);
+  await expect(page.locator(".quota-banked")).toHaveCount(0);
+  // Once the reset it names has expired, an unclear use can't be repeated.
+  const [checkedAt, useBy] = [0, 5000].map((ms) => new Date(Date.now() + ms));
+  await publish(
+    1,
+    true,
+    "private-credit-2",
+    checkedAt,
+    checkedAt,
+    useBy.toISOString(),
+  );
+  page.once("dialog", (d) => void d.accept());
+  await use.click();
+  const again = codex.getByRole("button", { name: "Check again" });
+  await expect(again).toBeVisible();
+  await expect(codex.getByText(/can't be checked again/)).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(again).toHaveCount(0);
+  await expect(
+    codex.getByRole("link", { name: "Codex's own usage page" }),
+  ).toHaveAttribute("href", "https://chatgpt.com/settings/usage");
+  expect(sent).toHaveLength(3);
+  const state = await (await request.get("/api/state")).text();
+  expect(state).not.toContain("private-credit");
+  expect(state).not.toContain(login);
+});
+
 test("the sidebar shows every provider's quota at once, each with its own state", async ({
   page,
   request,

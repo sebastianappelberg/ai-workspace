@@ -40,6 +40,27 @@
   gap: 12px;
   font-size: 13px;
 }
+.quota-resets {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+.quota-resets p {
+  margin: 4px 0;
+}
+.quota-resets button {
+  flex-shrink: 0;
+}
+.quota-banked {
+  margin-left: 4px;
+  color: var(--accent);
+}
+.quota-banked .ui-icon {
+  width: 10px;
+  height: 10px;
+}
 .quota-track {
   height: 7px;
   background: var(--line);

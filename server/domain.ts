@@ -12,6 +12,7 @@ import type {
   Model,
   Origin,
   Project,
+  Provider,
   Session,
   SessionLive,
   SessionView,
@@ -449,6 +450,9 @@ export class Domain {
   /** The session's runs that resume by themselves after a provider limit. */
   awaitingLimit(s: Session) {
     return this.scheduler.awaitingLimit(s);
+  }
+  limitReset(provider: Provider) {
+    this.scheduler.limitReset(provider);
   }
   /** Whether its latest pause is a provider limit it resumes from by itself. */
   limitPaused(s: Session) {

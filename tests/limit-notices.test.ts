@@ -201,6 +201,29 @@ test("a limit already told stays quiet until its reset moves more than an hour",
   ]);
 });
 
+test("after a banked reset the next limit is news, and one not told yet stays untold", (t) => {
+  const f = setup(t);
+  const s = f.pause(at(100 * hour));
+  f.tick(minute);
+  assert.equal(f.pushed().length, 1);
+  f.tick(hour);
+  f.domain.limitReset("codex");
+  assert.equal(f.store.all("limitNotices").length, 1, "another provider's");
+  f.domain.limitReset("claude");
+  // It runs again, and hits a limit that resets before the one refilled.
+  f.limit(f.claim(s.id), at(5 * hour));
+  f.tick(minute);
+  assert.equal(f.pushed().length, 1);
+  // Refilled before the notice went out, whether or not its reset was known.
+  for (const reset of [at(50 * hour), undefined]) {
+    f.domain.limitReset("claude");
+    f.limit(f.claim(s.id), reset);
+    f.domain.limitReset("claude");
+    f.tick(minute);
+    assert.deepEqual(f.pushed(), []);
+  }
+});
+
 test("an unknown reset is told at most every 6 hours, and never as a known time", (t) => {
   const f = setup(t);
   const s = f.pause();

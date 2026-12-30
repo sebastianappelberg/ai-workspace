@@ -130,6 +130,20 @@ test("a parent waits for a limited sub-session that resumes by itself, and gets 
   assert.equal(f.woken(), "finished");
 });
 
+test("a banked reset ends a sub-session's wait, and only the time it waited counts", (t) => {
+  const f = setup(t);
+  f.limit(f.claim(f.child), 5 * hour);
+  f.pass(hour);
+  f.domain.limitReset("codex");
+  // Waited 1 hour, not 5: another 5 make exactly 6.
+  f.limit(f.claim(f.child), 5 * hour);
+  f.domain.recover();
+  assert.equal(f.waits(), true);
+  f.pass(5 * hour);
+  f.finish(f.claim(f.child));
+  assert.equal(f.woken(), "finished");
+});
+
 test("a limit counts as stopped beyond 6 hours, and stays so as time passes", (t) => {
   const f = setup(t);
   f.limit(f.claim(f.child), 6 * hour);

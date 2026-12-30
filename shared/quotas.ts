@@ -7,6 +7,30 @@ export const quotaWindowSchema = z.object({
   windowMinutes: z.number().int().positive().max(525600),
   resetsAt: z.string().datetime().optional(),
 });
+export const quotaResetsSchema = z.object({
+  available: z.number().int().min(0).max(1000),
+  /** When the next of them expires, known only when all are. */
+  expiresAt: z.string().datetime().optional(),
+  usable: z.boolean(),
+  /** When the reset `ref` names expires, when known. */
+  useBy: z.string().datetime().optional(),
+  /** Names the reset to use to its provider; the application keeps it. */
+  ref: z
+    .string()
+    .regex(/^[\x21-\x7e]{1,200}$/)
+    .optional(),
+});
+export type BankedResets = z.infer<typeof quotaResetsSchema>;
+/** Names a subscription without telling whose it is (server/quotas.ts). */
+export const quotaLoginSchema = z.string().regex(/^[0-9a-f]{64}$/);
+/** One reading of a provider's banked resets, which are absent when unknown. */
+export const quotaResetsReportSchema = z.object({
+  provider: z.enum(harnessIds),
+  /** When the reading began. */
+  checkedAt: z.string().datetime(),
+  resets: quotaResetsSchema.extend({ login: quotaLoginSchema }).optional(),
+});
+export type QuotaResetsReport = z.infer<typeof quotaResetsReportSchema>;
 export const quotaReportSchema = z.object({
   provider: z.enum(harnessIds),
   buckets: z
@@ -67,9 +91,60 @@ export function quotaStale(
     now - Date.parse(quota.checkedAt) > quotaStaleAfter
   );
 }
+/** How long a reading of banked resets counts, from when it began. They are
+ * read about every five minutes (refreshQuota in server/worker.ts), so this
+ * leaves the next reading time to run and arrive. */
+const resetsStaleAfter = 7 * 60_000;
+/** The provider's banked resets, unless unknown, read too long ago or changed
+ * by an expiry. */
+export function quotaResets(
+  quota: ProviderQuota | undefined,
+  now = Date.now(),
+) {
+  const resets = quota?.resets;
+  return !resets ||
+    now - Date.parse(resets.checkedAt) > resetsStaleAfter ||
+    [resets.expiresAt, resets.useBy].some((at) => at && Date.parse(at) <= now)
+    ? undefined
+    : resets;
+}
+/** Providers are taken to recognize a repeated request id for ten minutes. An
+ * attempt is last sent a minute sooner, for the request to arrive. */
+const resetRetryFor = 9 * 60_000;
+/** When an attempt must no longer be sent, the first time or again, in
+ * milliseconds: its reset's known expiry may come sooner. */
+export const resetSendBefore = (attempt: { at: string; useBy?: string }) =>
+  Math.min(
+    Date.parse(attempt.at) + resetRetryFor,
+    attempt.useBy ? Date.parse(attempt.useBy) : Infinity,
+  );
+/** Whether an unclear attempt can be repeated without using a second reset. */
+export function resetRetryable(
+  attempt: ProviderQuota["resetAttempt"],
+  now = Date.now(),
+): boolean {
+  return attempt?.status === "unclear" && now < resetSendBefore(attempt);
+}
+/** Whether a new reset may be used: a current reading, begun since the last
+ * attempt ended, says so. */
+export function resetUsable(
+  quota: ProviderQuota | undefined,
+  now = Date.now(),
+): boolean {
+  const resets = quotaResets(quota, now);
+  if (!resets?.usable || quota!.error) return false;
+  const last = quota!.resetAttempt;
+  if (!last || last.status === "not_sent") return true;
+  return (
+    last.status !== "pending" &&
+    !resetRetryable(last, now) &&
+    Date.parse(resets.checkedAt) >= Date.parse(last.doneAt ?? last.at)
+  );
+}
 /**
  * The next moment what the quotas show changes without a new snapshot: a
- * window resets, its countdown passes a minute, or a snapshot goes out of
+ * window resets, its countdown passes a minute, a banked reset expires, an
+ * unclear use of one can't be repeated any more, or a snapshot goes out of
  * date. Undefined when nothing will change on its own.
  */
 export function quotaNextChange(
@@ -81,6 +156,16 @@ export function quotaNextChange(
     const checked = quota.checkedAt ? Date.parse(quota.checkedAt) : NaN;
     if (!quota.error && checked + quotaStaleAfter >= now)
       next = Math.min(next, checked + quotaStaleAfter + 1);
+    const resetsRead = Date.parse(quota.resets?.checkedAt ?? "");
+    for (const at of [
+      resetsRead + resetsStaleAfter + 1,
+      Date.parse(quota.resets?.expiresAt ?? ""),
+      Date.parse(quota.resets?.useBy ?? ""),
+      resetRetryable(quota.resetAttempt, now)
+        ? resetSendBefore(quota.resetAttempt!)
+        : NaN,
+    ])
+      if (at > now) next = Math.min(next, at);
     for (const bucket of quota.buckets)
       for (const window of bucket.windows) {
         const resetsAt = window.resetsAt ? Date.parse(window.resetsAt) : NaN;

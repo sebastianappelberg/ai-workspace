@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { RotateCcw } from "lucide-react";
 import {
   harnessIds,
   harnessInfo,
@@ -9,12 +10,18 @@ import {
   quotaLowAt,
   quotaRemaining,
   quotaResetIn,
+  quotaResets,
   quotaStale,
   quotaUpdateDelay,
   quotaWindowLabel,
+  resetRetryable,
+  resetUsable,
 } from "../shared/quotas.ts";
 import type { ProviderQuota } from "../shared/types.ts";
+import { api } from "./api.ts";
+import { uuid } from "./app-types.ts";
 import { Modal } from "./Primitives.tsx";
+import { Icon } from "./ui.tsx";
 
 /**
  * The time quotas are shown as of. Idle apps read no new snapshot, so it
@@ -46,6 +53,9 @@ export function useQuotaClock(quotas: ProviderQuota[] | undefined) {
   return now;
 }
 
+const resetCount = (available: number) =>
+  `${available || "No"} ${available === 1 ? "reset" : "resets"} available`;
+
 /** Every connected provider's main quota: a row each, a column per window,
  * shortest first. */
 export function QuotaSummaryButton({
@@ -75,6 +85,8 @@ export function QuotaSummaryButton({
       reported: !!quota?.checkedAt && windows.length > 0,
       // Its windows keep their columns, without values; the dialog says why.
       stale: quotaStale(quota, now),
+      // Their reading lasts longer than the quota's, past its next refresh.
+      resets: quota?.error ? 0 : (quotaResets(quota, now)?.available ?? 0),
     };
   });
   const columns = [
@@ -101,7 +113,19 @@ export function QuotaSummaryButton({
             data-provider={row.id}
             key={row.id}
           >
-            <span className="quota-name">{harnessInfo[row.id].name}</span>
+            <span className="quota-name">
+              {harnessInfo[row.id].name}
+              {row.resets > 0 && (
+                <span
+                  className="quota-banked"
+                  role="img"
+                  aria-label={resetCount(row.resets)}
+                  title={resetCount(row.resets)}
+                >
+                  <Icon icon={RotateCcw} />
+                </span>
+              )}
+            </span>
             {!row.reported ? (
               <span className="quota-status">Not reported yet</span>
             ) : (
@@ -140,6 +164,131 @@ export function QuotaSummaryButton({
         ))}
       </span>
     </button>
+  );
+}
+
+/** Where a provider shows usage itself, for those whose resets are read. */
+const usagePages: Partial<Record<HarnessId, string>> = {
+  codex: "https://chatgpt.com/settings/usage",
+  claude: "https://claude.ai/settings/usage",
+};
+
+function attemptMessage(
+  attempt: NonNullable<ProviderQuota["resetAttempt"]>,
+  name: string,
+  now: number,
+) {
+  switch (attempt.status) {
+    case "pending":
+      return `Asking ${name} to use a reset…`;
+    case "used":
+      return `Reset used. ${name} refilled your limits; the new values show after the next reading.`;
+    case "already_used":
+      return `${name} says this reset was already used.`;
+    case "not_needed":
+      return "No limit needs a reset right now. Nothing was used.";
+    case "unavailable":
+      return `${name} didn't accept a reset right now. Nothing was used.`;
+    case "not_sent":
+      return `${name} couldn't be asked. Nothing was used. Check the worker and the ${name} sign-in, then try again.`;
+    case "unclear":
+      return `It's unclear whether the reset was used: ${name} gave no clear answer. ${
+        resetRetryable(attempt, now)
+          ? "Checking again repeats the same request, so it can't use a second reset."
+          : "It can't be checked again safely: too much time has passed, or the reset has expired. Nothing more is sent."
+      }`;
+  }
+}
+
+/** The provider's banked resets, a button to use one, and how that went. */
+function QuotaResetPanel({
+  quota,
+  now,
+}: {
+  quota: ProviderQuota;
+  now: number;
+}) {
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState<string>();
+  const { name } = harnessInfo[quota.provider],
+    resets = quotaResets(quota, now),
+    attempt = quota.resetAttempt,
+    retry = resetRetryable(attempt, now),
+    usagePage = usagePages[quota.provider];
+  const send = async (requestId: string, offer?: string) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api(`/subscriptions/${quota.provider}/quota-reset`, "POST", {
+        requestId,
+        offer,
+      });
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Outcomes are news for a day.
+  const recent =
+    attempt && now - Date.parse(attempt.doneAt ?? attempt.at) < 86_400_000;
+  if (!resets && !recent && !error) return null;
+  return (
+    <div className="quota-resets">
+      <div>
+        {resets && (
+          <p>
+            {resetCount(resets.available)}
+            {resets.available > 0 &&
+              resets.expiresAt &&
+              ` · expires ${new Date(resets.expiresAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`}
+          </p>
+        )}
+        <p className="hint" role="status">
+          {recent && attemptMessage(attempt, name, now)}
+          {recent && attempt.status === "unclear" && !retry && usagePage && (
+            <>
+              {" See "}
+              <a href={usagePage} target="_blank" rel="noreferrer">
+                {name}'s own usage page
+              </a>
+              {" before using another."}
+            </>
+          )}
+        </p>
+        {error && (
+          <p className="error-text" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+      {retry ? (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void send(attempt!.id)}
+        >
+          Check again
+        </button>
+      ) : (
+        resetUsable(quota, now) && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (
+                confirm(
+                  `Use one ${name} reset now? It refills your ${name} limits early and can't be undone.`,
+                )
+              )
+                void send(uuid(), resets!.offer);
+            }}
+          >
+            Use a reset
+          </button>
+        )
+      )}
+    </div>
   );
 }
 
@@ -217,6 +366,7 @@ export function QuotaDialog({
                 </div>
               ))
             )}
+            {quota && <QuotaResetPanel quota={quota} now={now} />}
             {quota?.checkedAt && (
               <p className="hint">
                 {stale ? "Snapshot may be out of date. " : ""}Last checked{" "}

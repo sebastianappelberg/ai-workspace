@@ -116,7 +116,7 @@ test("quota probe uses an isolated provider home and a read-only account RPC wit
     { mode: 0o600 },
   );
   try {
-    const quota = await readCodexQuota(
+    const { quota } = await readCodexQuota(
       {
         root,
         repositoryRoot: root,

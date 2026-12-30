@@ -11,6 +11,7 @@ import { registerEnvironmentRoutes } from "./environment.ts";
 import { registerEventRoutes } from "./events.ts";
 import { createLoginState } from "./login-state.ts";
 import { registerOperationRoutes } from "./operations.ts";
+import { createQuotaResets } from "./quota-resets.ts";
 import { registerPreviewRoutes } from "./preview.ts";
 import { registerProjectRoutes } from "./projects.ts";
 import { registerSessionRoutes } from "./sessions.ts";
@@ -23,6 +24,11 @@ export function registerRoutes(app: App, services: RouteServices) {
   const deps: AppDeps = {
     ...services,
     logins: createLoginState(services.store),
+    quotaResets: createQuotaResets(
+      services.store,
+      services.domain,
+      services.gateway,
+    ),
   };
   registerEventRoutes(app, deps);
   registerProjectRoutes(app, deps);

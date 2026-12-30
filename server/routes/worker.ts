@@ -36,6 +36,7 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
     workspace,
     subSessions,
     logins,
+    quotaResets,
   } = deps;
   const { operations, env, event } = actions;
 
@@ -479,6 +480,10 @@ export function registerWorkerRoutes(app: App, deps: AppDeps) {
       return value;
     }),
   );
+  worker("quotaResets", (report) => {
+    quotaResets.reported(report);
+    return { ok: true as const };
+  });
   // Terminal connections check the session's writer at the worker.
   worker("session", (_, id) => {
     const s = store.require("sessions", id);

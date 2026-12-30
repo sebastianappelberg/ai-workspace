@@ -6,6 +6,11 @@
 // restarted worker continues from it.
 import { setTimeout as delay } from "node:timers/promises";
 import { harnessIds, harnessInfo, perHarness } from "../shared/harnesses.ts";
+import {
+  quotaLoginSchema,
+  quotaResetsSchema,
+  type QuotaResetsReport,
+} from "../shared/quotas.ts";
 import { createServer } from "node:http";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
@@ -63,8 +68,11 @@ import { harnessCatalogs, updateAgentImage } from "./harnesses.ts";
 import { generateTitle } from "./titles.ts";
 import {
   readClaudeQuota,
+  readClaudeResets,
   readCodexQuota,
   readAgyQuota,
+  useClaudeReset,
+  useCodexReset,
   quotaFailureMessage,
 } from "./quotas.ts";
 import { createAppClient, createArtifactDownloader } from "./app-client.ts";
@@ -206,6 +214,7 @@ const unrecorded = new Set<keyof AppCalls>([
   "retention",
   "session",
   "quotas",
+  "quotaResets",
 ]);
 /** Running turns, by execution. */
 const active = new Map<string, ActiveTurn>();
@@ -298,6 +307,35 @@ http.post("/logins", async (c) => {
   }
   await logins.cancel(b.harness);
   return c.json({ ok: true });
+});
+// The owner uses one banked quota reset. Agents' tools never reach this: it
+// takes the worker's own token. The answer names only how it ended.
+http.post("/quota-resets", async (c) => {
+  ensure(
+    secureEqual(c.req.header("authorization") || "", `Bearer ${token}`),
+    "Worker authorization required",
+    401,
+  );
+  const { provider, ...request } = z
+    .object({
+      provider: z.enum(["codex", "claude"]),
+      requestId: z.string().uuid(),
+      ref: quotaResetsSchema.shape.ref,
+      login: quotaLoginSchema,
+      sendBefore: z.number(),
+    })
+    .parse(await c.req.json());
+  ensure(!stopping, "The worker is stopping", 503);
+  const outcome =
+    provider === "codex"
+      ? await useCodexReset(config, request)
+      : await useClaudeReset(config, request, claudeVersion);
+  console.log(`Quota reset · ${provider} · ${outcome}`);
+  // The application takes only readings begun since as news of what is left,
+  // so this time comes before the next one's; one under way may predate it.
+  const doneAt = new Date().toISOString();
+  void Promise.resolve(quotaRefresh).then(() => refreshQuota());
+  return c.json({ outcome, doneAt });
 });
 // Short-lived capabilities bind agent tools to exactly one active execution; no infrastructure credential is exposed.
 http.post("/tools", async (c) => {
@@ -506,15 +544,27 @@ async function retainSessionFiles(environments: Environments) {
 }
 let nextQuotaRefresh = 0,
   quotaRefresh: Promise<unknown> | undefined;
+const reportResets = (report: QuotaResetsReport) =>
+  app("quotaResets", report).catch(() => {});
 function refreshQuota() {
   if (quotaRefresh || stopping) return quotaRefresh;
   nextQuotaRefresh = Date.now() + 300_000;
+  // On its own, so a slow answer holds up no quota reading.
+  if (config.claudeCredentialsFile)
+    void readClaudeResets(config, claudeVersion).then(reportResets);
   quotaRefresh = Promise.all(
     [
-      ["codex", readCodexQuota] as const,
+      [
+        "codex",
+        async (c: typeof config) => {
+          const { quota, resets } = await readCodexQuota(c);
+          void reportResets(resets);
+          return quota;
+        },
+      ] as const,
       // Without a Claude login the quota dialog keeps explaining it is unavailable.
       ...(config.claudeCredentialsFile
-        ? [["claude", readClaudeQuota] as const]
+        ? [["claude", (c: typeof config) => readClaudeQuota(c)] as const]
         : []),
       // Antigravity's quota needs its login; without one there is nothing to ask.
       ...(credentialGeneration(config, "antigravity")
@@ -548,6 +598,7 @@ function refreshQuota() {
   return quotaRefresh;
 }
 let codexModels: HarnessModel[] = [],
+  claudeVersion: string | undefined,
   nextTitles = 0,
   titling: Promise<unknown> | undefined;
 // New sessions are renamed as soon as the model names them, beside agent turns.
@@ -580,6 +631,12 @@ function reportCatalogs() {
   )
     .then((v) => {
       codexModels = v.find((c) => c.harness === "codex")?.models || [];
+      const known = claudeVersion;
+      claudeVersion = v
+        .find((c) => c.harness === "claude")
+        ?.version.match(/\d+\.\d+\.\d+/)?.[0];
+      // Claude's resets can be read from now on.
+      if (!known && claudeVersion) nextQuotaRefresh = 0;
       return app("harnesses", v);
     })
     .catch((e) => console.error(`Provider catalog: ${redact(String(e))}`));

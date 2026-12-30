@@ -19,7 +19,10 @@ import {
   startupTimingSchema,
   tokenUsageSchema,
 } from "../shared/types.ts";
-import { quotaReportSchema } from "../shared/quotas.ts";
+import {
+  quotaReportSchema,
+  quotaResetsReportSchema,
+} from "../shared/quotas.ts";
 import { proposalActions, proposalFormat } from "../shared/workspace.ts";
 import {
   priorStatuses,
@@ -1030,6 +1033,8 @@ export const appCalls = {
     ),
   ),
   quotas: call<ProviderQuota>()("/quotas", quotaReportSchema),
+  /** Apart from the quotas, which never wait for it. */
+  quotaResets: call<{ ok: true }>()("/quota-resets", quotaResetsReportSchema),
   session: call<{
     session: Session;
     environment: Environment;

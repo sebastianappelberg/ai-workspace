@@ -4,8 +4,14 @@ import type {
   HarnessLoginState,
   Project,
   Provider,
+  QuotaResetOutcome,
 } from "../shared/types.ts";
 import { DomainError } from "../contract/errors.ts";
+/** How it ended and, once the worker asked the provider, when. */
+export interface QuotaResetAnswer {
+  outcome: QuotaResetOutcome;
+  doneAt?: string;
+}
 /**
  * Short environment calls to the worker (server/protocol.ts workerCalls). The
  * worker acts on the records sent with each call; the application has already
@@ -25,6 +31,15 @@ export interface Gateway {
     harness: Provider;
     code?: string;
   }): Promise<HarnessLoginState | { ok: true }>;
+  /** Uses one banked quota reset on the worker; never throws. */
+  useReset?(input: {
+    provider: Provider;
+    requestId: string;
+    ref?: string;
+    login: string;
+    /** From when on it must not reach the provider, in milliseconds. */
+    sendBefore: number;
+  }): Promise<QuotaResetAnswer>;
 }
 export class WorkerGateway implements Gateway {
   url: string;
@@ -98,5 +113,28 @@ export class WorkerGateway implements Gateway {
     const value = await r.json();
     if (!r.ok) throw new DomainError(value.error || "Sign-in failed", r.status);
     return value as HarnessLoginState | { ok: true };
+  }
+  async useReset(
+    input: Parameters<NonNullable<Gateway["useReset"]>>[0],
+  ): Promise<QuotaResetAnswer> {
+    try {
+      const r = await fetch(`${this.url}/quota-resets`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(input),
+        signal: AbortSignal.timeout(120_000),
+      });
+      // The worker refuses only before it asks the provider.
+      if (!r.ok) return { outcome: "not_sent" };
+      return (await r.json()) as QuotaResetAnswer;
+    } catch (error) {
+      const cause = (error as { cause?: { code?: string } }).cause;
+      return {
+        outcome: cause?.code === "ECONNREFUSED" ? "not_sent" : "unclear",
+      };
+    }
   }
 }

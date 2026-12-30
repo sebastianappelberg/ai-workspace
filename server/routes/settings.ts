@@ -12,7 +12,8 @@ import {
 import { owner, type App, type AppContext, type AppDeps } from "./context.ts";
 
 export function registerSettingsRoutes(app: App, deps: AppDeps) {
-  const { gateway, github, actions, workspace, push, logins } = deps;
+  const { gateway, github, actions, workspace, push, logins, quotaResets } =
+    deps;
 
   app.patch("/api/settings", async (c) =>
     c.json(actions.updateSettings(settingsPatch.parse(await c.req.json()))),
@@ -109,6 +110,18 @@ export function registerSettingsRoutes(app: App, deps: AppDeps) {
   app.delete("/api/subscriptions/:harness/login", async (c) => {
     await login({ action: "cancel", harness: harnessParam(c) });
     return c.json({ ok: true });
+  });
+  // Only the owner's browser presses this, once confirmed: no agent tool or
+  // session capability reaches it. Repeating a request id repeats its attempt.
+  app.post("/api/subscriptions/:harness/quota-reset", async (c) => {
+    const { requestId, offer } = z
+      .object({
+        requestId: z.string().uuid(),
+        // What the owner confirmed; a repeat already has it.
+        offer: z.string().max(100).optional(),
+      })
+      .parse(await c.req.json());
+    return c.json(await quotaResets.use(harnessParam(c), requestId, offer));
   });
   app.post("/api/github/connect", (c) => {
     ensure(github, "GitHub connection is unavailable", 503);
