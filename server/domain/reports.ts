@@ -13,16 +13,19 @@ import {
 import { entity, now, type Store } from "../store.ts";
 import {
   awaitedByParent,
+  awaitedLimitMs,
   awaitedRequest,
   clip,
   excerpt,
   gistOf,
+  limitWait,
   openDeliveryStatuses,
 } from "./helpers.ts";
 import type { Sessions } from "./sessions.ts";
 
 export interface ReportsHost {
   enqueue(s: Session, m: Message, kind: Execution["kind"]): Execution;
+  awaitingLimit(s: Session): Execution[];
 }
 
 export function createReports(
@@ -33,9 +36,15 @@ export function createReports(
   /**
    * Whether a sub-session has stopped, as an await counts it: archived,
    * waiting on the owner, or neither working, awaiting its own sub-sessions,
-   * nor delivering.
+   * nor delivering. One a provider limit paused still works while it will
+   * resume by itself within `awaitedLimitMs`.
    */
   function subSessionStopped(s: Session) {
+    if (
+      s.status === "paused" &&
+      host.awaitingLimit(s).some((e) => limitWait(store, e) <= awaitedLimitMs)
+    )
+      return false;
     if (s.archivedAt || ["paused", "question", "blocked"].includes(s.status))
       return true;
     if (s.status === "queued" || s.status === "working" || s.awaiting)

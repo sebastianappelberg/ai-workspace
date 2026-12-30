@@ -34,6 +34,7 @@ import {
 } from "./domain/environment.ts";
 import {
   gistOf,
+  holdLimited,
   inferIntent,
   latestCi,
   leased,
@@ -94,6 +95,7 @@ export {
   inferIntent,
   openDeliveryStatuses,
   ownerControls,
+  holdLimited,
 };
 export type { AskWorkspace };
 
@@ -153,6 +155,7 @@ export class Domain {
     });
     this.reports = createReports(store, this.sessions, {
       enqueue: (s, m, kind) => this.enqueue(s, m, kind),
+      awaitingLimit: (s) => this.awaitingLimit(s),
     });
     this.views = createViews(store, this.sessions, this.worker, {
       landsAfter: (d) => this.landing.landsAfter(d),
@@ -508,8 +511,12 @@ export class Domain {
   interrupt(id: string, owner: string, handoff = false) {
     return this.turns.interrupt(id, owner, handoff);
   }
-  resume(id: string, owner: string) {
-    return this.turns.resume(id, owner);
+  resume(
+    id: string,
+    owner: string,
+    models?: Partial<Pick<Session, "model" | "reviewModel">>,
+  ) {
+    return this.turns.resume(id, owner, models);
   }
   releaseControl(id: string, owner: string) {
     return this.turns.releaseControl(id, owner);

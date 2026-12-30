@@ -26,9 +26,11 @@ import type { Deliveries } from "./deliveries.ts";
 import type { EnvironmentDomain } from "./environment.ts";
 import {
   ACTIVITY_LIMIT,
+  holdLimited,
   lastFinished,
   lastStep,
   leased,
+  limitWait,
   pauseRetryAt,
   publicExecution,
   putDelivery,
@@ -51,7 +53,7 @@ export interface TurnsDeps {
   worker: Pick<WorkerStatus, "announceWorker">;
   models: Pick<
     Models,
-    "resolveModel" | "reviewModel" | "persistResolvedReviewModel"
+    "supported" | "resolveModel" | "reviewModel" | "persistResolvedReviewModel"
   >;
   artifacts: Pick<Artifacts, "systemArtifact">;
   environment: Pick<EnvironmentDomain, "markDefinition">;
@@ -117,6 +119,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       ...(mode && { mode }),
       deliveryId: delivery?.id,
       parentExecutionId: parent?.id,
+      limitWaitMs: parent?.limitWaitMs,
       origin:
         m.origin ??
         (m.role === "system"
@@ -150,7 +153,8 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
     return execution;
   }
 
-  function requeue(e: Execution) {
+  /** `automatic` when nobody asked: the waits for its limits keep adding up. */
+  function requeue(e: Execution, automatic = false) {
     const d = e.deliveryId
       ? store.require("deliveries", e.deliveryId)
       : undefined;
@@ -197,6 +201,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
       error: undefined,
       retryAt: undefined,
       resumeHeld: undefined,
+      limitWaitMs: automatic ? limitWait(store, e) : undefined,
       leaseToken: undefined,
       leaseExpiresAt: undefined,
     });
@@ -361,6 +366,13 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         delivery?.mode === "merge_main"
           ? delivery.mainRevision
           : store.require("environments", s.id).baseRevision;
+      const retryAt =
+        result.status === "paused" && result.retryAt
+          ? pauseRetryAt(
+              { retryAt: result.retryAt, resetAt: result.resetAt },
+              limitResetAt(store.get("quotas", e.harness), e),
+            )
+          : undefined;
       store.put("executions", {
         ...e,
         status: result.status,
@@ -383,13 +395,15 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         error: redact(result.error || "").slice(-5000) || undefined,
         question: result.question || undefined,
         ...releasedLease,
-        retryAt:
-          result.status === "paused" && result.retryAt
-            ? pauseRetryAt(
-                { retryAt: result.retryAt, resetAt: result.resetAt },
-                limitResetAt(store.get("quotas", e.harness), e),
-              )
-            : undefined,
+        retryAt,
+        ...(retryAt && {
+          limitWaitMs:
+            (e.limitWaitMs ?? 0) +
+            Math.max(0, Date.parse(retryAt) - Date.now()),
+          // Stopped while the limit was on its way; manual control only waits.
+          ...(e.interruptRequested &&
+            s.writer !== "handoff" && { resumeHeld: true }),
+        }),
       });
       const prior = store.get("messages", `reply-${id}`);
       const content = redact(
@@ -635,7 +649,7 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
           s.activeExecutionId ??
           (latest?.status === "paused" ? latest.id : undefined);
         s.writer = "handoff";
-      }
+      } else holdLimited(store, s.id);
       deps.sessions.touch(s);
       deps.reports.wakeParent(s.id);
       store.event("session.pausing", { id, handoff }, s.projectId, id);
@@ -643,7 +657,12 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
     });
   }
 
-  function resume(id: string, owner: string) {
+  /** `models` replaces the session's saved ones, which a limited run follows. */
+  function resume(
+    id: string,
+    owner: string,
+    models: Partial<Pick<Session, "model" | "reviewModel">> = {},
+  ) {
     return store.transaction(() => {
       // Authenticate before recovery, then reload the session whose expired
       // execution may have been paused. Resume also works before the next tick.
@@ -656,6 +675,14 @@ export function createTurns(store: Store, deps: TurnsDeps, host: TurnsHost) {
         "Release manual control before resuming",
         409,
       );
+      if (models.model || models.reviewModel)
+        store.put("sessions", {
+          ...s,
+          ...(models.model && { model: deps.models.supported(models.model) }),
+          ...(models.reviewModel && {
+            reviewModel: deps.models.supported(models.reviewModel),
+          }),
+        });
       deps.deliveries.reconcileDeliveries(id);
       // Only the most recently finished execution may resume; later successful work supersedes older failures.
       const latest = lastFinished(store, id);

@@ -55,7 +55,12 @@ const schemas = {
     })
     .strict(),
   stop: target,
-  resume: target,
+  resume: target
+    .extend({
+      model: modelSchema.optional(),
+      reviewModel: modelSchema.optional(),
+    })
+    .strict(),
   archive: target,
   merge_main: target,
   open_draft_pr: target,
@@ -355,7 +360,10 @@ export function createSubSessions(store: Store, domain: Domain) {
       allow(a, "start_session");
       const s = subSession(a, b.sessionId);
       if (domain.resumesDelivery(s.id)) allow(a, "resume_delivery");
-      const value = domain.resume(s.id, a.s.ownerId);
+      const value = domain.resume(s.id, a.s.ownerId, {
+        model: b.model,
+        reviewModel: b.reviewModel,
+      });
       domain.setArchiveSelf(a.e.id, false);
       return {
         result: { sessionId: s.id, status: value.status },

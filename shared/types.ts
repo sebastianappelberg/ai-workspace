@@ -534,7 +534,16 @@ export interface Execution extends Entity {
   /** The turn ended asking the owner a question. */
   question?: boolean;
   retryAt?: string;
-  /** Its automation gave its place to later runs: only Resume continues it. */
+  /**
+   * How long provider limits have made this work wait, in milliseconds: every
+   * limit's wait up to its `retryAt`, this one included, since someone last
+   * asked for it. The steps the workbench queues after it carry it on.
+   */
+  limitWaitMs?: number;
+  /**
+   * The owner or an agent stopped it, or its automation gave its place to
+   * later runs: only Resume continues it.
+   */
   resumeHeld?: boolean;
   reviewedRevision?: string;
   /** Number of recorded harness activity entries. */

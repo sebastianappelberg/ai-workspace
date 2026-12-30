@@ -81,6 +81,29 @@ export function pauseRetryAt(
     : result.retryAt;
 }
 
+/**
+ * How long provider limits may make a sub-session wait while an await still
+ * counts it as working. The total is fixed when a limit pauses it, so the
+ * answer never changes as time passes, and repeated limits add up to it.
+ */
+export const awaitedLimitMs = 6 * 60 * 60_000;
+
+/**
+ * How long provider limits have made this run wait in all. A run paused before
+ * the total was kept has only its current limit's wait, from when it stopped.
+ */
+export function limitWait(store: Store, e: Execution): number {
+  if (e.limitWaitMs !== undefined || !e.retryAt) return e.limitWaitMs ?? 0;
+  return Math.max(0, Date.parse(e.retryAt) - Date.parse(lastRan(store, e)));
+}
+
+/** Keeps the session's limited runs from resuming by themselves. */
+export function holdLimited(store: Store, sessionId: string) {
+  for (const e of store.all("executions", { sessionId, status: "paused" }))
+    if (e.retryAt && !e.resumeHeld)
+      store.put("executions", { ...e, resumeHeld: true });
+}
+
 /** A reply's generation once its text becomes `content`: kept while it only grows. */
 export function replyGeneration(old: Message | undefined, content: string) {
   const generation = old?.replyGeneration ?? 0;

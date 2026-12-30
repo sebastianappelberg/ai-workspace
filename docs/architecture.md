@@ -87,7 +87,7 @@ A retry, Resume or automatic resume continues from that state:
 
 A review or integration result is reused only for the exact revision it judged. The next turn continues the session's most recently active conversation on the same provider, chosen from these records. Reviews always start fresh.
 
-A worker shutdown stops running agents. A turn whose model had finished is left to resume by itself when its lease expires; any other turn is reported paused. An owner's interrupt always pauses.
+A worker shutdown stops running agents. A turn whose model had finished is left to resume by itself when its lease expires; any other turn is reported paused. An owner's interrupt always pauses, and a run that a provider limit paused, before or during it, then waits for Resume (`Execution.resumeHeld`) instead of its retry time.
 
 ### Environment operations
 

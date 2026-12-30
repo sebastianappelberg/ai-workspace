@@ -7,7 +7,12 @@
 // server/automation-machine.ts; deliveries run through the normal machine.
 import { z } from "zod";
 import { entity, now, type Store } from "./store.ts";
-import { openDeliveryStatuses, ownerControls, type Domain } from "./domain.ts";
+import {
+  holdLimited,
+  openDeliveryStatuses,
+  ownerControls,
+  type Domain,
+} from "./domain.ts";
 import { ensure } from "../contract/errors.ts";
 import { redact } from "../contract/redact.ts";
 import { signals } from "./signals.ts";
@@ -470,12 +475,7 @@ export function createAutomations(store: Store, domain: Domain) {
    * delivery for a retry.
    */
   function release(run: AutomationRun, s: Session, reason?: string) {
-    for (const e of store.all("executions", {
-      sessionId: s.id,
-      status: "paused",
-    }))
-      if (e.retryAt && !e.resumeHeld)
-        store.put("executions", { ...e, resumeHeld: true });
+    holdLimited(store, s.id);
     if (run.deliveryId)
       domain.stopReadyDelivery(
         run.deliveryId,

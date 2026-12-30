@@ -351,9 +351,11 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
    * owner's Resume would, while their session is still paused on them.
    */
   function resumeLimited() {
+    // Every due run, unbounded: a cap could fill with runs that never resume
+    // and starve the others. Those held or archived are left out up front.
     const due = store.db
       .prepare(
-        "SELECT data FROM records WHERE kind='executions' AND json_extract(data,'$.status')='paused' AND json_extract(data,'$.retryAt')<=? AND json_extract(data,'$.sessionId') IN (SELECT id FROM records WHERE kind='sessions' AND json_extract(data,'$.status')='paused') LIMIT 500",
+        "SELECT data FROM records WHERE kind='executions' AND json_extract(data,'$.status')='paused' AND json_extract(data,'$.retryAt')<=? AND json_extract(data,'$.resumeHeld') IS NOT 1 AND json_extract(data,'$.sessionId') IN (SELECT id FROM records WHERE kind='sessions' AND json_extract(data,'$.status')='paused' AND json_extract(data,'$.archivedAt') IS NULL)",
       )
       .all(new Date().toISOString())
       .map((r) => JSON.parse(String(r.data)) as Execution);
@@ -361,7 +363,7 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
       const s = store.require("sessions", e.sessionId);
       if (s.writer || !awaitingLimit(s).some((x) => x.id === e.id)) continue;
       deps.deliveries.reconcileDeliveries(s.id);
-      if (!deps.turns.requeue(e)) continue;
+      if (!deps.turns.requeue(e, true)) continue;
       store.put("sessions", {
         ...store.require("sessions", s.id),
         status: "queued",
@@ -472,6 +474,14 @@ export function createScheduler(store: Store, deps: SchedulerDeps) {
     // Blocks the deliveries those steps belonged to, and any other delivery
     // left waiting on a step that is no longer queued or running.
     deps.deliveries.reconcileDeliveries();
+    // A limited sub-session its parent awaits may no longer resume by itself
+    // without any signal saying so, such as under the read-only lock. One in
+    // an archived project waits with its parent until that is restored.
+    for (const s of store.all("sessions", {
+      status: "paused",
+      projectArchived: false,
+    }))
+      if (s.parentId) deps.reports.wakeParent(s.id);
   }
 
   /**
