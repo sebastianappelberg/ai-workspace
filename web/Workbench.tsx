@@ -12,6 +12,7 @@ import {
 import {
   Archive,
   ArchiveRestore,
+  ArrowDown,
   ChevronDown,
   MoreHorizontal,
   Undo2,
@@ -192,8 +193,7 @@ export function Workbench({
     : e.definition.ports[0];
   const conversation = useRef<HTMLDivElement>(null),
     mobileTabs = useRef<HTMLDivElement>(null),
-    savedScroll = useRef(memory.scroll),
-    isInitial = useRef(true),
+    [showJump, setShowJump] = useState(false),
     // Whether the reader is at the bottom of the conversation. Set from their
     // own scrolling, so refreshes only follow new content when they were there.
     following = useRef(true),
@@ -241,7 +241,7 @@ export function Workbench({
     [],
   );
   useEffect(() => {
-    // Preserve the draft and mode owned by Composer during panel/scroll updates.
+    // Preserve the draft and mode owned by Composer during panel updates.
     localStorage.setItem(
       `session:${s.id}`,
       JSON.stringify({ ...readMemory(s.id), ...memory }),
@@ -270,22 +270,20 @@ export function Workbench({
       measured.current = undefined;
       return;
     }
-    if (isInitial.current) {
-      node.scrollTop = savedScroll.current || node.scrollHeight;
-      isInitial.current = false;
-    } else {
-      // A scroll whose event has not arrived yet still counts: the reader's
-      // new position is judged against the content before this update.
-      const before = measured.current;
-      if (before && node.scrollTop !== before.top)
-        following.current =
-          before.height - node.scrollTop - node.clientHeight < 40;
-      if (following.current) node.scrollTop = node.scrollHeight;
-    }
+    // Open at the newest message. A scroll whose event has not arrived yet
+    // still counts against the content before this update.
+    const before = measured.current;
+    if (before && node.scrollTop !== before.top)
+      following.current =
+        before.height - node.scrollTop - node.clientHeight < 40;
+    if (following.current) node.scrollTop = node.scrollHeight;
     following.current = atBottom(node);
+    setShowJump(!following.current);
     measured.current = { top: node.scrollTop, height: node.scrollHeight };
   }, [view]);
   function showNewest() {
+    following.current = true;
+    setShowJump(false);
     const node = conversation.current;
     if (!node?.clientHeight) return;
     node.scrollTop = node.scrollHeight;
@@ -616,7 +614,7 @@ export function Workbench({
                 (following.current &&
                   node.scrollTop === measured.current?.top) ||
                 atBottom(node);
-              update({ scroll: node.scrollTop });
+              setShowJump(!following.current);
             }}
           >
             {olderOffset > 0 && (
@@ -847,6 +845,19 @@ export function Workbench({
               </p>
             )}
           </div>
+          {showJump && (
+            <div className="conversation-jump">
+              <button
+                type="button"
+                onClick={() => {
+                  showNewest();
+                  conversation.current?.focus({ preventScroll: true });
+                }}
+              >
+                <Icon icon={ArrowDown} /> Jump to latest
+              </button>
+            </div>
+          )}
           {s.archivedAt && (
             <div className="archived-bar">
               <div>
@@ -874,12 +885,7 @@ export function Workbench({
             workspace={isWorkspace}
             modes={composerModes}
             reviewModelSaving={reviewModelSaving}
-            onAccepted={() => {
-              // Sending returns to the newest message from wherever the
-              // owner was reading, and stays with it as the message arrives.
-              following.current = true;
-              showNewest();
-            }}
+            onAccepted={showNewest}
             onSent={() => conversation.current?.focus({ preventScroll: true })}
           />
         </section>

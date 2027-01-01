@@ -308,6 +308,10 @@ test("conversation updates keep the reader's scroll position and follow only at 
         reply: paragraphs(count),
       },
     });
+  // Older clients saved a pixel offset that can be far behind the live reply.
+  await page.addInitScript((id) => {
+    localStorage.setItem(`session:${id}`, JSON.stringify({ scroll: 100 }));
+  }, session.id);
   await reply(60);
   await page.goto("/");
   await page
@@ -317,6 +321,13 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await expect(
     conversation.getByText("Paragraph 60", { exact: true }),
   ).toBeVisible();
+  const jump = page.getByRole("button", { name: "Jump to latest" });
+  const gap = () =>
+    conversation.evaluate(
+      (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+    );
+  await expect.poll(gap).toBeLessThan(2);
+  await expect(jump).toBeHidden();
   // Read slightly above the bottom, where updates used to snap the view down.
   const reading = await conversation.evaluate((el) => {
     el.scrollTop = el.scrollHeight - el.clientHeight - 150;
@@ -331,7 +342,8 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await frames(page);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(reading);
   // At the bottom, new content keeps the latest reply in view.
-  await conversation.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await jump.click();
+  await expect(jump).toBeHidden();
   await reply(80);
   await expect(
     conversation.getByText("Paragraph 80", { exact: true }),
@@ -378,6 +390,9 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await expect(page.getByText("Back in view", { exact: true })).toBeVisible();
   await frames(page);
   expect(await conversation.evaluate((el) => el.scrollTop)).toBe(mobileReading);
+  await jump.click();
+  await expect.poll(gap).toBeLessThan(2);
+  await expect(jump).toBeHidden();
 });
 
 test("typing stays responsive with a long Markdown conversation and preserves drafts during updates", async ({

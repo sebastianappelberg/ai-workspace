@@ -132,7 +132,6 @@ export type Memory = {
   artifactKey?: string;
   /** An older version the owner chose; otherwise the latest is shown. */
   artifactVersionId?: string;
-  scroll: number;
   width: number;
   mobile: "conversation" | "panel";
   file?: string;
@@ -146,7 +145,6 @@ export type ComposerMemory = { draft: string; mode: TurnMode };
 export const defaults: Memory = {
   draft: "",
   panel: "preview",
-  scroll: 0,
   width: 48,
   mobile: "conversation",
 };

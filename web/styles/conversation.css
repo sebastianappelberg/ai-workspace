@@ -245,6 +245,20 @@
 .conversation-scroll:focus {
   outline: none;
 }
+.conversation-jump {
+  position: relative;
+  flex: none;
+  height: 0;
+}
+.conversation-jump button {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px var(--shadow);
+}
 .message {
   margin-bottom: 29px;
 }
