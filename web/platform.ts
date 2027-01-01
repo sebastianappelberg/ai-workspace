@@ -294,6 +294,9 @@ export function messageKey(
   }
 }
 
-export function atBottom(el: HTMLElement) {
-  return el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+export function atBottom(
+  el: HTMLElement,
+  bottom = el.scrollHeight - el.clientHeight,
+) {
+  return bottom - el.scrollTop < 40;
 }

@@ -199,9 +199,7 @@ test.describe("touch input", () => {
 test.describe("phone composer", () => {
   test.use({ hasTouch: true });
 
-  test("closing leaves the composer at the bottom when Safari's keyboard reports go missing", async ({
-    page,
-  }) => {
+  async function mockKeyboard(page: Page) {
     // Stands in for Safari's keyboard: only the test decides what is reported.
     await page.addInitScript(() => {
       const scale = window.visualViewport!.scale,
@@ -222,7 +220,7 @@ test.describe("phone composer", () => {
         },
       });
     });
-    const setKeyboard = (height: number, report = true) =>
+    return (height: number, report = true) =>
       page.evaluate(
         ([height, report]) =>
           (
@@ -232,6 +230,63 @@ test.describe("phone composer", () => {
           ).keyboard(height as number, report as boolean),
         [height, report] as const,
       );
+  }
+
+  test("opening the keyboard follows the latest message only from the bottom", async ({
+    page,
+  }) => {
+    const setKeyboard = await mockKeyboard(page);
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.goto("/");
+    await openLauncher(page);
+    await page.getByLabel(LAUNCHER, { exact: true }).fill("garden");
+    await page
+      .getByRole("option", { name: /Explore a better garden planner/ })
+      .tap();
+    const message = page.getByLabel("Message", { exact: true });
+    const conversation = page.locator(".conversation-scroll");
+    const jump = page.getByRole("button", { name: "Jump to latest" });
+    await message.blur();
+    await conversation.evaluate((el) => {
+      el.prepend(
+        Object.assign(document.createElement("div"), {
+          style: "height: 2000px",
+        }),
+      );
+    });
+    await scrollTo(conversation);
+    await message.tap();
+    await setKeyboard(140);
+    const gap = () =>
+      conversation.evaluate(
+        (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+      );
+    await expect.poll(gap).toBeLessThan(2);
+    // A small scroll adjustment can arrive before the next resize observer.
+    await conversation.evaluate((el) => {
+      (window as any).keyboard(300, true);
+      el.scrollTop -= 1;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await expect.poll(gap).toBeLessThan(2);
+    await expect(jump).toBeHidden();
+
+    await message.blur();
+    await setKeyboard(0);
+    await expect(page.locator(".composer")).toHaveClass(/collapsed/);
+    await scrollTo(conversation, 250);
+    await expect(jump).toBeVisible();
+    await expect(jump).toHaveText("");
+    await message.tap();
+    await setKeyboard(300);
+    await expect(jump).toBeVisible();
+    expect(await conversation.evaluate((el) => el.scrollTop)).toBe(250);
+  });
+
+  test("closing leaves the composer at the bottom when Safari's keyboard reports go missing", async ({
+    page,
+  }) => {
+    const setKeyboard = await mockKeyboard(page);
     await page.setViewportSize({ width: 390, height: 700 });
     await page.clock.install();
     await page.goto("/");

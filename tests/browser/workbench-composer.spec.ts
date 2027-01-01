@@ -393,6 +393,24 @@ test("conversation updates keep the reader's scroll position and follow only at 
   await jump.click();
   await expect.poll(gap).toBeLessThan(2);
   await expect(jump).toBeHidden();
+
+  // The keyboard shortens the viewport while reading. Scroll past the old
+  // bottom but stay above the new one, then let a live reply arrive.
+  const oldBottom = await conversation.evaluate((el) => el.scrollTop);
+  await scrollTo(conversation, oldBottom - 200);
+  await page.getByLabel("Message", { exact: true }).focus();
+  await page.setViewportSize({ width: 390, height: 544 });
+  await frames(page);
+  const position = oldBottom + 150;
+  await scrollTo(conversation, position);
+  expect(await gap()).toBeGreaterThan(100);
+  await reply(100);
+  await expect(
+    conversation.getByText("Paragraph 100", { exact: true }),
+  ).toBeAttached();
+  await frames(page);
+  expect(await conversation.evaluate((el) => el.scrollTop)).toBe(position);
+  await expect(jump).toBeVisible();
 });
 
 test("typing stays responsive with a long Markdown conversation and preserves drafts during updates", async ({

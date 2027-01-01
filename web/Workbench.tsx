@@ -198,7 +198,7 @@ export function Workbench({
     // own scrolling, so refreshes only follow new content when they were there.
     following = useRef(true),
     // Where the conversation was after the last update, while it had a layout.
-    measured = useRef<{ top: number; height: number }>(undefined);
+    measured = useRef<{ top: number; bottom: number }>(undefined);
   const dividerDrag = useRef<{
     x: number;
     width: number;
@@ -274,20 +274,25 @@ export function Workbench({
     // still counts against the content before this update.
     const before = measured.current;
     if (before && node.scrollTop !== before.top)
-      following.current =
-        before.height - node.scrollTop - node.clientHeight < 40;
+      following.current = atBottom(node, before.bottom);
     if (following.current) node.scrollTop = node.scrollHeight;
     following.current = atBottom(node);
     setShowJump(!following.current);
-    measured.current = { top: node.scrollTop, height: node.scrollHeight };
+    measureConversation(node);
   }, [view]);
+  function measureConversation(node: HTMLElement) {
+    measured.current = {
+      top: node.scrollTop,
+      bottom: node.scrollHeight - node.clientHeight,
+    };
+  }
   function showNewest() {
     following.current = true;
     setShowJump(false);
     const node = conversation.current;
     if (!node?.clientHeight) return;
     node.scrollTop = node.scrollHeight;
-    measured.current = { top: node.scrollTop, height: node.scrollHeight };
+    measureConversation(node);
   }
   useEffect(() => {
     // The composer growing, collapsing or a touch keyboard opening shortens
@@ -296,6 +301,8 @@ export function Workbench({
     if (!node) return;
     const observer = new ResizeObserver(() => {
       if (following.current) showNewest();
+      // Readers can now scroll past the old bottom without reaching the new one.
+      else if (node.clientHeight) measureConversation(node);
     });
     observer.observe(node);
     return () => observer.disconnect();
@@ -606,14 +613,19 @@ export function Workbench({
             tabIndex={-1}
             onScroll={(ev) => {
               const node = ev.currentTarget;
-              // The event for a scroll to the newest message arrives a frame
-              // later, possibly after the composer grew again: at the position
-              // last measured, a reader following it still is. Anyone else
-              // following is judged by where they are now.
-              following.current =
-                (following.current &&
-                  node.scrollTop === measured.current?.top) ||
-                atBottom(node);
+              // A scroll can arrive before ResizeObserver while the keyboard
+              // opens. Allow the same bottom tolerance against the previous
+              // layout until the conversation has caught up with the resize.
+              const before = measured.current;
+              if (atBottom(node)) {
+                following.current = true;
+                measureConversation(node);
+              } else {
+                following.current =
+                  following.current &&
+                  !!before &&
+                  atBottom(node, before.bottom);
+              }
               setShowJump(!following.current);
             }}
           >
@@ -848,13 +860,16 @@ export function Workbench({
           {showJump && (
             <div className="conversation-jump">
               <button
+                className="icon-button"
+                aria-label="Jump to latest"
+                title="Jump to latest"
                 type="button"
                 onClick={() => {
                   showNewest();
                   conversation.current?.focus({ preventScroll: true });
                 }}
               >
-                <Icon icon={ArrowDown} /> Jump to latest
+                <Icon icon={ArrowDown} />
               </button>
             </div>
           )}
